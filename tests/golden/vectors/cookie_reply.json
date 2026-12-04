@@ -1,0 +1,15 @@
+{
+  "kind": "cookie_reply",
+  "file": "cookie_reply.bin",
+  "initiator_static_private": "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
+  "initiator_static_public": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+  "responder_static_private": "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb",
+  "responder_static_public": "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
+  "preshared_key": "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899",
+  "type": 3,
+  "receiver": 75051456,
+  "recipient_public": "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
+  "nonce": "a5c01b40d80db7f4031588b9410c21b7ca98f38e835f5f49",
+  "cookie": "6c22b18ad5434c2cef0bfbc2bfc0c326",
+  "cookie_aad": "9984ade7eadcd52ae544f0855d824c2b"
+}

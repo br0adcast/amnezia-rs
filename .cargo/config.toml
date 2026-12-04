@@ -1,0 +1,11 @@
+# Cross-link aarch64 musl with Rust's bundled LLD. The host `ld` cannot link
+# AArch64 objects, so without this the aarch64 target falls back to /usr/bin/ld
+# and fails with "file in wrong format". x86_64 builds are unaffected (the
+# setting is target-scoped).
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+
+# The same for 32-bit ARM (hAP ac², RB4011, ...): LLD links the musl binary
+# without a cross toolchain.
+[target.armv7-unknown-linux-musleabihf]
+linker = "rust-lld"

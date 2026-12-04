@@ -1,0 +1,1390 @@
+//! `amnezia-rs` binary entry point (T1.14).
+//!
+//! Ports `third_party/amneziawg-go/main.go` 1:1:
+//! `--version` (`:61-64`), `warning()` (`:34-58`), argument/env handling
+//! (`:68-96`), `LOG_LEVEL` (`:100-110`), TUN setup (`:114-141`), UAPI setup
+//! (`:157-176`), daemonization via self re-exec with fds 3/4 (`:179-223`), and
+//! the foreground device + run loop (`:225-268`).
+//!
+//! Rust-specific extension: `amnezia-rs [-f|--foreground] IFACE [--config FILE]`
+//! applies a UAPI `set` body from `FILE` at startup (`config.rs`); a first line
+//! `mtu=N` of `FILE` sets the TUN MTU when `WG_MTU` does not.
+//!
+//! Also supports a Rust-only `convert` subcommand (T2.7). `convert` is matched
+//! before the interface name, so it is a reserved interface name: an interface
+//! literally named `convert` cannot be started through this binary.
+
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use amnezia_rs::config::{parse_mtu, ConfigFile};
+use amnezia_rs::conn::{IpFamily, UdpBind};
+use amnezia_rs::convert::{convert, MAX_INPUT_BYTES};
+use amnezia_rs::device::device::{Device, LogLevel, Logger, DEFAULT_MTU};
+use amnezia_rs::ipc::UapiListener;
+use amnezia_rs::tun::Tun;
+
+const ENV_WG_TUN_FD: &str = "WG_TUN_FD";
+const ENV_WG_UAPI_FD: &str = "WG_UAPI_FD";
+const ENV_WG_PROCESS_FOREGROUND: &str = "WG_PROCESS_FOREGROUND";
+/// TUN MTU override (decimal bytes). Not in Go's `main.go` — AWG 3.1 padding
+/// needs a lower MTU than Go's 1420, and we have no `wg-quick` to set it. It
+/// wins over a `--config` file's `mtu=` line.
+const ENV_WG_MTU: &str = "WG_MTU";
+const ENV_LOG_LEVEL: &str = "LOG_LEVEL";
+/// Data-path threads (decimal). `1` keeps the whole data path on the device's
+/// own thread; unset or empty means one per CPU, at most
+/// [`DEFAULT_MAX_WORKERS`].
+const ENV_WG_WORKERS: &str = "WG_WORKERS";
+/// Ceiling for the default of [`ENV_WG_WORKERS`]. Two crypto threads measured
+/// best for a tunnel, with one TCP stream and with four: the sending and the
+/// receiving thread seal and open queued work themselves while they wait, so
+/// more pool threads only add hand-offs and cross-core traffic (on a 12-core
+/// host, 2 beat 4, 6 and 8 in both throughput and CPU per Gbit/s).
+const DEFAULT_MAX_WORKERS: usize = 2;
+/// Largest value accepted from [`ENV_WG_WORKERS`].
+const MAX_WORKERS: usize = 64;
+/// UDP segmentation offload: `0` turns it off (one datagram per send, no
+/// coalesced receives); unset, empty or `1` keeps it where the kernel has it.
+const ENV_WG_UDP_OFFLOAD: &str = "WG_UDP_OFFLOAD";
+
+/// UAPI socket directory (`ipc/uapi_unix.go:29`).
+const UAPI_DIR: &str = "/var/run/amneziawg";
+
+/// `ExitSetupSuccess` (`main.go:25`).
+const EXIT_SETUP_SUCCESS: i32 = 0;
+/// `ExitSetupFailed` (`main.go:26`).
+const EXIT_SETUP_FAILED: i32 = 1;
+
+/// Parsed command line.
+#[derive(Debug, PartialEq, Eq)]
+struct Cli {
+    foreground: bool,
+    iface: String,
+    config: Option<PathBuf>,
+}
+
+/// Parsed `convert` subcommand.
+#[derive(Debug, PartialEq, Eq)]
+struct ConvertCli {
+    /// The file to read; `-` reads standard input.
+    input: PathBuf,
+    /// Where to write the `--config` text; `None` means stdout.
+    out: Option<PathBuf>,
+    /// Where to write the tunnel addresses, one line of CIDRs.
+    address_out: Option<PathBuf>,
+    /// `--no-mtu`: leave the profile's MTU out of the `--config` text.
+    no_mtu: bool,
+}
+
+/// The outcome of parsing `argv`.
+#[derive(Debug, PartialEq, Eq)]
+enum Parsed {
+    /// `--version` alone.
+    Version,
+    /// `-h`/`--help`: print usage and exit 0 (Rust CLI extension).
+    Help,
+    /// Bad/absent arguments: print usage and exit 0 (Go `printUsage(); return`).
+    Usage,
+    /// Run the daemon.
+    Run(Cli),
+    /// `convert --help`/`-h`: print the subcommand usage and exit 0.
+    ConvertHelp,
+    /// Bad `convert` arguments: print the message + usage and exit 1.
+    ConvertError(String),
+    /// Run the `convert` subcommand and exit.
+    Convert(ConvertCli),
+}
+
+/// Parses `argv` (including `argv[0]`).
+///
+/// Mirrors Go's switch (`main.go:68-92`) extended with `-h`/`--help` and an
+/// optional trailing `--config FILE`. Any malformed combination yields
+/// [`Parsed::Usage`], exactly as Go prints usage and returns (exit 0).
+fn parse_args(argv: &[OsString]) -> Parsed {
+    if argv.len() == 2 && argv[1] == "--version" {
+        return Parsed::Version;
+    }
+    if argv.len() == 2 && (argv[1] == "-h" || argv[1] == "--help") {
+        return Parsed::Help;
+    }
+
+    let rest = match argv.get(1..) {
+        Some(rest) => rest,
+        None => return Parsed::Usage,
+    };
+    if rest.is_empty() {
+        return Parsed::Usage;
+    }
+
+    // Rust-only subcommand: `amnezia-rs convert <file.json> [--out FILE]`.
+    if rest[0] == "convert" {
+        return parse_convert(&rest[1..]);
+    }
+
+    let mut index = 0;
+    let foreground = if rest[0] == "-f" || rest[0] == "--foreground" {
+        index = 1;
+        true
+    } else {
+        false
+    };
+
+    if index >= rest.len() {
+        return Parsed::Usage;
+    }
+    let Some(iface) = rest[index].to_str() else {
+        return Parsed::Usage;
+    };
+    index += 1;
+
+    let mut config = None;
+    while index < rest.len() {
+        if rest[index] != "--config" || config.is_some() {
+            return Parsed::Usage;
+        }
+        index += 1;
+        if index >= rest.len() {
+            return Parsed::Usage;
+        }
+        config = Some(PathBuf::from(&rest[index]));
+        index += 1;
+    }
+
+    Parsed::Run(Cli {
+        foreground,
+        iface: iface.to_string(),
+        config,
+    })
+}
+
+/// Parses the arguments after `convert`:
+/// `<INPUT|-> [--out FILE] [--address-out FILE] [--no-mtu]`, the options in
+/// any order, each at most once.
+///
+/// `-h`/`--help` alone prints the subcommand usage and exits 0. Anything else
+/// malformed yields [`Parsed::ConvertError`] (stderr + exit 1).
+fn parse_convert(args: &[OsString]) -> Parsed {
+    if args.len() == 1 && (args[0] == "-h" || args[0] == "--help") {
+        return Parsed::ConvertHelp;
+    }
+    let Some(first) = args.first() else {
+        return Parsed::ConvertError(
+            "convert requires an input: a file, or - for standard input".to_string(),
+        );
+    };
+    let Some(input) = first.to_str() else {
+        return Parsed::ConvertError("convert: invalid input path".to_string());
+    };
+    if input.starts_with('-') && input != "-" {
+        return Parsed::ConvertError(format!("convert: missing input (got option {input:?})"));
+    }
+
+    let mut cli = ConvertCli {
+        input: PathBuf::from(input),
+        out: None,
+        address_out: None,
+        no_mtu: false,
+    };
+    let mut index = 1;
+    while index < args.len() {
+        let arg = &args[index];
+        index += 1;
+        let name = arg.to_string_lossy();
+        if arg == "--no-mtu" {
+            if cli.no_mtu {
+                return Parsed::ConvertError("convert: --no-mtu given twice".to_string());
+            }
+            cli.no_mtu = true;
+            continue;
+        }
+        let slot = if arg == "--out" {
+            &mut cli.out
+        } else if arg == "--address-out" {
+            &mut cli.address_out
+        } else {
+            return Parsed::ConvertError(format!("convert: unexpected argument {name:?}"));
+        };
+        if slot.is_some() {
+            return Parsed::ConvertError(format!("convert: {name} given twice"));
+        }
+        let Some(value) = args.get(index) else {
+            return Parsed::ConvertError(format!("convert: {name} requires a file argument"));
+        };
+        *slot = Some(PathBuf::from(value));
+        index += 1;
+    }
+    Parsed::Convert(cli)
+}
+
+/// Parses a decimal `u32` fd from an environment variable
+/// (`strconv.ParseUint(s, 10, 32)` from `main.go:122/165`).
+fn parse_fd(value: &str) -> Result<RawFd, String> {
+    value
+        .parse::<u32>()
+        .map(|fd| fd as RawFd)
+        .map_err(|_| format!("invalid file descriptor {value:?}"))
+}
+
+/// Go `log.Ldate|log.Ltime`-style version banner (`main.go:62`).
+fn format_version() -> String {
+    format!(
+        "amnezia-rs {}\n\nUserspace AmneziaWG daemon for {}-{}.\nInformation available at https://amnezia.org\n",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        go_arch(),
+    )
+}
+
+/// `runtime.GOARCH` names (`main.go:62`).
+fn go_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        "x86" => "386",
+        "arm" => "arm",
+        other => other,
+    }
+}
+
+/// Whether the daemonized child keeps stdout/stderr (`main.go:185`):
+/// `LOG_LEVEL` is set (non-empty) and not `silent`.
+fn should_keep_stdio(log_level_set: bool, level: LogLevel) -> bool {
+    log_level_set && level != LogLevel::Silent
+}
+
+fn main() {
+    let argv: Vec<OsString> = std::env::args_os().collect();
+    let code = real_main(&argv);
+    std::process::exit(code);
+}
+
+fn real_main(argv: &[OsString]) -> i32 {
+    let program = || {
+        argv.first()
+            .map(OsString::as_os_str)
+            .unwrap_or_else(|| OsStr::new("amnezia-rs"))
+    };
+    match parse_args(argv) {
+        Parsed::Version => {
+            print!("{}", format_version());
+            EXIT_SETUP_SUCCESS
+        }
+        Parsed::Help => {
+            print_usage(program());
+            EXIT_SETUP_SUCCESS
+        }
+        // Go prints the kernel-support warning before argument validation
+        // (`main.go:66`), so it precedes the usage text as well as the daemon
+        // start. It is suppressed in the re-exec'd child by
+        // `WG_PROCESS_FOREGROUND=1`, exactly like Go.
+        Parsed::Usage => {
+            warning();
+            print_usage(program());
+            EXIT_SETUP_SUCCESS
+        }
+        Parsed::Run(cli) => {
+            warning();
+            run(cli)
+        }
+        Parsed::ConvertHelp => {
+            println!("{}", convert_usage(program()));
+            EXIT_SETUP_SUCCESS
+        }
+        Parsed::ConvertError(message) => {
+            eprintln!("{}: {message}", program().to_string_lossy());
+            eprintln!("{}", convert_usage(program()));
+            EXIT_SETUP_FAILED
+        }
+        Parsed::Convert(cli) => run_convert(&cli),
+    }
+}
+
+// Kept for parity with Go's `printUsage` (`main.go:35-37`), extended with
+// `--config` and the Rust-only `convert` subcommand.
+fn print_usage(program: &OsStr) {
+    println!(
+        "Usage: {} [-f/--foreground] INTERFACE-NAME [--config FILE]",
+        program.to_string_lossy()
+    );
+    println!(
+        "       {} convert <INPUT|-> [--out FILE] [--address-out FILE] [--no-mtu]",
+        program.to_string_lossy()
+    );
+}
+
+/// Usage text for the `convert` subcommand.
+fn convert_usage(program: &OsStr) -> String {
+    format!(
+        "Usage: {0} convert <INPUT|-> [--out FILE] [--address-out FILE] [--no-mtu]\n\n\
+         Converts what the AmneziaVPN app issues (a vpn:// key, an Amnezia JSON\n\
+         export or a .conf file) into a --config file: a first line mtu=N when\n\
+         the profile names an MTU, then a UAPI `set` body. INPUT - reads\n\
+         standard input. Without --out the text goes to stdout; --address-out\n\
+         writes the tunnel addresses as one line of CIDRs; --no-mtu leaves the\n\
+         MTU line out. Files are written with mode 0600.",
+        program.to_string_lossy()
+    )
+}
+
+/// Runs `amnezia-rs convert`: reads the input, converts and validates it
+/// (the T1.13 UAPI parser), then writes the results and says on stderr what
+/// it read. Nothing is written unless the conversion succeeded.
+fn run_convert(cli: &ConvertCli) -> i32 {
+    let fail = |message: String| {
+        eprintln!("amnezia-rs convert: {message}");
+        EXIT_SETUP_FAILED
+    };
+    let text = match read_convert_input(&cli.input) {
+        Ok(text) => text,
+        Err(message) => return fail(message),
+    };
+    let conversion = match convert(&text, !cli.no_mtu) {
+        Ok(conversion) => conversion,
+        Err(err) => return fail(err.to_string()),
+    };
+    if cli.address_out.is_some() && conversion.addresses.is_empty() {
+        return fail(
+            "no tunnel address in the input (Address in a .conf file, client_ip in an export)"
+                .to_string(),
+        );
+    }
+    let written = match &cli.out {
+        Some(path) => write_private(path, &conversion.config),
+        None => write_stdout(&conversion.config),
+    };
+    if let Err(message) = written {
+        return fail(message);
+    }
+    if let Some(path) = &cli.address_out {
+        if let Err(message) = write_private(path, &format!("{}\n", conversion.addresses.join(" ")))
+        {
+            return fail(message);
+        }
+    }
+    eprintln!("note: input: {}", conversion.input.describe());
+    if let (true, Some(mtu)) = (cli.no_mtu, conversion.mtu) {
+        eprintln!("note: mtu {mtu} from the profile left out");
+    }
+    EXIT_SETUP_SUCCESS
+}
+
+/// The input file, or standard input for `-`, read up to one byte past
+/// [`MAX_INPUT_BYTES`], so that `convert` refuses an oversized input instead
+/// of reading a truncated one.
+fn read_convert_input(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let limit = MAX_INPUT_BYTES as u64 + 1;
+    let stdin = path == Path::new("-");
+    let name = if stdin {
+        "standard input".to_string()
+    } else {
+        path.display().to_string()
+    };
+    let mut bytes = Vec::new();
+    let result = if stdin {
+        io::stdin().lock().take(limit).read_to_end(&mut bytes)
+    } else {
+        std::fs::File::open(path).and_then(|file| file.take(limit).read_to_end(&mut bytes))
+    };
+    result.map_err(|err| format!("failed to read {name}: {err}"))?;
+    String::from_utf8(bytes).map_err(|_| format!("{name} is not UTF-8 text"))
+}
+
+/// Writes `text` to `path`, readable by its owner only (mode 0600), also when
+/// the file exists already.
+fn write_private(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut file| {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            file.write_all(text.as_bytes())
+        })
+        .map_err(|err| format!("failed to write {}: {err}", path.display()))
+}
+
+/// Writes `text` to standard output.
+fn write_stdout(text: &str) -> Result<(), String> {
+    use std::io::Write;
+    let mut stdout = io::stdout();
+    stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+        .map_err(|err| format!("failed to write stdout: {err}"))
+}
+
+/// `warning()` (`main.go:39-58`). Linux only (the whole crate is Linux-only).
+#[cfg(target_os = "linux")]
+fn warning() {
+    if std::env::var(ENV_WG_PROCESS_FOREGROUND).as_deref() == Ok("1") {
+        return;
+    }
+    eprintln!("┌──────────────────────────────────────────────────────────────┐");
+    eprintln!("│                                                              │");
+    eprintln!("│       Running amneziawg-go is not required because this      │");
+    eprintln!("│       kernel has first class support for AmneziaWG. For      │");
+    eprintln!("│       information on installing the kernel module,           │");
+    eprintln!("│       please visit:                                          │");
+    eprintln!("| https://github.com/amnezia-vpn/amneziawg-linux-kernel-module │");
+    eprintln!("│                                                              │");
+    eprintln!("└──────────────────────────────────────────────────────────────┘");
+}
+
+#[cfg(not(target_os = "linux"))]
+fn warning() {}
+
+fn run(cli: Cli) -> i32 {
+    // Every Go program raises its soft open-file limit to the hard one at
+    // startup (`syscall/rlimit.go`); a soft limit of 1024 would otherwise hold
+    // the UAPI clients below what Go serves.
+    amnezia_rs::ipc::raise_open_file_limit();
+
+    // Foreground if the flag is set or the parent daemon passed
+    // `WG_PROCESS_FOREGROUND=1` (`main.go:94-96`).
+    let foreground =
+        cli.foreground || std::env::var(ENV_WG_PROCESS_FOREGROUND).as_deref() == Ok("1");
+
+    let log_level_value = std::env::var(ENV_LOG_LEVEL).ok();
+    let log_level = LogLevel::from_env(log_level_value.as_deref());
+    // Go's `os.Getenv("LOG_LEVEL") != ""` treats an empty value as unset.
+    let log_level_set = log_level_value
+        .as_deref()
+        .is_some_and(|value| !value.is_empty());
+
+    // The `--config` file is read and syntactically validated before the TUN
+    // exists, so invalid UAPI/AWG config fails before creating interfaces or
+    // daemonizing; its `mtu=` line also sets the TUN MTU, and its body is
+    // applied after `up()`, below. Without `-f` the daemonizing parent reads it
+    // here and the re-exec'd child reads it again, so the file must be a
+    // regular one: a pipe or FIFO would reach the child empty.
+    let config = match &cli.config {
+        Some(path) => match load_config(path) {
+            Ok(config) => Some((path, config)),
+            Err(err) => {
+                eprintln!("amnezia-rs: {err} ({})", path.display());
+                return EXIT_SETUP_FAILED;
+            }
+        },
+        None => None,
+    };
+
+    // Open the TUN device (or use the supplied fd). The real interface name is
+    // recovered from the device before the logger is built (`main.go:114-146`).
+    let mtu = match resolve_mtu(config.as_ref().and_then(|(_, config)| config.mtu)) {
+        Ok(mtu) => mtu,
+        Err(err) => {
+            eprintln!("amnezia-rs: {err}");
+            return EXIT_SETUP_FAILED;
+        }
+    };
+    let workers = match resolve_workers() {
+        Ok(workers) => workers,
+        Err(err) => {
+            eprintln!("amnezia-rs: {err}");
+            return EXIT_SETUP_FAILED;
+        }
+    };
+    match resolve_udp_offload_from(std::env::var(ENV_WG_UDP_OFFLOAD).ok().as_deref()) {
+        Ok(enabled) => amnezia_rs::conn::set_udp_offload(enabled),
+        Err(err) => {
+            eprintln!("amnezia-rs: {err}");
+            return EXIT_SETUP_FAILED;
+        }
+    }
+    let tun_result = open_tun(&cli.iface, mtu);
+    let iface = match tun_result {
+        Ok(ref tun) => tun.name().to_string(),
+        Err(_) => cli.iface.clone(),
+    };
+
+    let prefix: &'static str = Box::leak(format!("({iface}) ").into_boxed_str());
+    let logger = Logger::with_level(log_level, prefix);
+    logger.verbosef(format_args!(
+        "Starting amnezia-rs version {}",
+        env!("CARGO_PKG_VERSION")
+    ));
+
+    let tun = match tun_result {
+        Ok(tun) => tun,
+        Err(err) => {
+            logger.errorf(format_args!("Failed to create TUN device: {err}"));
+            return EXIT_SETUP_FAILED;
+        }
+    };
+
+    // Open the UAPI socket (or use the supplied fd) (`main.go:157-176`).
+    let uapi = match open_uapi(&iface) {
+        Ok(listener) => listener,
+        Err(err) => {
+            logger.errorf(format_args!("UAPI listen error: {err}"));
+            return EXIT_SETUP_FAILED;
+        }
+    };
+
+    // Daemonize by re-executing ourselves with fds 3/4 (`main.go:179-223`).
+    // `process::exit` is mandatory here: returning would drop `uapi`, whose
+    // `Drop` unlinks the socket the child is listening on. Go's
+    // `process.Release(); return` leaves the fds alone.
+    if !foreground {
+        return match daemonize(&tun, &uapi, log_level, log_level_set) {
+            Ok(()) => std::process::exit(EXIT_SETUP_SUCCESS),
+            Err(err) => {
+                logger.errorf(format_args!("Failed to daemonize: {err}"));
+                EXIT_SETUP_FAILED
+            }
+        };
+    }
+
+    // `UAPIListen` (`ipc/uapi_linux.go:75-113`): watch the socket file so that
+    // deleting it shuts the device down. The daemonizing parent above never
+    // serves the socket, so it does not watch it either, as in Go.
+    let mut uapi = uapi;
+    match uapi.watch_socket() {
+        Ok(()) => {}
+        // Deleted already: nothing could ever reach the device.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            logger.errorf(format_args!("Failed to listen on uapi socket: {err}"));
+            return EXIT_SETUP_FAILED;
+        }
+        // Go refuses to start without the watch; a tunnel that merely goes on
+        // running after its socket is deleted is the lesser harm.
+        Err(err) => logger.errorf(format_args!("Failed to watch the UAPI socket: {err}")),
+    }
+
+    let (bind, _port) = match UdpBind::open(0) {
+        Ok(pair) => pair,
+        Err(err) => {
+            logger.errorf(format_args!("Failed to open UDP bind: {err}"));
+            return EXIT_SETUP_FAILED;
+        }
+    };
+    let sends = bind.tx_offload(IpFamily::V4) || bind.tx_offload(IpFamily::V6);
+    let receives = bind.rx_offload(IpFamily::V4) || bind.rx_offload(IpFamily::V6);
+    logger.verbosef(format_args!(
+        "{}",
+        amnezia_rs::conn::offload_line(sends, receives)
+    ));
+
+    // `run()` (T1.12) already services `Device::uapi_listener` (T1.13), so no
+    // signature change was needed: main just installs the listener on the
+    // device before the loop starts.
+    // Go logs the two lines as the device and the UAPI listener come into
+    // being (`main.go:226-249`).
+    let mut device = Device::new(Some(tun), Some(bind), logger);
+    logger.verbosef(format_args!("Device started"));
+    device.set_uapi_listener(uapi);
+    logger.verbosef(format_args!("UAPI listener started"));
+    device.set_workers(workers);
+
+    // Go's TUN reports the interface up as soon as it exists and the device
+    // comes up on that event (`tun/tun_linux.go:78-98`, `device/tun.go:41-44`);
+    // here the device comes up now, and the link watch logs the same line for
+    // each later notification that finds the TUN running, acting on none.
+    logger.verbosef(format_args!("Interface up requested"));
+    if device.up().is_err() {
+        // `up` has logged why, as Go's `upLocked` does (`device.go:212-216`).
+        device.close();
+        return EXIT_SETUP_FAILED;
+    }
+
+    // `--config` is applied after `up()` so peers added by the file start
+    // immediately and a configured `listen_port` rebinds, exactly as a `set`
+    // arriving right after daemon start would.
+    if let Some((path, config)) = &config {
+        if let Err(err) = config.apply(&mut device) {
+            // Config errors are a startup failure: report on stderr (the Go
+            // logger writes to stdout, but this file is a Rust-only extension)
+            // and exit 1. No private key material is included in the message.
+            eprintln!("amnezia-rs: {err} ({})", path.display());
+            device.close();
+            return EXIT_SETUP_FAILED;
+        }
+    }
+
+    let result = device.run();
+    // `Device::close` is idempotent and releases TUN, bind and UAPI.
+    device.close();
+
+    match result {
+        Ok(()) => {
+            logger.verbosef(format_args!("Shutting down"));
+            EXIT_SETUP_SUCCESS
+        }
+        Err(err) => {
+            logger.errorf(format_args!("Device run error: {err}"));
+            EXIT_SETUP_FAILED
+        }
+    }
+}
+
+/// Reads a decimal fd from `name`, treating unset/empty as `None`
+/// (`os.Getenv(...) == ""` guards in `main.go`).
+fn read_fd_env(name: &str) -> io::Result<Option<RawFd>> {
+    let value = std::env::var(name).ok();
+    parse_fd_env(value.as_deref())
+}
+
+/// Pure parsing half of [`read_fd_env`]: unset/empty → `None`, otherwise a
+/// decimal `u32` exactly like Go's `strconv.ParseUint(s, 10, 32)`.
+fn parse_fd_env(value: Option<&str>) -> io::Result<Option<RawFd>> {
+    match value {
+        Some(value) if !value.is_empty() => parse_fd(value)
+            .map(Some)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err)),
+        _ => Ok(None),
+    }
+}
+
+/// Reads and pre-validates a `--config` file before opening interfaces or daemonizing.
+fn load_config(path: &Path) -> Result<ConfigFile, amnezia_rs::config::ConfigError> {
+    let config = ConfigFile::read(path)?;
+    config.validate()?;
+    Ok(config)
+}
+
+/// Whether `Tun::create_vnet` should fall back to `Tun::create` (no `IFF_VNET_HDR`).
+fn should_fallback_no_vnet(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP))
+}
+
+/// `tun.CreateTUN` / `CreateTUNFromFile` (`main.go:114-134`) with the resolved
+/// MTU.
+fn open_tun(iface: &str, mtu: u32) -> io::Result<Tun> {
+    match read_fd_env(ENV_WG_TUN_FD)? {
+        Some(fd) => Tun::from_fd(fd, mtu),
+        None => match Tun::create_vnet(iface, mtu) {
+            Ok(tun) => Ok(tun),
+            // A kernel without `IFF_VNET_HDR` on TUN (or without the header-size
+            // ioctl) costs the receive path its write coalescing, and nothing
+            // else. Do not mask real failures like `EPERM` or `EBUSY`.
+            Err(err) if should_fallback_no_vnet(&err) => {
+                eprintln!(
+                    "amnezia-rs: no vnet_hdr on {iface} ({err}); \
+                     falling back to one write per packet"
+                );
+                Tun::create(iface, mtu)
+            }
+            Err(err) => Err(err),
+        },
+    }
+}
+
+/// Resolves the TUN MTU: `WG_MTU` when set and not empty, else the `--config`
+/// file's `mtu=` line (`config_mtu`), else [`DEFAULT_MTU`].
+fn resolve_mtu(config_mtu: Option<u32>) -> io::Result<u32> {
+    let value = std::env::var(ENV_WG_MTU).ok();
+    resolve_mtu_from(value.as_deref(), config_mtu)
+}
+
+/// Pure half of [`resolve_mtu`] (testable without touching the environment).
+/// An invalid `WG_MTU` is an error, never a fall-back to the config: the
+/// operator asked for something else. The rule is [`parse_mtu`]'s, so `0`
+/// ("leave the kernel value alone") and what no TUN device takes are refused.
+fn resolve_mtu_from(value: Option<&str>, config_mtu: Option<u32>) -> io::Result<u32> {
+    match value {
+        Some(value) if !value.is_empty() => parse_mtu(value).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid WG_MTU: {err}"),
+            )
+        }),
+        _ => Ok(config_mtu.unwrap_or(DEFAULT_MTU)),
+    }
+}
+
+/// Resolves the data-path thread count from `WG_WORKERS` (unset/empty → one
+/// per CPU, at most [`DEFAULT_MAX_WORKERS`]).
+fn resolve_workers() -> io::Result<usize> {
+    let value = std::env::var(ENV_WG_WORKERS).ok();
+    let cpus = std::thread::available_parallelism().map_or(1, |cpus| cpus.get());
+    resolve_workers_from(value.as_deref(), cpus)
+}
+
+/// Pure half of [`resolve_workers`] (testable without touching the environment).
+fn resolve_workers_from(value: Option<&str>, cpus: usize) -> io::Result<usize> {
+    match value {
+        Some(value) if !value.is_empty() => {
+            parse_workers(value).map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))
+        }
+        _ => Ok(cpus.clamp(1, DEFAULT_MAX_WORKERS)),
+    }
+}
+
+/// Parses a decimal `WG_WORKERS`: at least 1, at most [`MAX_WORKERS`].
+fn parse_workers(value: &str) -> Result<usize, String> {
+    let workers: usize = value
+        .parse()
+        .map_err(|_| format!("invalid WG_WORKERS: {value} (expected a positive integer)"))?;
+    if workers == 0 {
+        return Err("invalid WG_WORKERS: must be at least 1".to_string());
+    }
+    if workers > MAX_WORKERS {
+        return Err(format!("invalid WG_WORKERS: must be at most {MAX_WORKERS}"));
+    }
+    Ok(workers)
+}
+
+/// Parses `WG_UDP_OFFLOAD`: unset, empty or `1` keeps the offload, `0` turns
+/// it off.
+fn resolve_udp_offload_from(value: Option<&str>) -> io::Result<bool> {
+    match value {
+        None | Some("") | Some("1") => Ok(true),
+        Some("0") => Ok(false),
+        Some(other) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid WG_UDP_OFFLOAD: {other} (expected 0 or 1)"),
+        )),
+    }
+}
+
+/// `ipc.UAPIOpen` / supplied fd (`main.go:157-171`). The socket path is
+/// remembered for the env-fd case so `Drop` unlinks it like Go's
+/// `SetUnlinkOnClose(true)`.
+fn open_uapi(iface: &str) -> io::Result<UapiListener> {
+    match read_fd_env(ENV_WG_UAPI_FD)? {
+        Some(fd) => {
+            UapiListener::from_fd(fd, UapiListener::socket_path(iface, Path::new(UAPI_DIR)))
+        }
+        None => UapiListener::bind(iface, Path::new(UAPI_DIR)),
+    }
+}
+
+/// `os.StartProcess` of ourselves with fds 3/4 (`main.go:179-223`).
+fn daemonize(
+    tun: &Tun,
+    uapi: &UapiListener,
+    log_level: LogLevel,
+    log_level_set: bool,
+) -> io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let argv: Vec<OsString> = std::env::args_os().collect();
+    let mut command =
+        build_child_command(&exe, &argv, tun.fd(), uapi.fd(), log_level, log_level_set)?;
+    // Go's `process.Release()`: never wait, the parent exits immediately.
+    let child = spawn_with_reserved_fds(&mut command)?;
+    drop(child);
+    Ok(())
+}
+
+/// Occupies any closed descriptors `<= max_fd` with `/dev/null` (`O_CLOEXEC`)
+/// while spawning so `std::process::Command`'s internal exec-error pipe never
+/// lands on fds 3 or 4 that `dup_child_fds` overwrites in `pre_exec`.
+fn reserve_low_fds_through(max_fd: RawFd) -> io::Result<Vec<OwnedFd>> {
+    let mut reserved = Vec::new();
+    loop {
+        let fd = loop {
+            // SAFETY: static C-string path; `O_CLOEXEC` keeps placeholder fds out of exec.
+            let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+            if fd >= 0 {
+                break fd;
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EINTR) {
+                return Err(err);
+            }
+        };
+        // SAFETY: `fd` was just returned open and exclusively owned by `libc::open`.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        if fd > max_fd {
+            break;
+        }
+        reserved.push(owned);
+    }
+    Ok(reserved)
+}
+
+fn spawn_with_reserved_fds(command: &mut Command) -> io::Result<std::process::Child> {
+    let _reserved = reserve_low_fds_through(4)?;
+    command.spawn()
+}
+
+/// The arguments after `argv[0]`.
+///
+/// `Command` derives the child's `argv[0]` from the program (or an explicit
+/// [`std::os::unix::process::CommandExt::arg0`]), so only the trailing
+/// arguments may be passed via [`Command::args`].
+fn child_args(argv: &[OsString]) -> &[OsString] {
+    argv.get(1..).unwrap_or_default()
+}
+
+/// Builds the child `Command`: same argv, `WG_TUN_FD=3`, `WG_UAPI_FD=4`,
+/// `WG_PROCESS_FOREGROUND=1`, `/dev/null` stdin, and stdout/stderr kept only
+/// when `LOG_LEVEL` is set and not silent (`main.go:180-204`).
+///
+/// Exposed separately from [`daemonize`] so the env/stdio wiring is unit
+/// testable without spawning.
+fn build_child_command(
+    exe: &Path,
+    argv: &[OsString],
+    tun_fd: RawFd,
+    uapi_fd: RawFd,
+    log_level: LogLevel,
+    log_level_set: bool,
+) -> io::Result<Command> {
+    let mut command = Command::new(exe);
+    // Go passes `os.Executable()` as the program and `os.Args` (which includes
+    // `argv[0]`) as the argument vector (`main.go:212-216`). `Command::new`
+    // already sets the child's `argv[0]` to the program path, so passing the
+    // full `argv` here would duplicate it and the child would mis-parse its
+    // first argument as the interface name. Set `argv[0]` explicitly and pass
+    // only the trailing arguments.
+    if let Some(arg0) = argv.first() {
+        command.arg0(arg0);
+    }
+    command.args(child_args(argv));
+    command.env(ENV_WG_TUN_FD, "3");
+    command.env(ENV_WG_UAPI_FD, "4");
+    command.env(ENV_WG_PROCESS_FOREGROUND, "1");
+
+    command.stdin(Stdio::from(open_dev_null()?));
+    if should_keep_stdio(log_level_set, log_level) {
+        command.stdout(Stdio::inherit());
+        command.stderr(Stdio::inherit());
+    } else {
+        command.stdout(Stdio::from(open_dev_null()?));
+        command.stderr(Stdio::from(open_dev_null()?));
+    }
+
+    configure_child_fds(&mut command, tun_fd, uapi_fd);
+    Ok(command)
+}
+
+/// `/dev/null` opened read-write (usable as stdin and as stdout/stderr).
+fn open_dev_null() -> io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/null")
+}
+
+/// Registers the `pre_exec` hook that moves the inherited TUN/UAPI fds to 3/4.
+///
+/// `pre_exec` forces `std::process` to use `fork`+`exec` rather than
+/// `posix_spawn`; between the two it runs only async-signal-safe syscalls.
+fn configure_child_fds(command: &mut Command, tun_fd: RawFd, uapi_fd: RawFd) {
+    // SAFETY: the closure only calls `fcntl`/`dup2`/`close` between fork and
+    // exec and allocates nothing.
+    unsafe {
+        command.pre_exec(move || dup_child_fds(tun_fd, uapi_fd));
+    }
+}
+
+/// # Safety
+/// `src` must be an open file descriptor and `dst` a valid descriptor number
+/// in an async-signal-safe pre-exec context.
+unsafe fn dup2_retry(src: RawFd, dst: RawFd) -> io::Result<()> {
+    loop {
+        // SAFETY: caller guarantees `src` is open and `dst` is valid.
+        if unsafe { libc::dup2(src, dst) } >= 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINTR) {
+            return Err(err);
+        }
+    }
+}
+
+/// Child half of the re-exec: duplicate the inherited TUN/UAPI fds to 3 and 4.
+///
+/// The TUN fd is opened `O_CLOEXEC` and the UAPI socket `SOCK_CLOEXEC`, but Go
+/// deliberately passes both across `exec`, so `dup2` (which clears `CLOEXEC`)
+/// is used. The sources are first moved above 8 with `F_DUPFD` so that if one
+/// source already equals 3 or 4 the two moves cannot clobber each other.
+fn dup_child_fds(tun_fd: RawFd, uapi_fd: RawFd) -> io::Result<()> {
+    // SAFETY: fds inherited from the parent; all calls are async-signal-safe.
+    unsafe {
+        let tun_tmp = libc::fcntl(tun_fd, libc::F_DUPFD, 8);
+        if tun_tmp < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let uapi_tmp = libc::fcntl(uapi_fd, libc::F_DUPFD, 8);
+        if uapi_tmp < 0 {
+            let err = io::Error::last_os_error();
+            libc::close(tun_tmp);
+            return Err(err);
+        }
+
+        let result: io::Result<()> = [(tun_tmp, 3), (uapi_tmp, 4)]
+            .into_iter()
+            .try_for_each(|(src, dst)| dup2_retry(src, dst));
+
+        libc::close(tun_tmp);
+        libc::close(uapi_tmp);
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    fn argv(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn version_alone_is_recognized() {
+        assert_eq!(
+            parse_args(&argv(&["amnezia-rs", "--version"])),
+            Parsed::Version
+        );
+    }
+
+    #[test]
+    fn version_with_extra_args_is_usage() {
+        assert_eq!(
+            parse_args(&argv(&["amnezia-rs", "--version", "x"])),
+            Parsed::Usage
+        );
+    }
+
+    #[test]
+    fn help_flags_are_recognized() {
+        assert_eq!(parse_args(&argv(&["amnezia-rs", "-h"])), Parsed::Help);
+        assert_eq!(parse_args(&argv(&["amnezia-rs", "--help"])), Parsed::Help);
+        // Go has no help flag, so anything longer falls through to usage.
+        assert_eq!(
+            parse_args(&argv(&["amnezia-rs", "--help", "x"])),
+            Parsed::Usage
+        );
+    }
+
+    #[test]
+    fn plain_interface_runs_foreground_false() {
+        assert_eq!(
+            parse_args(&argv(&["amnezia-rs", "awg0"])),
+            Parsed::Run(Cli {
+                foreground: false,
+                iface: "awg0".to_string(),
+                config: None,
+            })
+        );
+    }
+
+    #[test]
+    fn short_and_long_foreground_flags() {
+        for flag in ["-f", "--foreground"] {
+            assert_eq!(
+                parse_args(&argv(&["amnezia-rs", flag, "awg0"])),
+                Parsed::Run(Cli {
+                    foreground: true,
+                    iface: "awg0".to_string(),
+                    config: None,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn missing_interface_is_usage() {
+        assert_eq!(parse_args(&argv(&["amnezia-rs"])), Parsed::Usage);
+        assert_eq!(parse_args(&argv(&["amnezia-rs", "-f"])), Parsed::Usage);
+    }
+
+    #[test]
+    fn too_many_args_is_usage() {
+        assert_eq!(
+            parse_args(&argv(&["amnezia-rs", "awg0", "extra"])),
+            Parsed::Usage
+        );
+        assert_eq!(
+            parse_args(&argv(&["amnezia-rs", "-f", "awg0", "extra"])),
+            Parsed::Usage
+        );
+    }
+
+    #[test]
+    fn config_after_interface_is_parsed() {
+        assert_eq!(
+            parse_args(&argv(&["amnezia-rs", "awg0", "--config", "/etc/awg.conf"])),
+            Parsed::Run(Cli {
+                foreground: false,
+                iface: "awg0".to_string(),
+                config: Some(PathBuf::from("/etc/awg.conf")),
+            })
+        );
+        assert_eq!(
+            parse_args(&argv(&[
+                "amnezia-rs",
+                "--foreground",
+                "awg0",
+                "--config",
+                "/etc/awg.conf",
+            ])),
+            Parsed::Run(Cli {
+                foreground: true,
+                iface: "awg0".to_string(),
+                config: Some(PathBuf::from("/etc/awg.conf")),
+            })
+        );
+    }
+
+    #[test]
+    fn config_without_value_is_usage() {
+        assert_eq!(
+            parse_args(&argv(&["amnezia-rs", "awg0", "--config"])),
+            Parsed::Usage
+        );
+    }
+
+    #[test]
+    fn convert_subcommand_parses_input_and_options() {
+        assert_eq!(
+            parse_args(&argv(&["amnezia-rs", "convert", "export.json"])),
+            Parsed::Convert(ConvertCli {
+                input: PathBuf::from("export.json"),
+                out: None,
+                address_out: None,
+                no_mtu: false,
+            })
+        );
+        assert_eq!(
+            parse_args(&argv(&[
+                "amnezia-rs",
+                "convert",
+                "-",
+                "--no-mtu",
+                "--address-out",
+                "a",
+                "--out",
+                "o",
+            ])),
+            Parsed::Convert(ConvertCli {
+                input: PathBuf::from("-"),
+                out: Some(PathBuf::from("o")),
+                address_out: Some(PathBuf::from("a")),
+                no_mtu: true,
+            })
+        );
+    }
+
+    #[test]
+    fn convert_help_flags_are_recognized() {
+        assert_eq!(
+            parse_args(&argv(&["amnezia-rs", "convert", "--help"])),
+            Parsed::ConvertHelp
+        );
+        assert_eq!(
+            parse_args(&argv(&["amnezia-rs", "convert", "-h"])),
+            Parsed::ConvertHelp
+        );
+    }
+
+    #[test]
+    fn convert_usage_names_the_mtu_line() {
+        // The output is a `--config` file: a UAPI `set` refuses its `mtu=` line.
+        let usage = convert_usage(OsStr::new("amnezia-rs"));
+        assert!(usage.contains("--config file"), "{usage}");
+        assert!(usage.contains("mtu=N"), "{usage}");
+    }
+
+    #[test]
+    fn convert_bad_arguments_are_errors() {
+        for bad in [
+            vec!["amnezia-rs", "convert"],
+            vec!["amnezia-rs", "convert", "--out"],
+            vec!["amnezia-rs", "convert", "--out", "b"],
+            vec!["amnezia-rs", "convert", "a.json", "extra"],
+            vec!["amnezia-rs", "convert", "a.json", "--out"],
+            vec!["amnezia-rs", "convert", "a.json", "--out", "b", "c"],
+            vec![
+                "amnezia-rs",
+                "convert",
+                "a.json",
+                "--out",
+                "b",
+                "--out",
+                "c",
+            ],
+            vec!["amnezia-rs", "convert", "a.json", "--address-out"],
+            vec![
+                "amnezia-rs",
+                "convert",
+                "a.json",
+                "--address-out",
+                "x",
+                "--address-out",
+                "y",
+            ],
+            vec!["amnezia-rs", "convert", "a.json", "--no-mtu", "--no-mtu"],
+        ] {
+            assert!(
+                matches!(parse_args(&argv(&bad)), Parsed::ConvertError(_)),
+                "expected convert error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_fd_accepts_valid_and_rejects_invalid() {
+        assert_eq!(parse_fd("3").unwrap(), 3);
+        assert!(parse_fd("4294967295").is_ok()); // u32::MAX fits Go's ParseUint(_,_,32)
+        assert!(parse_fd("abc").is_err());
+        assert!(parse_fd("-1").is_err());
+        assert!(parse_fd("4294967296").is_err());
+    }
+
+    #[test]
+    fn fd_env_parsing_matrix() {
+        assert_eq!(parse_fd_env(None).unwrap(), None);
+        assert_eq!(parse_fd_env(Some("")).unwrap(), None);
+        assert_eq!(parse_fd_env(Some("3")).unwrap(), Some(3));
+        assert_eq!(parse_fd_env(Some("4")).unwrap(), Some(4));
+        assert!(parse_fd_env(Some("x")).is_err());
+        assert!(parse_fd_env(Some("0x3")).is_err());
+        assert!(parse_fd_env(Some("-1")).is_err());
+    }
+
+    #[test]
+    fn mtu_env_parsing_matrix() {
+        // Unset/empty -> Amnezia-compatible default (1280), not Go's 1420.
+        assert_eq!(resolve_mtu_from(None, None).unwrap(), DEFAULT_MTU);
+        assert_eq!(resolve_mtu_from(Some(""), None).unwrap(), DEFAULT_MTU);
+        assert_eq!(DEFAULT_MTU, 1280);
+        // Explicit override.
+        assert_eq!(resolve_mtu_from(Some("1420"), None).unwrap(), 1420);
+        assert_eq!(resolve_mtu_from(Some("1280"), None).unwrap(), 1280);
+        // Rejects zero / non-numeric / negative, and what no TUN device takes
+        // (`config::parse_mtu`).
+        for bad in ["0", "abc", "-1", "+1280", "67", "65536"] {
+            let err = resolve_mtu_from(Some(bad), None).unwrap_err();
+            assert!(
+                err.to_string().starts_with("invalid WG_MTU: "),
+                "{bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn mtu_precedence_is_env_then_config_then_default() {
+        assert_eq!(resolve_mtu_from(None, Some(1400)).unwrap(), 1400);
+        // An empty `WG_MTU` is unset (Go's `os.Getenv(...) == ""`), so the
+        // config's `mtu=` line still counts.
+        assert_eq!(resolve_mtu_from(Some(""), Some(1400)).unwrap(), 1400);
+        assert_eq!(resolve_mtu_from(Some("1300"), Some(1400)).unwrap(), 1300);
+        // An invalid `WG_MTU` is an error, not a fall-back to the config.
+        assert!(resolve_mtu_from(Some("abc"), Some(1400)).is_err());
+    }
+
+    #[test]
+    fn workers_env_parsing_matrix() {
+        // Unset/empty -> one per CPU, clamped to 1..=DEFAULT_MAX_WORKERS.
+        assert_eq!(resolve_workers_from(None, 2).unwrap(), 2);
+        assert_eq!(resolve_workers_from(None, 4).unwrap(), DEFAULT_MAX_WORKERS);
+        assert_eq!(
+            resolve_workers_from(Some(""), 16).unwrap(),
+            DEFAULT_MAX_WORKERS
+        );
+        assert_eq!(resolve_workers_from(None, 1).unwrap(), 1);
+        assert_eq!(resolve_workers_from(None, 0).unwrap(), 1);
+        // Explicit value wins over the CPU count, the inline path included.
+        assert_eq!(resolve_workers_from(Some("1"), 8).unwrap(), 1);
+        assert_eq!(resolve_workers_from(Some("12"), 2).unwrap(), 12);
+        assert_eq!(resolve_workers_from(Some("64"), 2).unwrap(), MAX_WORKERS);
+        // Rejects zero / too many / non-numeric / negative.
+        assert!(resolve_workers_from(Some("0"), 8).is_err());
+        assert!(resolve_workers_from(Some("65"), 8).is_err());
+        assert!(resolve_workers_from(Some("four"), 8).is_err());
+        assert!(resolve_workers_from(Some("-1"), 8).is_err());
+    }
+
+    #[test]
+    fn udp_offload_env_parsing_matrix() {
+        assert!(resolve_udp_offload_from(None).unwrap());
+        assert!(resolve_udp_offload_from(Some("")).unwrap());
+        assert!(resolve_udp_offload_from(Some("1")).unwrap());
+        assert!(!resolve_udp_offload_from(Some("0")).unwrap());
+        assert!(resolve_udp_offload_from(Some("yes")).is_err());
+        assert!(resolve_udp_offload_from(Some("2")).is_err());
+    }
+
+    #[test]
+    fn should_keep_stdio_matches_go() {
+        assert!(!should_keep_stdio(false, LogLevel::Error));
+        assert!(should_keep_stdio(true, LogLevel::Error));
+        assert!(should_keep_stdio(true, LogLevel::Verbose));
+        assert!(!should_keep_stdio(true, LogLevel::Silent));
+    }
+
+    #[test]
+    fn version_banner_mentions_the_binary() {
+        let version = format_version();
+        assert!(version.starts_with("amnezia-rs "));
+        assert!(version.contains("Userspace AmneziaWG daemon for "));
+    }
+
+    #[test]
+    fn child_args_have_no_duplicated_program_name() {
+        // Go passes `os.Args` (argv[0] included); Rust's `Command` already sets
+        // argv[0] from the program, so only the trailing args must be passed or
+        // the re-exec'd child sees a duplicated program name and prints usage.
+        assert_eq!(
+            child_args(&argv(&["amnezia-rs", "-f", "awg0"])),
+            argv(&["-f", "awg0"]).as_slice()
+        );
+        assert_eq!(
+            child_args(&argv(&["amnezia-rs", "awg0", "--config", "/c"])),
+            argv(&["awg0", "--config", "/c"]).as_slice()
+        );
+        assert!(child_args(&argv(&["amnezia-rs"])).is_empty());
+        assert!(child_args(&[]).is_empty());
+    }
+
+    #[test]
+    fn child_command_environment_matches_go() {
+        let command = build_child_command(
+            Path::new("/usr/bin/amnezia-rs"),
+            &argv(&["amnezia-rs", "-f", "awg0"]),
+            -1,
+            -1,
+            LogLevel::Error,
+            false,
+        )
+        .unwrap();
+        let envs: std::collections::HashMap<_, _> = command
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(envs.get(ENV_WG_TUN_FD).unwrap().as_deref(), Some("3"));
+        assert_eq!(envs.get(ENV_WG_UAPI_FD).unwrap().as_deref(), Some("4"));
+        assert_eq!(
+            envs.get(ENV_WG_PROCESS_FOREGROUND).unwrap().as_deref(),
+            Some("1")
+        );
+        assert_eq!(command.get_program(), OsStr::new("/usr/bin/amnezia-rs"));
+        // Only `argv[1..]`; `argv[0]` is set via `arg0` (not inspectable here).
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args, argv(&["-f", "awg0"]));
+    }
+
+    /// Proves the `pre_exec` hook lands the inherited TUN/UAPI fds on 3 and 4
+    /// (and does not swap them): the child reads `TUN` from fd 3 and `UAPI` from
+    /// fd 4. Ignored by default because it spawns `/bin/sh`; run with
+    /// `cargo test --bin amnezia-rs -- --ignored`.
+    #[test]
+    #[ignore = "spawns /bin/sh; run explicitly with --ignored"]
+    fn dup_child_fds_maps_tun_to_3_and_uapi_to_4() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+
+        let (tun, mut tun_peer) = UnixStream::pair().unwrap();
+        let (uapi, mut uapi_peer) = UnixStream::pair().unwrap();
+        tun_peer.write_all(b"TUN\n").unwrap();
+        tun_peer.shutdown(std::net::Shutdown::Write).unwrap();
+        uapi_peer.write_all(b"UAPI\n").unwrap();
+        uapi_peer.shutdown(std::net::Shutdown::Write).unwrap();
+
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("read t <&3; read u <&4; printf '%s:%s' \"$t\" \"$u\"");
+        configure_child_fds(&mut command, tun.as_raw_fd(), uapi.as_raw_fd());
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "child failed: {output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "TUN:UAPI",
+            "fd 3 must carry the TUN stream and fd 4 the UAPI stream"
+        );
+    }
+
+    /// End-to-end check of [`build_child_command`]: the spawned child sees only
+    /// the trailing args (no duplicated `argv[0]`), the fd env vars, and the
+    /// TUN/UAPI fds on 3/4. Ignored by default because it spawns `/bin/sh`.
+    #[test]
+    #[ignore = "spawns /bin/sh; run explicitly with --ignored"]
+    fn build_child_command_passes_trailing_args_env_and_fds() {
+        use std::os::unix::net::UnixStream;
+
+        let (tun, _tun_peer) = UnixStream::pair().unwrap();
+        let (uapi, _uapi_peer) = UnixStream::pair().unwrap();
+        let script = "printf '%s %s %s' \"$WG_TUN_FD\" \"$WG_UAPI_FD\" \"$WG_PROCESS_FOREGROUND\"";
+        let mut command = build_child_command(
+            Path::new("/bin/sh"),
+            // `argv[0]` is the program name; only `-c <script>` is forwarded.
+            &argv(&["amnezia-rs", "-c", script]),
+            tun.as_raw_fd(),
+            uapi.as_raw_fd(),
+            LogLevel::Error,
+            true,
+        )
+        .unwrap();
+        command.stdout(Stdio::piped());
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "child failed: {output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "3 4 1",
+            "child must see WG_TUN_FD=3, WG_UAPI_FD=4, WG_PROCESS_FOREGROUND=1"
+        );
+    }
+
+    #[test]
+    fn load_config_rejects_invalid_uapi_syntax_upfront() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "awg-main-config-{}-{:?}.conf",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, "private_key=not-hex\n").unwrap();
+        let err = load_config(&path).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(err, amnezia_rs::config::ConfigError::Ipc(_)));
+    }
+
+    #[test]
+    fn should_fallback_no_vnet_only_for_einval_and_eopnotsupp() {
+        assert!(should_fallback_no_vnet(&io::Error::from_raw_os_error(
+            libc::EINVAL
+        )));
+        assert!(should_fallback_no_vnet(&io::Error::from_raw_os_error(
+            libc::EOPNOTSUPP
+        )));
+        assert!(!should_fallback_no_vnet(&io::Error::from_raw_os_error(
+            libc::EPERM
+        )));
+        assert!(!should_fallback_no_vnet(&io::Error::from_raw_os_error(
+            libc::EBUSY
+        )));
+        assert!(!should_fallback_no_vnet(&io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "bad name"
+        )));
+    }
+
+    #[test]
+    fn reserve_low_fds_through_fills_gaps_up_to_limit() {
+        let reserved = reserve_low_fds_through(4).unwrap();
+        for owned in &reserved {
+            assert!(owned.as_raw_fd() <= 4);
+        }
+        // Opening another fd while `reserved` is held must receive fd > 4.
+        // SAFETY: static C-string path; fd is closed via `OwnedFd`.
+        let next = unsafe {
+            let fd = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+            assert!(fd >= 0);
+            OwnedFd::from_raw_fd(fd)
+        };
+        assert!(next.as_raw_fd() > 4, "got fd {}", next.as_raw_fd());
+        drop(next);
+        drop(reserved);
+    }
+}

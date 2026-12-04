@@ -1,0 +1,2818 @@
+//! Inbound data path (`receive.go`).
+//!
+//! Single-threaded port (T1.12): the epoll loop reads each UDP fd, dispatches
+//! by message type, runs cookie/MAC and handshake validation, decrypts
+//! transport messages inline (replay-filtered per keypair), checks the inner
+//! source against allowed-IPs and writes to the TUN, then updates the timers.
+//!
+//! AmneziaWG obfuscation is handled up front (T2.5): the header-protection
+//! keystream drives [`determine_packet_type_and_padding`]
+//! (`receive.go:605-660`), which recovers the message kind and `S1`-`S4` pad by
+//! de-randomizing the candidate `Type` against each `H1`-`H4` range. The pad and
+//! random trailer are stripped, the obfuscated fields un-XORed, and the result
+//! handed to the Phase-1 WireGuard handlers below.
+
+use super::device::Logger;
+use super::sink::Sink;
+use super::snapshot::Snapshot;
+use crate::conn::UdpBind;
+use crate::tun::Tun;
+use std::collections::VecDeque;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread::Thread;
+use std::time::{Duration, Instant};
+
+use super::gso::{Coalescer, Push};
+use crate::awg::hdrprot;
+use crate::conn::{Endpoint, IpFamily, RecvBatch, RECV_BATCH};
+use crate::crypto::{PublicKey, TAG_SIZE};
+use crate::device::device::AwgParams;
+use crate::util::UintRange;
+
+use super::device::{Device, IndexKind};
+use super::noise::{
+    MessageCookieReply, MessageInitiation, MessageResponse, MESSAGE_COOKIE_REPLY_SIZE,
+    MESSAGE_COOKIE_REPLY_TYPE, MESSAGE_INITIATION_SIZE, MESSAGE_INITIATION_TYPE,
+    MESSAGE_KEEPALIVE_SIZE, MESSAGE_RESPONSE_SIZE, MESSAGE_RESPONSE_TYPE,
+    MESSAGE_TRANSPORT_HEADER_SIZE, MESSAGE_TRANSPORT_OFFSET_CONTENT,
+    MESSAGE_TRANSPORT_OFFSET_COUNTER, MESSAGE_TRANSPORT_OFFSET_RECEIVER, MESSAGE_TRANSPORT_SIZE,
+    MESSAGE_TRANSPORT_TYPE, MESSAGE_UNKNOWN_TYPE,
+};
+use super::peer::{Keypair, Peer, REJECT_AFTER_MESSAGES};
+use super::pool::Pool;
+use super::send::{unix_now_nanos, IPV4_HEADER_LEN, IPV6_HEADER_LEN};
+
+/// IPv4 source offset (`IPv4offsetSrc`).
+const IPV4_OFFSET_SRC: usize = 12;
+/// IPv6 source offset (`IPv6offsetSrc`).
+const IPV6_OFFSET_SRC: usize = 8;
+
+/// Maximum datagrams drained from one UDP fd per loop wake.
+const UDP_RECV_BATCH: usize = 128;
+
+/// Source address and on-wire length of a raw IPv4/IPv6 packet
+/// (`receive.go:529-562`). `None` means the packet is malformed and must be
+/// dropped without touching state.
+fn ip_src_and_len(packet: &[u8]) -> Option<(IpAddr, usize)> {
+    if packet.is_empty() {
+        return None;
+    }
+    match packet[0] >> 4 {
+        4 => {
+            if packet.len() < IPV4_HEADER_LEN {
+                return None;
+            }
+            let total = u16::from_be_bytes([packet[2], packet[3]]) as usize;
+            if total < IPV4_HEADER_LEN || total > packet.len() {
+                return None;
+            }
+            let src = IpAddr::V4(Ipv4Addr::new(
+                packet[IPV4_OFFSET_SRC],
+                packet[IPV4_OFFSET_SRC + 1],
+                packet[IPV4_OFFSET_SRC + 2],
+                packet[IPV4_OFFSET_SRC + 3],
+            ));
+            Some((src, total))
+        }
+        6 => {
+            if packet.len() < IPV6_HEADER_LEN {
+                return None;
+            }
+            let payload = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+            let total = payload + IPV6_HEADER_LEN;
+            if total > packet.len() {
+                return None;
+            }
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&packet[IPV6_OFFSET_SRC..IPV6_OFFSET_SRC + 16]);
+            Some((IpAddr::V6(Ipv6Addr::from(octets)), total))
+        }
+        _ => None,
+    }
+}
+
+/// `applyHash` (`receive.go:599-604`): XORs the 4-byte candidate `Type` field
+/// with the header-protection keystream at offset 0.
+fn apply_hash4(src: &[u8], type_hash: &[u8; 4]) -> [u8; 4] {
+    [
+        src[0] ^ type_hash[0],
+        src[1] ^ type_hash[1],
+        src[2] ^ type_hash[2],
+        src[3] ^ type_hash[3],
+    ]
+}
+
+/// Whether the de-obfuscated `Type` at offset `padding` falls in `header`
+/// (`applyHash` and `header.Contains`, `receive.go:619-622`).
+fn type_in(packet: &[u8], type_hash: &[u8; 4], padding: u32, header: UintRange) -> bool {
+    packet
+        .get(padding as usize..padding as usize + 4)
+        .is_some_and(|field| header.contains(u32::from_le_bytes(apply_hash4(field, type_hash))))
+}
+
+/// `DeterminePacketTypeAndPadding` (`receive.go:605-660`). Returns
+/// `(message_size, message_type, padding)`; `(0, MESSAGE_UNKNOWN_TYPE, 0)` means
+/// "drop".
+///
+/// Go tests initiation, response and cookie, each at `size == S+message` or,
+/// with random trailers, at `size > S+message`, and only then transport. A
+/// full-size transport datagram is longer than every padded handshake message,
+/// so each relaxed test admits it too, and all that is left is the `Type`
+/// range, read at that kind's offset where a transport datagram holds random
+/// bytes: each of H1-H3 took its width over 2^32 of the received transport
+/// datagrams, which then died at MAC1 (#186; 16 % with that issue's ranges).
+///
+/// So the relaxed tests come after transport here, as in PR #183: the exact
+/// sizes first, in Go's order, then transport, then the relaxed sizes in Go's
+/// order. Without random trailers this is Go's order. The classification never
+/// reaches the wire: peers see no difference. What the order trades:
+/// - A handshake message with a trailer meets the transport test first, which
+///   takes H4's width over 2^32 of them (1.2 % at a width of 50 million); one
+///   taken is dropped at the receiver-index lookup, and the handshake retried.
+///   The UDP window starts at 500 bytes (`DefaultUdpWindow`), so nearly every
+///   handshake message carries a trailer, the first initiation included.
+///   Nothing is taken with a single-value H4, or when S4 equals the message's
+///   own S: the transport test then reads its real `Type`, outside H4.
+/// - Exact sizes keep their priority. A handshake message whose random trailer
+///   happens to be empty meets its own exact test before transport or any
+///   relaxed test. That is unambiguous only when the three padded sizes differ,
+///   which nothing requires; with equal ones, Go's order decides. A transport
+///   datagram exactly that long is still taken by that exact test at its H's
+///   width over 2^32, as in Go without random trailers.
+/// - PR #183 instead goes back to Go's whole order for a datagram exactly as
+///   long as some padded handshake, where an earlier kind's relaxed test can
+///   still take a later kind's exact-size message, or a transport datagram of
+///   that length. Here, in exchange, a handshake message whose trailer makes it
+///   exactly as long as another kind's padded size meets the transport test
+///   first, and that kind's exact test too when it comes later in Go's order:
+///   a loss neither Go nor PR #183 has, for the one trailer length out of the
+///   `udpWindow - size` the sender draws from.
+pub(super) fn determine_packet_type_and_padding(
+    params: &AwgParams,
+    packet: &[u8],
+    type_hash: &[u8; 4],
+) -> (usize, u32, u32) {
+    // Every test written out: this runs for every datagram, and a table of
+    // the three kinds, built on each call and looped over, cost more than the
+    // tests themselves.
+    let size = packet.len();
+    let initiation = params.s1 as usize + MESSAGE_INITIATION_SIZE;
+    let response = params.s2 as usize + MESSAGE_RESPONSE_SIZE;
+    let cookie = params.s3 as usize + MESSAGE_COOKIE_REPLY_SIZE;
+
+    if size == initiation && type_in(packet, type_hash, params.s1, params.h1) {
+        return (MESSAGE_INITIATION_SIZE, MESSAGE_INITIATION_TYPE, params.s1);
+    }
+    if size == response && type_in(packet, type_hash, params.s2, params.h2) {
+        return (MESSAGE_RESPONSE_SIZE, MESSAGE_RESPONSE_TYPE, params.s2);
+    }
+    if size == cookie && type_in(packet, type_hash, params.s3, params.h3) {
+        return (
+            MESSAGE_COOKIE_REPLY_SIZE,
+            MESSAGE_COOKIE_REPLY_TYPE,
+            params.s3,
+        );
+    }
+
+    // Transport is accepted for any `size >= S4 + MessageTransportSize`
+    // (`receive.go:651`), independent of `random_trailers`.
+    if size >= params.s4 as usize + MESSAGE_TRANSPORT_SIZE
+        && type_in(packet, type_hash, params.s4, params.h4)
+    {
+        return (MESSAGE_TRANSPORT_SIZE, MESSAGE_TRANSPORT_TYPE, params.s4);
+    }
+
+    if params.random_trailers {
+        if size > initiation && type_in(packet, type_hash, params.s1, params.h1) {
+            return (MESSAGE_INITIATION_SIZE, MESSAGE_INITIATION_TYPE, params.s1);
+        }
+        if size > response && type_in(packet, type_hash, params.s2, params.h2) {
+            return (MESSAGE_RESPONSE_SIZE, MESSAGE_RESPONSE_TYPE, params.s2);
+        }
+        if size > cookie && type_in(packet, type_hash, params.s3, params.h3) {
+            return (
+                MESSAGE_COOKIE_REPLY_SIZE,
+                MESSAGE_COOKIE_REPLY_TYPE,
+                params.s3,
+            );
+        }
+    }
+
+    (0, MESSAGE_UNKNOWN_TYPE, 0)
+}
+
+/// Receive-side scratch: the plaintext buffer and the TUN coalescer. Whoever
+/// runs the receive path owns one; the single-threaded device keeps its own.
+#[derive(Default)]
+pub(super) struct RxScratch {
+    plain: Vec<u8>,
+    gso: Coalescer,
+}
+
+/// What the receive path writes to, bundled so it travels as one argument.
+#[derive(Clone, Copy)]
+pub(super) struct RxIo<'a> {
+    pub(super) tun: Option<&'a Tun>,
+    pub(super) logger: Logger,
+}
+
+/// Drains up to [`UDP_RECV_BATCH`] datagrams from `bind` for `family`
+/// (`RoutineReceiveIncoming`, `receive.go:75`).
+pub(super) fn recv_batched<S: Sink>(
+    sink: &mut S,
+    bind: &UdpBind,
+    io: RxIo<'_>,
+    family: IpFamily,
+    batch: &mut RecvBatch,
+    scratch: &mut RxScratch,
+) {
+    let mut snapshot = sink.current_snapshot();
+    let mut cached: Option<SessionEntry> = None;
+    let rounds = UDP_RECV_BATCH.div_ceil(batch.len().max(1));
+    for _ in 0..rounds {
+        match bind.recv_batch(family, batch) {
+            Ok(count) => {
+                let now = Instant::now();
+                for index in 0..count {
+                    let segment = batch.segment_size(index);
+                    // A slot the kernel filled with an address family this
+                    // build cannot represent is dropped, as it would be by the
+                    // single-datagram path.
+                    if let Some((payload, endpoint)) = batch.slot_mut(index) {
+                        if segment == 0 || segment >= payload.len() {
+                            handle_datagram(
+                                sink,
+                                &mut snapshot,
+                                &mut cached,
+                                io,
+                                payload,
+                                endpoint,
+                                now,
+                                scratch,
+                            );
+                        } else {
+                            // A coalesced receive: consecutive datagrams from
+                            // one sender, each `segment` bytes but the last,
+                            // un-masked where they lie.
+                            for packet in payload.chunks_mut(segment) {
+                                handle_datagram(
+                                    sink,
+                                    &mut snapshot,
+                                    &mut cached,
+                                    io,
+                                    packet,
+                                    endpoint.clone(),
+                                    now,
+                                    scratch,
+                                );
+                            }
+                        }
+                    }
+                    if sink.closing() {
+                        return;
+                    }
+                }
+                // A short batch means the socket queue is empty; another call
+                // would only return `WouldBlock`.
+                if count < batch.len() {
+                    return;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => return,
+            Err(err) => {
+                io.logger.verbosef(format_args!(
+                    "Failed to receive {} packet: {err}",
+                    if matches!(family, IpFamily::V4) {
+                        "v4"
+                    } else {
+                        "v6"
+                    }
+                ));
+                let fd_gone =
+                    matches!(err.raw_os_error(), Some(libc::EBADF) | Some(libc::ENOTSOCK));
+                sink.receive_failed(family, fd_gone);
+                return;
+            }
+        }
+        if sink.closing() {
+            return;
+        }
+    }
+}
+
+/// What a datagram turned out to be once un-masked.
+enum Datagram {
+    /// A transport message at this offset of the datagram, at least
+    /// `MESSAGE_TRANSPORT_SIZE` bytes long.
+    Transport(usize),
+    /// An initiation, response or cookie reply: its type and where it sits.
+    Handshake(u32, Range<usize>),
+}
+
+/// Rebuilds the header-protection keystream, recovers `(msgSize, msgType, S
+/// padding)` via [`determine_packet_type_and_padding`] and un-XORs the
+/// obfuscated fields where the datagram lies (`receive.go:136-263`). `None`
+/// for anything to drop.
+fn unmask(params: &AwgParams, logger: Logger, packet: &mut [u8]) -> Option<Datagram> {
+    // `MinMessageSize` (`constants.go:31`).
+    if packet.len() < MESSAGE_KEEPALIVE_SIZE {
+        return None;
+    }
+
+    // `cip`/`typeHash` (`receive.go:144-154`): the keystream over a zeroed
+    // 4-byte buffer yields the XOR mask for the randomized `Type`. The fields
+    // un-XORed below take the keystream from its start as well, so one block
+    // serves both whenever they fit in it, as a transport header always does.
+    let hp_enabled = !params.header_protection_key.is_zero();
+    let mut keystream = if hp_enabled {
+        let mut buf = crate::util::ZeroizeGuard::new([0u8; 64]);
+        hdrprot::fill_keystream_from_pad(&params.header_protection_key, packet, &mut buf)
+            .then_some(buf)
+    } else {
+        None
+    };
+    let type_hash: &[u8; 4] = match &keystream {
+        Some(ks) => ks[..4].try_into().unwrap(),
+        None => &[0u8; 4],
+    };
+
+    let (msg_size, msg_type, padding) =
+        determine_packet_type_and_padding(params, packet, type_hash);
+    if msg_type == MESSAGE_UNKNOWN_TYPE {
+        logger.verbosef(format_args!("Received message with unknown type"));
+        return None;
+    }
+    let padding = padding as usize;
+    if padding > packet.len() {
+        return None;
+    }
+
+    // Un-XOR the obfuscated fields where the datagram already sits.
+    if hp_enabled {
+        let end = match msg_type {
+            MESSAGE_TRANSPORT_TYPE => padding + MESSAGE_TRANSPORT_HEADER_SIZE,
+            MESSAGE_INITIATION_TYPE => padding + MESSAGE_INITIATION_SIZE,
+            MESSAGE_RESPONSE_TYPE => padding + MESSAGE_RESPONSE_SIZE,
+            MESSAGE_COOKIE_REPLY_TYPE => padding + MESSAGE_COOKIE_REPLY_SIZE,
+            _ => return None,
+        };
+        if end <= packet.len() {
+            // Applying a fresh keystream over `[0..end)` equals Go's
+            // `applyHash` on `[0..4)` plus the continued stream on `[4..end)`.
+            if let Some(ks) = keystream.as_mut() {
+                if end - padding <= ks.len() {
+                    let fields = &mut packet[padding..end];
+                    for (byte, key) in fields.iter_mut().zip(ks.iter()) {
+                        *byte ^= key;
+                    }
+                } else {
+                    let (pad, rest) = packet.split_at_mut(padding);
+                    hdrprot::apply_with_pad(
+                        &params.header_protection_key,
+                        pad,
+                        &mut rest[..end - padding],
+                    );
+                }
+            }
+        }
+    }
+
+    if msg_type == MESSAGE_TRANSPORT_TYPE {
+        if packet.len() - padding < MESSAGE_TRANSPORT_SIZE {
+            return None;
+        }
+        return Some(Datagram::Transport(padding));
+    }
+    if padding + msg_size > packet.len() {
+        return None;
+    }
+    Some(Datagram::Handshake(msg_type, padding..padding + msg_size))
+}
+
+/// Dispatches one received datagram on the calling thread: un-masks it, then
+/// hands transport messages to [`handle_transport`] and everything else to the
+/// control plane.
+#[allow(clippy::too_many_arguments)]
+fn handle_datagram<S: Sink>(
+    sink: &mut S,
+    snapshot: &mut Arc<Snapshot>,
+    cached: &mut Option<SessionEntry>,
+    io: RxIo<'_>,
+    packet: &mut [u8],
+    endpoint: Endpoint,
+    now: Instant,
+    scratch: &mut RxScratch,
+) {
+    let kind = unmask(snapshot.params(), io.logger, packet);
+    match kind {
+        Some(Datagram::Transport(at)) => handle_transport(
+            sink,
+            snapshot,
+            cached,
+            io,
+            &packet[at..],
+            endpoint,
+            now,
+            scratch,
+        ),
+        Some(Datagram::Handshake(msg_type, range)) => {
+            sink.handshake_message(msg_type, &packet[range], endpoint, now)
+        }
+        None => {}
+    }
+}
+
+/// Resolved transport session cached per batch to avoid repeated `IndexTable`,
+/// peer-table, `Peer::keypairs.read()`, and `Arc` refcount bouncing across
+/// consecutive packets from the same peer.
+struct SessionEntry {
+    receiver: u32,
+    peer_key: PublicKey,
+    peer: Arc<Peer>,
+    keypair: Arc<Keypair>,
+}
+
+/// Parses `(receiver, counter)` from a transport message if it is large enough.
+#[inline]
+fn parse_transport_header(message: &[u8]) -> Option<(u32, u64)> {
+    if message.len() < MESSAGE_TRANSPORT_SIZE {
+        return None;
+    }
+    let receiver = u32::from_le_bytes(
+        message[MESSAGE_TRANSPORT_OFFSET_RECEIVER..MESSAGE_TRANSPORT_OFFSET_RECEIVER + 4]
+            .try_into()
+            .ok()?,
+    );
+    let counter = u64::from_le_bytes(
+        message[MESSAGE_TRANSPORT_OFFSET_COUNTER..MESSAGE_TRANSPORT_OFFSET_COUNTER + 8]
+            .try_into()
+            .ok()?,
+    );
+    Some((receiver, counter))
+}
+
+/// Resolves a `receiver` index against `snapshot` (refreshing once on miss or
+/// handshake index), returning `(peer_key, peer, keypair)` if valid and
+/// unexpired at `now`.
+fn resolve_session<S: Sink>(
+    sink: &mut S,
+    snapshot: &mut Arc<Snapshot>,
+    receiver: u32,
+    now: Instant,
+) -> Option<SessionEntry> {
+    // Look up the keypair by the receiver index. The view may predate a
+    // handshake that finished earlier in this very batch: as a client, the
+    // server's first data often arrives right behind its response, whose
+    // processing just turned this index from a handshake into a keypair. So a
+    // miss, or an entry that is still a handshake, gets one fresh look before
+    // the packet is dropped.
+    let entry = match snapshot.lookup_index(receiver) {
+        Some(entry) if entry.kind == IndexKind::Keypair => entry,
+        _ => {
+            let fresh = sink.current_snapshot();
+            if Arc::ptr_eq(&fresh, snapshot) {
+                return None;
+            }
+            *snapshot = fresh;
+            match snapshot.lookup_index(receiver) {
+                Some(entry) if entry.kind == IndexKind::Keypair => entry,
+                _ => return None,
+            }
+        }
+    };
+    let peer_key = entry.peer;
+
+    let expire = snapshot.params().keychain_expire_time();
+    let peer = Arc::clone(snapshot.peer(&peer_key)?);
+    // One lookup per session per batch. The `Arc` is the very pair the batch is
+    // opened with, and the counter is checked against that same pair even if a
+    // rekey rotates the slots in between.
+    let keypair = peer.keypair_by_local_index(receiver)?;
+    if now.saturating_duration_since(keypair.created()) >= expire {
+        return None;
+    }
+    Some(SessionEntry {
+        receiver,
+        peer_key,
+        peer,
+        keypair,
+    })
+}
+
+/// Resolves `(receiver, counter)` for `handle_transport`, reusing `cached`
+/// across consecutive packets with the same `receiver`.
+#[inline]
+fn resolve_inline<'a, S: Sink>(
+    sink: &mut S,
+    snapshot: &mut Arc<Snapshot>,
+    cached: &'a mut Option<SessionEntry>,
+    message: &[u8],
+    now: Instant,
+) -> Option<(&'a SessionEntry, u64)> {
+    let (receiver, counter) = parse_transport_header(message)?;
+    let hit = cached
+        .as_ref()
+        .is_some_and(|entry| entry.receiver == receiver);
+    if !hit {
+        *cached = resolve_session(sink, snapshot, receiver, now);
+        return cached.as_ref().map(|entry| (entry, counter));
+    }
+    let entry = cached.as_ref()?;
+    let expire = snapshot.params().keychain_expire_time();
+    if now.saturating_duration_since(entry.keypair.created()) >= expire {
+        return None;
+    }
+    Some((entry, counter))
+}
+
+/// Opens a transport message's content (`[ciphertext][tag]`, counter nonce,
+/// empty AAD) into `plain`; `false` when it does not authenticate.
+fn open_transport(keypair: &Keypair, counter: u64, content: &[u8], plain: &mut Vec<u8>) -> bool {
+    if content.len() < TAG_SIZE {
+        return false;
+    }
+    // `resize` keeps the existing allocation: in steady state this neither
+    // allocates nor zeroes, because `open` overwrites every byte anyway.
+    plain.resize(content.len() - TAG_SIZE, 0);
+    let mut nonce = [0u8; 12];
+    nonce[4..].copy_from_slice(&counter.to_le_bytes());
+    keypair
+        .recv_cipher()
+        .open(plain, &nonce, &[], content)
+        .is_ok()
+}
+
+/// The in-order half after opening (`receive.go:482-597`): the replay check,
+/// keypair confirmation, keepalive or data, the allowed-IP check, accounting,
+/// the TUN write and the timer bookkeeping.
+#[allow(clippy::too_many_arguments)]
+fn finish_transport<S: Sink>(
+    sink: &mut S,
+    snapshot: &Snapshot,
+    io: RxIo<'_>,
+    session: &SessionEntry,
+    counter: u64,
+    endpoint: &Endpoint,
+    now: Instant,
+    plain: &[u8],
+    gso: &mut Coalescer,
+) {
+    // Replay filter, on the pair already in hand; it locks itself.
+    if !session
+        .keypair
+        .validate_counter(counter, REJECT_AFTER_MESSAGES)
+    {
+        return;
+    }
+    finish_transport_validated(sink, snapshot, io, session, endpoint, now, plain, gso);
+}
+
+/// Completes a transport packet whose anti-replay counter has already been
+/// accepted under [`Keypair::replay_filter`].
+#[allow(clippy::too_many_arguments)]
+fn finish_transport_validated<S: Sink>(
+    sink: &mut S,
+    snapshot: &Snapshot,
+    io: RxIo<'_>,
+    session: &SessionEntry,
+    endpoint: &Endpoint,
+    now: Instant,
+    plain: &[u8],
+    gso: &mut Coalescer,
+) {
+    let SessionEntry {
+        receiver,
+        peer_key,
+        peer,
+        keypair: _,
+    } = session;
+
+    // Promote an incoming keypair once we have seen it on the wire. The slot
+    // rotation happens on the peer itself; the index-table cleanup and the
+    // handshake-complete timers belong to the control plane.
+    let mut confirmed = false;
+    if let Some(removed) = peer.received_with_keypair(*receiver) {
+        peer.set_endpoint_ref(endpoint);
+        sink.keypair_confirmed(peer_key, removed, unix_now_nanos());
+        confirmed = true;
+    }
+
+    // Keepalive = empty payload or a zero first byte; otherwise route to TUN.
+    // `dataPacketReceived` is set for any non-keepalive packet *before* the
+    // version/allowed-IP checks (`receive.go:523-527`).
+    let is_keepalive = plain.is_empty() || plain[0] == 0;
+    let mut tun_len: Option<usize> = None;
+    let mut data_received = false;
+    if !is_keepalive {
+        data_received = true;
+        if let Some((src, length)) = ip_src_and_len(plain) {
+            if snapshot.route(src) == Some(*peer_key) {
+                tun_len = Some(length);
+            } else {
+                io.logger.verbosef(format_args!(
+                    "{} packet with disallowed source address from {}",
+                    if src.is_ipv4() { "IPv4" } else { "IPv6" },
+                    super::peer::PeerName(peer_key)
+                ));
+            }
+        } else if !matches!(plain[0] >> 4, 4 | 6) {
+            // Go drops a v4 or v6 packet of a bad length without a word.
+            io.logger.verbosef(format_args!(
+                "Packet with invalid IP version from {}",
+                super::peer::PeerName(peer_key)
+            ));
+        }
+    } else {
+        io.logger.verbosef(format_args!(
+            "{} - Receiving keepalive packet",
+            super::peer::PeerName(peer_key)
+        ));
+    }
+
+    let decrypted_len = plain.len();
+    let s4 = snapshot.params().s4;
+    peer.set_endpoint_ref(endpoint);
+    peer.add_rx_bytes((decrypted_len + MESSAGE_TRANSPORT_SIZE) as u64);
+    // `receive.go:518-521`: grow the UDP window to the on-wire size
+    // (`elem.padding` is the S4 transport pad).
+    peer.grow_udp_window((decrypted_len + MESSAGE_TRANSPORT_HEADER_SIZE) as u32 + s4);
+
+    if let Some(length) = tun_len {
+        // Straight out of the decryption buffer: no second copy.
+        write_to_tun(sink, io, &plain[..length], gso);
+    }
+
+    sink.transport_received(peer_key, now, data_received, confirmed);
+}
+
+/// Handles a transport (data/keepalive) message on the calling thread
+/// (`receive.go:172-219`, `:280-309`, `:482-597`): lookup, opening and the
+/// in-order half, one after another.
+#[allow(clippy::too_many_arguments)]
+fn handle_transport<S: Sink>(
+    sink: &mut S,
+    snapshot: &mut Arc<Snapshot>,
+    cached: &mut Option<SessionEntry>,
+    io: RxIo<'_>,
+    message: &[u8],
+    endpoint: Endpoint,
+    now: Instant,
+    scratch: &mut RxScratch,
+) {
+    let Some((session, counter)) = resolve_inline(sink, snapshot, cached, message, now) else {
+        return;
+    };
+    let RxScratch { plain, gso } = scratch;
+    let content = &message[MESSAGE_TRANSPORT_OFFSET_CONTENT..];
+    if !open_transport(&session.keypair, counter, content, plain) {
+        return;
+    }
+    finish_transport(
+        sink, snapshot, io, session, counter, &endpoint, now, plain, gso,
+    );
+}
+
+/// Hand one decrypted packet to the TUN, coalescing where possible.
+fn write_to_tun<S: Sink>(sink: &mut S, io: RxIo<'_>, data: &[u8], gso: &mut Coalescer) {
+    if !io.tun.is_some_and(|tun| tun.has_vnet_hdr()) {
+        write_to_tun_plain(sink, io, data);
+        return;
+    }
+    match gso.push(data) {
+        Push::Absorbed => {}
+        Push::PassThrough => {
+            flush_gso(sink, io, gso);
+            write_to_tun_plain(sink, io, data);
+        }
+        Push::Flush => {
+            flush_gso(sink, io, gso);
+            // The run is empty now, so this can no longer ask for a flush.
+            if gso.push(data) != Push::Absorbed {
+                write_to_tun_plain(sink, io, data);
+            }
+        }
+    }
+}
+
+/// Write whatever the coalescer holds, then drop the run.
+pub(super) fn flush_gso<S: Sink>(sink: &mut S, io: RxIo<'_>, gso: &mut Coalescer) {
+    if let Some((hdr, packet)) = gso.finish() {
+        #[cfg(test)]
+        sink.record_tun_write(packet);
+        if let Some(tun) = io.tun {
+            if let Err(err) = tun.write_vnet(hdr, packet) {
+                if !sink.closing() {
+                    io.logger
+                        .errorf(format_args!("Failed to write packets to TUN device: {err}"));
+                }
+            }
+        }
+    }
+    gso.clear();
+}
+
+/// Ends a drain: writes out whatever run the coalescer still holds, as the
+/// device's own loop does once its sockets are dry. For the tests that drive
+/// the inline path the way a worker thread would.
+#[cfg(test)]
+pub(super) fn end_drain<S: Sink>(sink: &mut S, io: RxIo<'_>, scratch: &mut RxScratch) {
+    flush_gso(sink, io, &mut scratch.gso);
+}
+
+fn write_to_tun_plain<S: Sink>(sink: &mut S, io: RxIo<'_>, data: &[u8]) {
+    #[cfg(test)]
+    sink.record_tun_write(data);
+    if let Some(tun) = io.tun {
+        if let Err(err) = tun.write(data) {
+            if !sink.closing() {
+                io.logger
+                    .errorf(format_args!("Failed to write packets to TUN device: {err}"));
+            }
+        }
+    }
+}
+
+/// Transport messages per job on the crypto pool: few enough that the TUN
+/// writer starts on a batch while the rest of it is being opened, enough that
+/// a job is worth the wake-up it may cost. A batch whose messages fit one job
+/// is opened by the socket thread itself.
+const RX_JOB_ITEMS: usize = 16;
+/// Receive batches in rotation: the one being filled and those being opened
+/// or finished. Each holds [`RECV_BATCH`] slots of 64 KiB.
+const RX_BATCHES: usize = 8;
+/// Plaintext buffers kept for reuse, at most: one for every message of every
+/// batch in rotation, each slot a whole GRO run.
+const PLAINS_KEPT: usize = RX_BATCHES * RECV_BATCH * 64;
+/// Plaintext buffers larger than this are not kept for reuse: enough for any
+/// packet of a 9000-byte MTU, while an authenticated peer sending 64 KiB
+/// messages cannot leave thousands of buffers that large behind.
+const PLAIN_KEPT_CAPACITY: usize = 16 * 1024;
+/// Longest sleep of a receive thread that waits for the other one or for the
+/// pool, as a safeguard: every such wait has its wake-up, and one that went
+/// missing would cost no more than this.
+pub(super) const RX_PARK_LIMIT: Duration = Duration::from_millis(10);
+
+/// A transport message waiting to be opened, referencing its resolved
+/// [`SessionEntry`] by index into the batch's shared session table so no
+/// per-packet `Arc` clones cross threads.
+struct OpenItem {
+    session: usize,
+    counter: u64,
+    endpoint: Endpoint,
+    now: Instant,
+    slot: usize,
+    content: Range<usize>,
+}
+
+type SessionTable = Arc<Vec<SessionEntry>>;
+
+struct OpenInput {
+    batch: Arc<RecvBatch>,
+    sessions: SessionTable,
+}
+
+/// Opens `items`'s encrypted payloads from `batch` using `sessions` into `opened`.
+fn open_items(
+    batch: &RecvBatch,
+    sessions: &[SessionEntry],
+    items: &[OpenItem],
+    opened: &mut [(bool, Vec<u8>)],
+) {
+    for (item, (ok, plain)) in items.iter().zip(opened.iter_mut()) {
+        let content = batch
+            .payload(item.slot)
+            .and_then(|payload| payload.get(item.content.clone()));
+        *ok = content.is_some_and(|content| {
+            open_transport(
+                &sessions[item.session].keypair,
+                item.counter,
+                content,
+                plain,
+            )
+        });
+        if !*ok {
+            // A message that does not authenticate keeps nothing of the
+            // room it took: it may have been made large on purpose.
+            *plain = Vec::new();
+        }
+    }
+}
+
+/// Transport messages of one batch handed to the crypto pool.
+struct OpenJob {
+    /// Batch and shared session table, let go of before reporting done so the
+    /// batch goes back into rotation as soon as the batch's last job is through.
+    input: Mutex<Option<OpenInput>>,
+    items: Vec<OpenItem>,
+    /// One buffer per item, handed in empty and handed back holding its
+    /// plaintext, with whether the message authenticated. Held by the opening
+    /// thread while it works; the TUN writer looks only once the job is done.
+    opened: Mutex<Vec<(bool, Vec<u8>)>>,
+    done: AtomicBool,
+    /// Set by the TUN writer before it sleeps on this job, which then wakes it
+    /// once done. A job nobody waits for wakes nobody.
+    wanted: AtomicBool,
+    /// The TUN writer.
+    writer: Option<Thread>,
+}
+
+impl OpenJob {
+    fn open(&self) {
+        let taken = self
+            .input
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let mut opened = self.opened.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(input) = &taken {
+            open_items(&input.batch, &input.sessions, &self.items, &mut opened);
+        }
+        drop(opened);
+        drop(taken);
+        // Sequentially consistent, as the writer's side is (`wanted` stored,
+        // then `done` loaded): at least one of the two sees the other's store,
+        // so the writer never sleeps on a job that is done.
+        self.done.store(true, Ordering::SeqCst);
+        if self.wanted.load(Ordering::SeqCst) {
+            if let Some(writer) = &self.writer {
+                writer.unpark();
+            }
+        }
+    }
+}
+
+/// A received batch handed from the socket thread to the TUN writer.
+enum OpenBatch {
+    /// Small batch already opened on the socket thread: no `Arc<RecvBatch>`,
+    /// no `OpenJob`, and no per-job `Mutex` allocations.
+    Inline {
+        sessions: Vec<SessionEntry>,
+        snapshot: Arc<Snapshot>,
+        items: Vec<OpenItem>,
+        opened: Vec<(bool, Vec<u8>)>,
+    },
+    /// Large batch split across crypto-pool jobs; `batch` returns once all jobs
+    /// complete.
+    Pooled {
+        batch: Arc<RecvBatch>,
+        sessions: SessionTable,
+        snapshot: Arc<Snapshot>,
+        jobs: Vec<Arc<OpenJob>>,
+        /// How many jobs, from the first, are finished already.
+        finished: usize,
+    },
+}
+
+/// Finishes opened messages in order, validating counters per contiguous run on
+/// the same keypair and keeping their buffers.
+#[allow(clippy::too_many_arguments)]
+fn finish_opened<S: Sink>(
+    sink: &mut S,
+    io: RxIo<'_>,
+    gso: &mut Coalescer,
+    plains: &mut Vec<Vec<u8>>,
+    snapshot: &Snapshot,
+    sessions: &[SessionEntry],
+    items: &[OpenItem],
+    mut opened: Vec<(bool, Vec<u8>)>,
+) {
+    // Acquire the anti-replay filter lock once per contiguous run sharing a
+    // session instead of locking/unlocking per packet.
+    let mut i = 0;
+    while i < items.len() {
+        let session_idx = items[i].session;
+        let mut end = i + 1;
+        while end < items.len() && items[end].session == session_idx {
+            end += 1;
+        }
+        if opened[i..end].iter().any(|(ok, _)| *ok) {
+            let mut filter = sessions[session_idx].keypair.replay_filter();
+            for (item, (ok, _)) in items[i..end].iter().zip(&mut opened[i..end]) {
+                if *ok {
+                    *ok = filter.validate_counter(item.counter, REJECT_AFTER_MESSAGES);
+                }
+            }
+        }
+        i = end;
+    }
+    for (item, (ok, plain)) in items.iter().zip(opened) {
+        if ok {
+            finish_transport_validated(
+                sink,
+                snapshot,
+                io,
+                &sessions[item.session],
+                &item.endpoint,
+                item.now,
+                &plain,
+                gso,
+            );
+        }
+        plains.push(plain);
+    }
+}
+
+/// Finishes one opened pooled job's messages in order.
+fn finish_job<S: Sink>(
+    sink: &mut S,
+    io: RxIo<'_>,
+    gso: &mut Coalescer,
+    plains: &mut Vec<Vec<u8>>,
+    snapshot: &Snapshot,
+    sessions: &[SessionEntry],
+    job: &OpenJob,
+) {
+    let opened = std::mem::take(&mut *job.opened.lock().unwrap_or_else(PoisonError::into_inner));
+    finish_opened(
+        sink, io, gso, plains, snapshot, sessions, &job.items, opened,
+    );
+}
+
+/// The receive path split across two threads, as Go splits it. The socket
+/// thread reads, un-masks and looks up, and hands the transport messages of
+/// each batch to the crypto pool (`RoutineReceiveIncoming`). The TUN writer
+/// finishes them strictly in arrival order, so the replay window, the
+/// allowed-IP check and the TUN see what they saw inline, writes them out
+/// (`RoutineSequentialReceiver`) and hands the batch and its plaintext buffers
+/// back. Neither waits for the other while it has work: the socket thread
+/// only once every batch is out, the writer only while the oldest job is
+/// still being opened, and both open queued messages meanwhile.
+pub(super) struct RxLine {
+    state: Mutex<LineState>,
+    /// The socket thread is gone: the writer finishes what it has and stops.
+    closed: AtomicBool,
+    /// The writer sleeps for want of batches: the socket thread wakes it after
+    /// handing one over. Otherwise a batch handed over needs no wake-up.
+    writer_idle: AtomicBool,
+    /// The socket thread sleeps for want of a free batch or in-flight room:
+    /// the writer wakes it after finishing/returning one.
+    reader_waiting: AtomicBool,
+    /// Mirror of `state.in_flight.len()` for the lock-free `spare` fast path
+    /// (`RxReader` is the sole producer, so `< RX_BATCHES` guarantees capacity).
+    in_flight_len: AtomicUsize,
+    /// The socket thread, woken when a batch comes back while it waits.
+    reader: OnceLock<Thread>,
+    /// The TUN writer, woken when a batch comes in while it is idle, when the
+    /// job it sleeps on is through, and when the line closes.
+    writer: OnceLock<Thread>,
+}
+
+struct LineState {
+    /// Batches being opened or waiting to be finished, oldest first.
+    in_flight: VecDeque<OpenBatch>,
+    /// Batches the writer is through with.
+    free: Vec<RecvBatch>,
+    /// Emptied plaintext buffers.
+    plains: Vec<Vec<u8>>,
+}
+
+impl RxLine {
+    pub(super) fn new() -> Arc<RxLine> {
+        Arc::new(RxLine {
+            state: Mutex::new(LineState {
+                in_flight: VecDeque::new(),
+                free: Vec::new(),
+                plains: Vec::new(),
+            }),
+            closed: AtomicBool::new(false),
+            writer_idle: AtomicBool::new(false),
+            reader_waiting: AtomicBool::new(false),
+            in_flight_len: AtomicUsize::new(0),
+            reader: OnceLock::new(),
+            writer: OnceLock::new(),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, LineState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Names the socket thread; it names itself before it takes a batch.
+    pub(super) fn set_reader(&self, thread: Thread) {
+        let _ = self.reader.set(thread);
+    }
+
+    /// Names the TUN writer; before the socket thread hands anything over,
+    /// since every job wakes it.
+    pub(super) fn set_writer(&self, thread: Thread) {
+        let _ = self.writer.set(thread);
+    }
+
+    fn wake_writer(&self) {
+        if let Some(writer) = self.writer.get() {
+            writer.unpark();
+        }
+    }
+
+    /// Tells the writer that nothing more comes.
+    pub(super) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.wake_writer();
+    }
+}
+
+/// The socket thread's end of an [`RxLine`]; dropping it closes the line.
+pub(super) struct RxReader {
+    pool: Arc<Pool>,
+    line: Arc<RxLine>,
+    /// Batches made so far: at most [`RX_BATCHES`] go round.
+    made: usize,
+    /// A batch taken but left empty: the next one to fill.
+    spare: Option<RecvBatch>,
+    /// Plaintext buffers for the next jobs.
+    plains: Vec<Vec<u8>>,
+    /// Transport messages per job: [`RX_JOB_ITEMS`] but in the tests.
+    job_items: usize,
+    /// Batches of at most this many transport messages are opened here:
+    /// [`RX_JOB_ITEMS`] but in the tests.
+    inline_up_to: usize,
+    /// Transport messages handed over so far.
+    #[cfg(test)]
+    handed_over: usize,
+    /// Plaintext buffers made so far.
+    #[cfg(test)]
+    buffers_made: usize,
+}
+
+impl RxReader {
+    pub(super) fn new(pool: Arc<Pool>, line: Arc<RxLine>) -> RxReader {
+        RxReader {
+            pool,
+            line,
+            made: 0,
+            spare: None,
+            plains: Vec::new(),
+            job_items: RX_JOB_ITEMS,
+            inline_up_to: RX_JOB_ITEMS,
+            #[cfg(test)]
+            handed_over: 0,
+            #[cfg(test)]
+            buffers_made: 0,
+        }
+    }
+
+    fn try_take_batch(&mut self) -> Option<RecvBatch> {
+        let can_make = {
+            let mut state = self.line.lock();
+            self.plains.append(&mut state.plains);
+            self.plains.truncate(PLAINS_KEPT);
+            if state.in_flight.len() >= RX_BATCHES {
+                return None;
+            }
+            if let Some(batch) = self.spare.take().or_else(|| state.free.pop()) {
+                return Some(batch);
+            }
+            self.made < RX_BATCHES
+        };
+        if can_make {
+            self.made += 1;
+            return Some(RecvBatch::default());
+        }
+        None
+    }
+
+    /// A batch to receive into: the spare, one the writer handed back, or a
+    /// new one while fewer than [`RX_BATCHES`] exist and fewer than
+    /// [`RX_BATCHES`] batches are in flight, or else waits until the writer
+    /// drains or returns one, opening queued messages meanwhile. `None` once
+    /// the device closes.
+    fn take_batch<S: Sink>(&mut self, sink: &mut S) -> Option<RecvBatch> {
+        // Fast path for inline batches: only `RxReader` pushes to `in_flight`,
+        // so seeing `< RX_BATCHES` guarantees capacity without locking `line`.
+        if self.line.in_flight_len.load(Ordering::Acquire) < RX_BATCHES {
+            if let Some(batch) = self.spare.take() {
+                return Some(batch);
+            }
+        }
+        // In the tests the sink never closes: a writer that stopped handing
+        // batches back has to fail the test, not hang it.
+        #[cfg(test)]
+        let since = Instant::now();
+        loop {
+            if let Some(batch) = self.try_take_batch() {
+                return Some(batch);
+            }
+            if sink.closing() {
+                return None;
+            }
+            #[cfg(test)]
+            assert!(
+                since.elapsed() < Duration::from_secs(10),
+                "the writer handed no batch back"
+            );
+            if !self.pool.run_one() {
+                self.line.reader_waiting.store(true, Ordering::SeqCst);
+                if let Some(batch) = self.try_take_batch() {
+                    self.line.reader_waiting.store(false, Ordering::Relaxed);
+                    return Some(batch);
+                }
+                if sink.closing() {
+                    self.line.reader_waiting.store(false, Ordering::Relaxed);
+                    return None;
+                }
+                std::thread::park_timeout(RX_PARK_LIMIT);
+                self.line.reader_waiting.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Freezes a filled batch, hands its transport messages to the pool and
+    /// the batch to the writer.
+    fn submit(
+        &mut self,
+        batch: RecvBatch,
+        items: Vec<OpenItem>,
+        sessions: Vec<SessionEntry>,
+        snapshot: Arc<Snapshot>,
+    ) {
+        if items.is_empty() {
+            self.spare = Some(batch);
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.handed_over += items.len();
+        }
+        if self.plains.len() < items.len() {
+            let mut state = self.line.lock();
+            self.plains.append(&mut state.plains);
+            self.plains.truncate(PLAINS_KEPT);
+        }
+        let open_batch = if items.len() <= self.inline_up_to {
+            // A small batch is opened directly on this thread, returning `batch`
+            // to `spare` immediately with zero `Arc`/`Mutex`/`OpenJob` setup.
+            let mut opened: Vec<(bool, Vec<u8>)> =
+                items.iter().map(|_| (false, self.take_plain())).collect();
+            open_items(&batch, &sessions, &items, &mut opened);
+            self.spare = Some(batch);
+            OpenBatch::Inline {
+                sessions,
+                snapshot,
+                items,
+                opened,
+            }
+        } else {
+            let batch = Arc::new(batch);
+            let sessions = Arc::new(sessions);
+            let writer = self.line.writer.get().cloned();
+            let mut jobs = Vec::with_capacity(items.len().div_ceil(self.job_items));
+            if items.len() <= self.job_items {
+                jobs.push(self.dispatch_job(
+                    items,
+                    Arc::clone(&batch),
+                    Arc::clone(&sessions),
+                    writer,
+                ));
+            } else {
+                let mut items = items.into_iter().peekable();
+                while items.peek().is_some() {
+                    let job_items: Vec<OpenItem> = items.by_ref().take(self.job_items).collect();
+                    jobs.push(self.dispatch_job(
+                        job_items,
+                        Arc::clone(&batch),
+                        Arc::clone(&sessions),
+                        writer.clone(),
+                    ));
+                }
+            }
+            OpenBatch::Pooled {
+                batch,
+                sessions,
+                snapshot,
+                jobs,
+                finished: 0,
+            }
+        };
+        {
+            let mut state = self.line.lock();
+            state.in_flight.push_back(open_batch);
+            self.line
+                .in_flight_len
+                .store(state.in_flight.len(), Ordering::Release);
+        }
+        // The writer marks itself idle before it looks at the line under the
+        // same lock: it either sees this batch or is marked idle by now.
+        if self.line.writer_idle.load(Ordering::SeqCst) {
+            self.line.wake_writer();
+        }
+    }
+
+    fn dispatch_job(
+        &mut self,
+        items: Vec<OpenItem>,
+        batch: Arc<RecvBatch>,
+        sessions: SessionTable,
+        writer: Option<Thread>,
+    ) -> Arc<OpenJob> {
+        let opened = items.iter().map(|_| (false, self.take_plain())).collect();
+        let job = Arc::new(OpenJob {
+            input: Mutex::new(Some(OpenInput { batch, sessions })),
+            items,
+            opened: Mutex::new(opened),
+            done: AtomicBool::new(false),
+            wanted: AtomicBool::new(false),
+            writer,
+        });
+        let task = Arc::clone(&job);
+        self.pool.submit(Box::new(move || task.open()));
+        job
+    }
+
+    /// Transport messages handed over so far.
+    #[cfg(test)]
+    pub(super) fn handed_over(&self) -> usize {
+        self.handed_over
+    }
+
+    /// Plaintext buffers back from the writer and not handed out again yet.
+    #[cfg(test)]
+    pub(super) fn buffers_back(&self) -> usize {
+        self.plains.len() + self.line.lock().plains.len()
+    }
+
+    /// Plaintext buffers made so far.
+    #[cfg(test)]
+    pub(super) fn buffers_made(&self) -> usize {
+        self.buffers_made
+    }
+
+    /// Jobs of `job_items` messages, and batches of at most `inline_up_to`
+    /// messages opened here: lets the tests send small batches to the pool.
+    #[cfg(test)]
+    pub(super) fn set_jobs(&mut self, job_items: usize, inline_up_to: usize) {
+        self.job_items = job_items.max(1);
+        self.inline_up_to = inline_up_to;
+    }
+
+    /// A buffer for the next message's plaintext: one the writer handed back,
+    /// or a new one.
+    fn take_plain(&mut self) -> Vec<u8> {
+        self.plains.pop().unwrap_or_else(|| {
+            #[cfg(test)]
+            {
+                self.buffers_made += 1;
+            }
+            Vec::new()
+        })
+    }
+}
+
+impl Drop for RxReader {
+    fn drop(&mut self) {
+        self.line.close();
+    }
+}
+
+/// The TUN writer's end of an [`RxLine`].
+pub(super) struct RxWriter {
+    pool: Arc<Pool>,
+    line: Arc<RxLine>,
+    /// The batch being finished, taken off the line.
+    current: Option<OpenBatch>,
+    /// Buffers of finished messages, handed back with their batch.
+    plains: Vec<Vec<u8>>,
+    gso: Coalescer,
+}
+
+impl RxWriter {
+    pub(super) fn new(pool: Arc<Pool>, line: Arc<RxLine>) -> RxWriter {
+        RxWriter {
+            pool,
+            line,
+            current: None,
+            plains: Vec::new(),
+            gso: Coalescer::default(),
+        }
+    }
+
+    /// Whether the socket thread is gone.
+    pub(super) fn closed(&self) -> bool {
+        self.line.closed.load(Ordering::Acquire)
+    }
+
+    /// Finishes, in order, every job that is opened already, and hands back
+    /// each batch it gets through; whether it did anything.
+    pub(super) fn finish_ready<S: Sink>(&mut self, sink: &mut S, io: RxIo<'_>) -> bool {
+        let mut progressed = false;
+        loop {
+            if self.current.is_none() {
+                let popped = {
+                    let mut state = self.line.lock();
+                    Self::push_free_plains(&mut self.plains, &mut state);
+                    self.current = state.in_flight.pop_front();
+                    self.line
+                        .in_flight_len
+                        .store(state.in_flight.len(), Ordering::SeqCst);
+                    self.current.is_some()
+                };
+                if popped && self.line.reader_waiting.load(Ordering::SeqCst) {
+                    if let Some(reader) = self.line.reader.get() {
+                        reader.unpark();
+                    }
+                }
+            }
+            let Some(open) = self.current.as_mut() else {
+                return progressed;
+            };
+            match open {
+                OpenBatch::Inline { .. } => {
+                    let Some(OpenBatch::Inline {
+                        sessions,
+                        snapshot,
+                        items,
+                        opened,
+                    }) = self.current.take()
+                    else {
+                        unreachable!();
+                    };
+                    finish_opened(
+                        sink,
+                        io,
+                        &mut self.gso,
+                        &mut self.plains,
+                        &snapshot,
+                        &sessions,
+                        &items,
+                        opened,
+                    );
+                    progressed = true;
+                }
+                OpenBatch::Pooled {
+                    snapshot,
+                    sessions,
+                    jobs,
+                    finished,
+                    ..
+                } => {
+                    while *finished < jobs.len() && jobs[*finished].done.load(Ordering::Acquire) {
+                        let job = &jobs[*finished];
+                        finish_job(
+                            sink,
+                            io,
+                            &mut self.gso,
+                            &mut self.plains,
+                            snapshot,
+                            sessions,
+                            job,
+                        );
+                        *finished += 1;
+                        progressed = true;
+                    }
+                    if *finished < jobs.len() {
+                        return progressed;
+                    }
+                    self.give_back();
+                    progressed = true;
+                }
+            }
+        }
+    }
+
+    /// Opens a queued message while the oldest job is still being opened;
+    /// whether there was one.
+    pub(super) fn help(&self) -> bool {
+        matches!(self.current, Some(OpenBatch::Pooled { .. })) && self.pool.run_one()
+    }
+
+    /// Before the writer sleeps: asks what it waits for to wake it, the oldest
+    /// job or else the socket thread's next batch. `false` when that is there
+    /// already, and there is no need to sleep.
+    pub(super) fn ask_for_wake_up(&self) -> bool {
+        match &self.current {
+            Some(OpenBatch::Pooled { jobs, finished, .. }) => {
+                let job = &jobs[*finished];
+                job.wanted.store(true, Ordering::SeqCst);
+                !job.done.load(Ordering::SeqCst)
+            }
+            Some(OpenBatch::Inline { .. }) => false,
+            None => {
+                self.line.writer_idle.store(true, Ordering::SeqCst);
+                self.line.lock().in_flight.is_empty()
+            }
+        }
+    }
+
+    /// After the writer's sleep: batches handed over need not wake it again.
+    pub(super) fn woke_up(&self) {
+        self.line.writer_idle.store(false, Ordering::Relaxed);
+    }
+
+    /// Finishes everything handed over, waiting for jobs still being opened
+    /// and opening queued ones meanwhile, until `deadline` at the latest: a job
+    /// that never finishes must not hold the device's close up.
+    pub(super) fn finish_all<S: Sink>(&mut self, sink: &mut S, io: RxIo<'_>, deadline: Instant) {
+        loop {
+            self.finish_ready(sink, io);
+            if self.current.is_none() || Instant::now() >= deadline {
+                return;
+            }
+            if !self.help() && self.ask_for_wake_up() {
+                std::thread::park_timeout(RX_PARK_LIMIT);
+            }
+            self.woke_up();
+        }
+    }
+
+    /// Writes out whatever run the coalescer holds.
+    pub(super) fn flush_run<S: Sink>(&mut self, sink: &mut S, io: RxIo<'_>) {
+        flush_gso(sink, io, &mut self.gso);
+    }
+
+    fn push_free_plains(plains: &mut Vec<Vec<u8>>, state: &mut LineState) {
+        if plains.is_empty() {
+            return;
+        }
+        let room = PLAINS_KEPT.saturating_sub(state.plains.len());
+        state.plains.extend(
+            plains
+                .drain(..)
+                .filter(|plain| plain.capacity() <= PLAIN_KEPT_CAPACITY)
+                .take(room),
+        );
+    }
+
+    /// Hands the finished batch and the buffers of its messages back to the
+    /// socket thread.
+    fn give_back(&mut self) {
+        let Some(OpenBatch::Pooled { batch, jobs, .. }) = self.current.take() else {
+            return;
+        };
+        drop(jobs);
+        // Every job let go of the batch before reporting done.
+        let batch = Arc::try_unwrap(batch).ok();
+        let mut state = self.line.lock();
+        let had_free = batch.is_some();
+        if let Some(batch) = batch {
+            state.free.push(batch);
+        }
+        Self::push_free_plains(&mut self.plains, &mut state);
+        drop(state);
+        if had_free && self.line.reader_waiting.load(Ordering::SeqCst) {
+            if let Some(reader) = self.line.reader.get() {
+                reader.unpark();
+            }
+        }
+    }
+}
+
+/// [`recv_batched`] for the socket thread: the same drain of up to
+/// [`UDP_RECV_BATCH`] datagrams, with the transport messages of each batch
+/// handed to the crypto pool and the batch to the TUN writer. Handshake
+/// messages go to the control plane as they are found.
+pub(super) fn recv_pipelined<S: Sink>(
+    sink: &mut S,
+    reader: &mut RxReader,
+    bind: &UdpBind,
+    logger: Logger,
+    family: IpFamily,
+) {
+    let mut snapshot = sink.current_snapshot();
+    for _ in 0..UDP_RECV_BATCH.div_ceil(RECV_BATCH) {
+        let Some(mut batch) = reader.take_batch(sink) else {
+            return;
+        };
+        let slots = batch.len();
+        let count = match bind.recv_batch(family, &mut batch) {
+            Ok(count) if count > 0 => count,
+            Ok(_) => {
+                reader.spare = Some(batch);
+                break;
+            }
+            Err(err) => {
+                reader.spare = Some(batch);
+                if !matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) {
+                    logger.verbosef(format_args!(
+                        "Failed to receive {} packet: {err}",
+                        if matches!(family, IpFamily::V4) {
+                            "v4"
+                        } else {
+                            "v6"
+                        }
+                    ));
+                    let fd_gone =
+                        matches!(err.raw_os_error(), Some(libc::EBADF) | Some(libc::ENOTSOCK));
+                    sink.receive_failed(family, fd_gone);
+                }
+                break;
+            }
+        };
+        let now = Instant::now();
+        let mut items = Vec::with_capacity(count);
+        let mut sessions: Vec<SessionEntry> = Vec::with_capacity(1);
+        let mut expire = snapshot.params().keychain_expire_time();
+        for index in 0..count {
+            let segment = batch.segment_size(index);
+            // A slot the kernel filled with an address family this build
+            // cannot represent is dropped, as it would be inline.
+            let Some((payload, endpoint)) = batch.slot_mut(index) else {
+                continue;
+            };
+            // A coalesced receive holds consecutive datagrams of one sender,
+            // each `segment` bytes but the last.
+            let step = if segment == 0 || segment >= payload.len() {
+                payload.len().max(1)
+            } else {
+                segment
+            };
+            let mut start = 0;
+            for packet in payload.chunks_mut(step) {
+                let at = start;
+                start += packet.len();
+                match unmask(snapshot.params(), logger, packet) {
+                    Some(Datagram::Transport(offset)) => {
+                        let message = &packet[offset..];
+                        let Some((receiver, counter)) = parse_transport_header(message) else {
+                            continue;
+                        };
+                        let session_idx = if let Some(pos) =
+                            sessions.iter().rposition(|s| s.receiver == receiver)
+                        {
+                            if now.saturating_duration_since(sessions[pos].keypair.created())
+                                >= expire
+                            {
+                                continue;
+                            }
+                            pos
+                        } else {
+                            let prev_ptr = Arc::as_ptr(&snapshot);
+                            let Some(entry) = resolve_session(sink, &mut snapshot, receiver, now)
+                            else {
+                                continue;
+                            };
+                            if Arc::as_ptr(&snapshot) != prev_ptr {
+                                expire = snapshot.params().keychain_expire_time();
+                            }
+                            sessions.push(entry);
+                            sessions.len() - 1
+                        };
+                        items.push(OpenItem {
+                            session: session_idx,
+                            counter,
+                            endpoint: endpoint.clone(),
+                            now,
+                            slot: index,
+                            content: at + offset + MESSAGE_TRANSPORT_OFFSET_CONTENT
+                                ..at + packet.len(),
+                        });
+                    }
+                    Some(Datagram::Handshake(msg_type, range)) => {
+                        sink.handshake_message(msg_type, &packet[range], endpoint.clone(), now);
+                    }
+                    None => {}
+                }
+            }
+        }
+        reader.submit(batch, items, sessions, Arc::clone(&snapshot));
+        // A short batch means the socket queue is empty.
+        if sink.closing() || count < slots {
+            break;
+        }
+    }
+}
+
+impl Device {
+    /// Drains one UDP fd (`RoutineReceiveIncoming`, `receive.go:75`).
+    pub fn recv_from_bind(&mut self, family: IpFamily) {
+        // The per-packet path holds its own handles, so the device stays free to
+        // act as its control plane (`Sink`) for the whole drain.
+        let Some(bind) = self.bind.clone() else {
+            return;
+        };
+        let Some(mut batch) = self.udp_batch.take() else {
+            return;
+        };
+        let tun = self.tun.clone();
+        let io = RxIo {
+            tun: tun.as_deref(),
+            logger: self.logger,
+        };
+        let mut scratch = std::mem::take(&mut self.rx_scratch);
+        // The handshake messages of one drain are the inline path's backlog
+        // (see `Sink::handshake_message` for `Device`).
+        self.handshake_backlog = 0;
+        recv_batched(self, &bind, io, family, &mut batch, &mut scratch);
+        // One coalescer for the whole drain: a run may span several `recvmmsg`
+        // rounds, and it is flushed once the socket runs dry.
+        flush_gso(self, io, &mut scratch.gso);
+        self.rx_scratch = scratch;
+        self.udp_batch = Some(batch);
+    }
+
+    /// Dispatches one received datagram (`receive.go:136-263`).
+    pub fn handle_udp_packet(&mut self, packet: &[u8], endpoint: Endpoint, now: Instant) {
+        // The in-place path needs to own its bytes. Callers that only have a
+        // borrow (the IPC event queue, tests) pay one copy here; the data path
+        // goes straight to `handle_udp_packet_in_place`.
+        let mut owned = packet.to_vec();
+        self.handle_udp_packet_in_place(&mut owned, endpoint, now);
+    }
+
+    /// [`Device::handle_udp_packet`] without the copy: the obfuscated header is
+    /// un-masked where the datagram already sits.
+    pub fn handle_udp_packet_in_place(
+        &mut self,
+        packet: &mut [u8],
+        endpoint: Endpoint,
+        now: Instant,
+    ) {
+        let tun = self.tun.clone();
+        let io = RxIo {
+            tun: tun.as_deref(),
+            logger: self.logger,
+        };
+        let mut scratch = std::mem::take(&mut self.rx_scratch);
+        let mut snapshot = self.snapshot();
+        let mut cached = None;
+        // A lone datagram is a drain of its own.
+        self.handshake_backlog = 0;
+        handle_datagram(
+            self,
+            &mut snapshot,
+            &mut cached,
+            io,
+            packet,
+            endpoint,
+            now,
+            &mut scratch,
+        );
+        // A lone datagram has nothing to coalesce with, so the run is flushed
+        // immediately; only the batch path keeps one open across packets.
+        flush_gso(self, io, &mut scratch.gso);
+        self.rx_scratch = scratch;
+    }
+
+    /// Handles a handshake initiation (`receive.go:361-428`).
+    pub(super) fn handle_initiation(&mut self, packet: &[u8], endpoint: Endpoint, now: Instant) {
+        let Ok(msg) = MessageInitiation::from_bytes(packet) else {
+            self.logger
+                .errorf(format_args!("Failed to decode initiation message"));
+            return;
+        };
+        if !self.check_handshake_macs(packet, &endpoint, now) {
+            return;
+        }
+        let logger = self.logger;
+        let invalid = || {
+            logger.verbosef(format_args!(
+                "Received invalid initiation message from {}",
+                endpoint.to_socket_addr()
+            ))
+        };
+
+        // Identify the peer from the decrypted static key, then consume.
+        let local_static = self.private_key;
+        let Ok(peer_static) = super::noise::peer_static_from_initiation(&local_static, &msg) else {
+            invalid();
+            return;
+        };
+        if !self
+            .peers
+            .get(&peer_static)
+            .is_some_and(|peer| peer.is_running())
+        {
+            invalid();
+            return;
+        }
+
+        let consumed = {
+            let Some(peer) = self.peers.get(&peer_static) else {
+                invalid();
+                return;
+            };
+            peer.handshake_mut()
+                .consume_initiation(&local_static, &msg, now)
+        };
+        if let Err(err) = consumed {
+            // The two rejections `ConsumeMessageInitiation` names itself
+            // (`noise-protocol.go:322-329`).
+            let name = super::peer::PeerName(&peer_static);
+            match err {
+                super::noise::HandshakeError::Replay(timestamp) => logger.verbosef(format_args!(
+                    "{name} - ConsumeMessageInitiation: handshake replay @ {timestamp}"
+                )),
+                super::noise::HandshakeError::Flood => logger.verbosef(format_args!(
+                    "{name} - ConsumeMessageInitiation: handshake flood"
+                )),
+                _ => {}
+            }
+            invalid();
+            return;
+        }
+
+        self.timers_any_authenticated_packet_traversal(&peer_static, now);
+        self.timers_any_authenticated_packet_received(&peer_static);
+        if let Some(peer) = self.peers.get(&peer_static) {
+            peer.set_endpoint(endpoint);
+            peer.add_rx_bytes(packet.len() as u64);
+        }
+        logger.verbosef(format_args!(
+            "{} - Received handshake initiation",
+            super::peer::PeerName(&peer_static)
+        ));
+        self.send_handshake_response(&peer_static);
+    }
+
+    /// Handles a handshake response (`receive.go:430-476`).
+    pub(super) fn handle_response(&mut self, packet: &[u8], endpoint: Endpoint, now: Instant) {
+        let Ok(msg) = MessageResponse::from_bytes(packet) else {
+            self.logger
+                .errorf(format_args!("Failed to decode response message"));
+            return;
+        };
+        if !self.check_handshake_macs(packet, &endpoint, now) {
+            return;
+        }
+        let logger = self.logger;
+        let invalid = || {
+            logger.verbosef(format_args!(
+                "Received invalid response message from {}",
+                endpoint.to_socket_addr()
+            ))
+        };
+
+        let Some(entry) = self.index_table.lookup(msg.receiver).copied() else {
+            invalid();
+            return;
+        };
+        if entry.kind != IndexKind::Handshake {
+            invalid();
+            return;
+        }
+        let peer_key = entry.peer;
+
+        let local_static = self.private_key;
+        let consumed = {
+            let Some(peer) = self.peers.get(&peer_key) else {
+                invalid();
+                return;
+            };
+            peer.handshake_mut()
+                .consume_response(&local_static, &msg)
+                .is_ok()
+        };
+        if !consumed {
+            invalid();
+            return;
+        }
+
+        if let Some(peer) = self.peers.get(&peer_key) {
+            peer.set_endpoint(endpoint);
+            peer.add_rx_bytes(packet.len() as u64);
+        }
+        logger.verbosef(format_args!(
+            "{} - Received handshake response",
+            super::peer::PeerName(&peer_key)
+        ));
+        self.timers_any_authenticated_packet_traversal(&peer_key, now);
+        self.timers_any_authenticated_packet_received(&peer_key);
+
+        if self.begin_symmetric_session(&peer_key).is_none() {
+            return;
+        }
+        self.timers_session_derived(&peer_key, now);
+        self.timers_handshake_complete(&peer_key, unix_now_nanos());
+        self.send_keepalive(&peer_key);
+    }
+
+    /// Handles a cookie reply (`receive.go:325-359`).
+    pub(super) fn handle_cookie_reply(&mut self, packet: &[u8], endpoint: Endpoint, now: Instant) {
+        let Ok(msg) = MessageCookieReply::from_bytes(packet) else {
+            self.logger
+                .verbosef(format_args!("Failed to decode cookie reply"));
+            return;
+        };
+        let Some(entry) = self.index_table.lookup(msg.receiver).copied() else {
+            return;
+        };
+        let peer_key = entry.peer;
+        if !self
+            .peers
+            .get(&peer_key)
+            .is_some_and(|peer| peer.is_running())
+        {
+            return;
+        }
+        self.logger.verbosef(format_args!(
+            "Receiving cookie response from {}",
+            endpoint.to_socket_addr()
+        ));
+        if let Some(peer) = self.peers.get(&peer_key) {
+            if !peer.cookie_generator().consume_reply(&msg, now) {
+                self.logger
+                    .verbosef(format_args!("Could not decrypt invalid cookie response"));
+            }
+        }
+    }
+
+    /// MAC1/MAC2 checks and cookie reply for handshake initiation/response
+    /// (`receive.go:361-392`). Returns `false` when the message must be
+    /// dropped (and may have already triggered a cookie reply).
+    fn check_handshake_macs(&mut self, packet: &[u8], endpoint: &Endpoint, now: Instant) -> bool {
+        if !self.cookie_checker.check_mac1(packet) {
+            self.logger
+                .verbosef(format_args!("Received packet with invalid mac1"));
+            return false;
+        }
+        if !self.params.disable_cookies && self.is_under_load(now) {
+            let src = endpoint.dst_to_bytes();
+            if !self.cookie_checker.check_mac2(packet, &src, now) {
+                self.send_handshake_cookie(packet, endpoint, now);
+                return false;
+            }
+            if !self.ratelimiter.allow(endpoint.to_socket_addr().ip(), now) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// `Peer.keepKeyFreshReceiving` (`receive.go:58`).
+    pub(super) fn keep_key_fresh_receiving(&mut self, peer_key: &PublicKey) {
+        let now = Instant::now();
+        let initiate = match self.peers.get(peer_key) {
+            Some(peer) => {
+                if peer.sent_last_minute_handshake() {
+                    return;
+                }
+                match peer.keypairs().current() {
+                    Some(keypair) => {
+                        keypair.is_initiator()
+                            && now.saturating_duration_since(keypair.created())
+                                > self.params.key_refresh_timeout_receiving()
+                    }
+                    None => false,
+                }
+            }
+            None => return,
+        };
+        if initiate {
+            if let Some(peer) = self.peers.get(peer_key) {
+                peer.set_sent_last_minute_handshake(true);
+            }
+            self.send_handshake_initiation(peer_key, false);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::HeaderCipherKey;
+
+    const KEY_BYTES: [u8; 32] = [
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e,
+        0x1f, 0x20,
+    ];
+
+    fn key() -> HeaderCipherKey {
+        HeaderCipherKey::from_bytes(KEY_BYTES)
+    }
+
+    fn awg_params() -> AwgParams {
+        AwgParams {
+            h1: UintRange::from_u32(100, 200),
+            h2: UintRange::from_u32(300, 400),
+            h3: UintRange::from_u32(500, 600),
+            h4: UintRange::from_u32(700, 800),
+            s1: 16,
+            s2: 16,
+            s3: 16,
+            s4: 16,
+            header_protection_key: key(),
+            ..AwgParams::default()
+        }
+    }
+
+    /// Builds `[S pad][message with Type=H value][trailer]` and applies
+    /// whole-message header protection, exactly like the send path.
+    fn protected_packet(
+        params: &AwgParams,
+        h_type: u32,
+        message_size: usize,
+        trailer_len: usize,
+    ) -> Vec<u8> {
+        let pad = params.s1 as usize;
+        let mut buf = vec![0xAAu8; pad + message_size + trailer_len];
+        buf[pad..pad + 4].copy_from_slice(&h_type.to_le_bytes());
+        if !params.header_protection_key.is_zero() {
+            let (pad_slice, rest) = buf.split_at_mut(pad);
+            hdrprot::apply_with_pad(
+                &params.header_protection_key,
+                pad_slice,
+                &mut rest[..message_size],
+            );
+        }
+        buf
+    }
+
+    fn type_hash(params: &AwgParams, packet: &[u8]) -> [u8; 4] {
+        let mut hash = [0u8; 4];
+        if !params.header_protection_key.is_zero() {
+            hdrprot::apply_with_pad(&params.header_protection_key, packet, &mut hash);
+        }
+        hash
+    }
+
+    #[test]
+    fn determine_standard_plain_wireguard() {
+        let params = AwgParams::default();
+        for (msg_size, msg_type, ty) in [
+            (MESSAGE_INITIATION_SIZE, MESSAGE_INITIATION_TYPE, 1u32),
+            (MESSAGE_RESPONSE_SIZE, MESSAGE_RESPONSE_TYPE, 2),
+            (MESSAGE_COOKIE_REPLY_SIZE, MESSAGE_COOKIE_REPLY_TYPE, 3),
+            (MESSAGE_TRANSPORT_SIZE, MESSAGE_TRANSPORT_TYPE, 4),
+        ] {
+            let mut packet = vec![0u8; msg_size];
+            packet[..4].copy_from_slice(&ty.to_le_bytes());
+            assert_eq!(
+                determine_packet_type_and_padding(&params, &packet, &[0u8; 4]),
+                (msg_size, msg_type, 0),
+                "type {ty}"
+            );
+        }
+        // Wrong length is rejected for handshake kinds.
+        let wrong = vec![0u8; MESSAGE_INITIATION_SIZE + 1];
+        assert_eq!(
+            determine_packet_type_and_padding(&params, &wrong, &[0u8; 4]).1,
+            MESSAGE_UNKNOWN_TYPE
+        );
+    }
+
+    #[test]
+    fn determine_respects_s_padding() {
+        let params = AwgParams {
+            header_protection_key: HeaderCipherKey::from_bytes([0u8; 32]),
+            s1: 16,
+            h1: UintRange::from_u32(100, 200),
+            ..AwgParams::default()
+        };
+        let mut packet = vec![0u8; 16 + MESSAGE_INITIATION_SIZE];
+        packet[16..20].copy_from_slice(&150u32.to_le_bytes());
+        assert_eq!(
+            determine_packet_type_and_padding(&params, &packet, &[0u8; 4]),
+            (MESSAGE_INITIATION_SIZE, MESSAGE_INITIATION_TYPE, 16)
+        );
+    }
+
+    #[test]
+    fn determine_round_trips_header_protection() {
+        let params = awg_params();
+        let packet = protected_packet(&params, 150, MESSAGE_INITIATION_SIZE, 0);
+        let hash = type_hash(&params, &packet);
+        assert_eq!(
+            determine_packet_type_and_padding(&params, &packet, &hash),
+            (MESSAGE_INITIATION_SIZE, MESSAGE_INITIATION_TYPE, 16)
+        );
+
+        // The same round-trip for every kind and its own size/S.
+        let cases = [
+            (
+                150u32,
+                MESSAGE_INITIATION_SIZE,
+                MESSAGE_INITIATION_TYPE,
+                params.s1,
+            ),
+            (350, MESSAGE_RESPONSE_SIZE, MESSAGE_RESPONSE_TYPE, params.s2),
+            (
+                550,
+                MESSAGE_COOKIE_REPLY_SIZE,
+                MESSAGE_COOKIE_REPLY_TYPE,
+                params.s3,
+            ),
+            (
+                750,
+                MESSAGE_TRANSPORT_SIZE,
+                MESSAGE_TRANSPORT_TYPE,
+                params.s4,
+            ),
+        ];
+        for (ty, size, kind, _s) in cases {
+            let packet = protected_packet(&params, ty, size, 0);
+            let hash = type_hash(&params, &packet);
+            let got = determine_packet_type_and_padding(&params, &packet, &hash);
+            assert_eq!(got.1, kind, "type {ty}");
+            assert_eq!(got.0, size, "type {ty}");
+        }
+    }
+
+    #[test]
+    fn determine_random_trailers_allows_oversize_handshake() {
+        let params = AwgParams {
+            random_trailers: true,
+            ..awg_params()
+        };
+        let packet = protected_packet(&params, 150, MESSAGE_INITIATION_SIZE, 7);
+        let hash = type_hash(&params, &packet);
+        assert_eq!(
+            determine_packet_type_and_padding(&params, &packet, &hash),
+            (MESSAGE_INITIATION_SIZE, MESSAGE_INITIATION_TYPE, 16)
+        );
+
+        // Without the flag the oversize handshake is not matched.
+        let strict = AwgParams {
+            random_trailers: false,
+            ..awg_params()
+        };
+        let hash = type_hash(&strict, &packet);
+        assert_eq!(
+            determine_packet_type_and_padding(&strict, &packet, &hash).1,
+            MESSAGE_UNKNOWN_TYPE
+        );
+    }
+
+    #[test]
+    fn determine_transport_accepts_any_larger_size() {
+        let params = AwgParams {
+            random_trailers: false,
+            ..awg_params()
+        };
+        // Transport is allowed to exceed `S4 + MessageTransportSize` even with
+        // random trailers off.
+        let mut packet = protected_packet(&params, 750, MESSAGE_TRANSPORT_SIZE + 100, 0);
+        let hash = type_hash(&params, &packet);
+        assert_eq!(
+            determine_packet_type_and_padding(&params, &packet, &hash),
+            (MESSAGE_TRANSPORT_SIZE, MESSAGE_TRANSPORT_TYPE, 16)
+        );
+        // Sanity: it is exactly S4 + 32 + 100.
+        assert_eq!(packet.len(), 16 + MESSAGE_TRANSPORT_SIZE + 100);
+        packet.truncate(16 + MESSAGE_TRANSPORT_SIZE);
+    }
+
+    #[test]
+    fn determine_rejects_short_packet() {
+        let params = awg_params();
+        assert_eq!(
+            determine_packet_type_and_padding(&params, &[0u8; 8], &[0u8; 4]).1,
+            MESSAGE_UNKNOWN_TYPE
+        );
+    }
+
+    /// Fills `buf` with pseudo-random bytes, a pure function of `seed`, so
+    /// that a failure reproduces exactly.
+    fn fill(seed: u64, buf: &mut [u8]) {
+        let mut x = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        for byte in buf {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *byte = (x >> 33) as u8;
+        }
+    }
+
+    /// Stands in for the mask header protection lays on `Type`: like the
+    /// start of ChaCha20's keystream under a fixed key, four pseudo-random
+    /// bytes that depend on the 12-byte nonce the datagram starts with. The
+    /// classifier gets the mask as `type_hash` and never computes it, and the
+    /// tests above run the real cipher (`type_hash`). Here it would be drawn
+    /// twice for each of some 700 000 datagrams, which in an unoptimized build
+    /// took nearly all of these tests' time.
+    fn type_mask(packet: &[u8]) -> [u8; 4] {
+        let low = u64::from_le_bytes(packet[..8].try_into().unwrap());
+        let high = u64::from(u32::from_le_bytes(packet[8..12].try_into().unwrap()));
+        // SplitMix64's finalizer, so that every nonce bit reaches every mask bit.
+        let mut x = low ^ (high << 32);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((x ^ (x >> 31)) as u32).to_le_bytes()
+    }
+
+    /// A datagram of `len` bytes whose `Type` at offset `pad` is drawn from
+    /// `header` and masked with [`type_mask`], as header protection masks it
+    /// on the wire. The bytes any other kind's test reads are pseudo-random,
+    /// as ciphertext and the random pad are there. Only the head is drawn, up
+    /// to the `Type` field at the largest of S1-S4, past which the classifier
+    /// reads nothing; the rest stays zero.
+    fn datagram(params: &AwgParams, pad: u32, header: UintRange, len: usize, seed: u64) -> Vec<u8> {
+        let pad = pad as usize;
+        let width = u64::from(header.hi() - header.lo()) + 1;
+        let h_type = header.lo() + (seed % width) as u32;
+        let head = params.s1.max(params.s2).max(params.s3).max(params.s4) as usize + 4;
+        let mut buf = vec![0u8; len];
+        fill(seed, &mut buf[..head.min(len)]);
+        let masked = h_type ^ u32::from_le_bytes(type_mask(&buf));
+        buf[pad..pad + 4].copy_from_slice(&masked.to_le_bytes());
+        buf
+    }
+
+    fn classify(params: &AwgParams, packet: &[u8]) -> (usize, u32, u32) {
+        determine_packet_type_and_padding(params, packet, &type_mask(packet))
+    }
+
+    /// Issue #186's H1-H3, taken there from a production interface (16.1 %
+    /// of the 32-bit space together). The issue gives no H4 or S1-S4: H4 is 50
+    /// million wide past H3, S1-S4 are PR #183's.
+    fn issue_186_params(random_trailers: bool) -> AwgParams {
+        AwgParams {
+            h1: UintRange::from_u32(405_138_553, 456_138_212),
+            h2: UintRange::from_u32(680_931_238, 1_038_459_501),
+            h3: UintRange::from_u32(1_114_423_399, 1_432_068_193),
+            h4: UintRange::from_u32(1_500_000_000, 1_549_999_999),
+            s1: 49,
+            s2: 57,
+            s3: 37,
+            s4: 27,
+            random_trailers,
+            header_protection_key: key(),
+            ..AwgParams::default()
+        }
+    }
+
+    /// PR #183's values: every range 50 million wide, the width Amnezia's
+    /// config generator emits, and S1-S4 all different.
+    fn pr_183_params(random_trailers: bool) -> AwgParams {
+        let range = |lo: u32| UintRange::from_u32(lo, lo + 50_000_000);
+        AwgParams {
+            h1: range(205_127_846),
+            h2: range(592_243_917),
+            h3: range(1_526_611_121),
+            h4: range(1_669_322_812),
+            ..issue_186_params(random_trailers)
+        }
+    }
+
+    /// The three handshake kinds: padding, message size, header, type.
+    fn handshake_kinds(params: &AwgParams) -> [(u32, usize, UintRange, u32); 3] {
+        [
+            (
+                params.s1,
+                MESSAGE_INITIATION_SIZE,
+                params.h1,
+                MESSAGE_INITIATION_TYPE,
+            ),
+            (
+                params.s2,
+                MESSAGE_RESPONSE_SIZE,
+                params.h2,
+                MESSAGE_RESPONSE_TYPE,
+            ),
+            (
+                params.s3,
+                MESSAGE_COOKIE_REPLY_SIZE,
+                params.h3,
+                MESSAGE_COOKIE_REPLY_TYPE,
+            ),
+        ]
+    }
+
+    /// Transport datagrams of `n` sizes from the smallest up to a full 1420
+    /// MTU packet that come back as anything but transport. A datagram exactly
+    /// as long as a padded handshake is left out: there the handshake's exact
+    /// test keeps priority, by design.
+    fn misclassified_transport(params: &AwgParams, n: u64) -> u64 {
+        let exact: Vec<usize> = handshake_kinds(params)
+            .iter()
+            .map(|&(pad, size, _, _)| pad as usize + size)
+            .collect();
+        let transport = (MESSAGE_TRANSPORT_SIZE, MESSAGE_TRANSPORT_TYPE, params.s4);
+        let smallest = params.s4 as usize + MESSAGE_TRANSPORT_SIZE;
+        let mut wrong = 0;
+        for seed in 0..n {
+            let len = smallest + (seed as usize * 7919) % 1440;
+            if exact.contains(&len) {
+                continue;
+            }
+            let packet = datagram(params, params.s4, params.h4, len, seed);
+            if classify(params, &packet) != transport {
+                wrong += 1;
+            }
+        }
+        wrong
+    }
+
+    /// R3 (#186, PR #183): with random trailers on, the relaxed `size >
+    /// S+message` test of each handshake kind admits every transport datagram
+    /// longer than that kind, and in Go's order it ran first, so a transport
+    /// datagram whose bytes at S1, S2 or S3 happened to fall in H1, H2 or H3
+    /// was taken for a handshake and dropped at MAC1. None may be now.
+    #[test]
+    fn random_trailers_leave_transport_to_transport() {
+        const N: u64 = 100_000;
+        let wrong: Vec<String> = [
+            ("issue #186", issue_186_params(true)),
+            ("PR #183", pr_183_params(true)),
+        ]
+        .iter()
+        .map(|(name, params)| (name, misclassified_transport(params, N)))
+        .filter(|&(_, wrong)| wrong != 0)
+        .map(|(name, wrong)| {
+            format!(
+                "{name}: {wrong}/{N} ({:.2} %)",
+                100.0 * wrong as f64 / N as f64
+            )
+        })
+        .collect();
+        assert!(
+            wrong.is_empty(),
+            "transport datagrams taken for handshakes: {wrong:?}"
+        );
+    }
+
+    /// Without random trailers only exact sizes match a handshake kind, and
+    /// transport never had a problem.
+    #[test]
+    fn exact_sizes_alone_leave_transport_to_transport() {
+        assert_eq!(misclassified_transport(&issue_186_params(false), 20_000), 0);
+        assert_eq!(misclassified_transport(&pr_183_params(false), 20_000), 0);
+    }
+
+    /// With S1 = S2 = S3 = S4, as upstream advises with random trailers, every
+    /// test reads the real `Type`, which only its own range holds: nothing is
+    /// misclassified either way, at any length (as PR #183's
+    /// `TestDeterminePacketTypeEqualPaddingsNeverCollide`).
+    #[test]
+    fn equal_paddings_never_collide() {
+        const N: u64 = 20_000;
+        let params = AwgParams {
+            s1: 32,
+            s2: 32,
+            s3: 32,
+            s4: 32,
+            ..issue_186_params(true)
+        };
+        let transport = (MESSAGE_TRANSPORT_SIZE, MESSAGE_TRANSPORT_TYPE, params.s4);
+        let smallest = params.s4 as usize + MESSAGE_TRANSPORT_SIZE;
+        for seed in 0..N {
+            let len = smallest + (seed as usize * 7919) % 1440;
+            let packet = datagram(&params, params.s4, params.h4, len, seed);
+            assert_eq!(classify(&params, &packet), transport, "{len} bytes");
+        }
+        for (pad, size, header, kind) in handshake_kinds(&params) {
+            for seed in 0..N {
+                let len = pad as usize + size + (seed % 65) as usize;
+                let packet = datagram(&params, pad, header, len, seed);
+                assert_eq!(classify(&params, &packet), (size, kind, pad), "{len} bytes");
+            }
+        }
+    }
+
+    /// A handshake message whose random trailer happens to be empty meets its
+    /// exact test before transport or any relaxed test, so, with the three
+    /// padded sizes all different, nothing can take it. Also when its padded
+    /// size exceeds another kind's, which Go's order would let that kind's
+    /// relaxed test try first.
+    #[test]
+    fn exact_size_handshakes_keep_priority() {
+        const N: u64 = 20_000;
+        let wide_s2 = AwgParams {
+            s2: 120,
+            ..issue_186_params(true)
+        };
+        let mut wrong = Vec::new();
+        for (name, params) in [
+            ("issue #186", issue_186_params(true)),
+            ("PR #183", pr_183_params(true)),
+            ("S2 = 120", wide_s2),
+        ] {
+            for (pad, size, header, kind) in handshake_kinds(&params) {
+                let count = (0..N)
+                    .filter(|&seed| {
+                        let packet = datagram(&params, pad, header, pad as usize + size, seed);
+                        classify(&params, &packet) != (size, kind, pad)
+                    })
+                    .count();
+                if count != 0 {
+                    wrong.push(format!("{name}, type {kind}: {count}/{N}"));
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "exact-size handshakes misclassified: {wrong:?}"
+        );
+    }
+
+    /// A handshake message with a random trailer is still found. Transport is
+    /// now tried before its relaxed test, so H4 claims a share of these, as
+    /// earlier kinds' relaxed tests always did: no more than those ranges'
+    /// widths predict, and none at all with single-value H1-H4, the router's
+    /// profile.
+    #[test]
+    fn handshakes_with_trailers_are_still_found() {
+        const N: u64 = 20_000;
+        let share = |range: UintRange| f64::from(range.hi() - range.lo()) / 2f64.powi(32);
+        for (name, params) in [
+            ("issue #186", issue_186_params(true)),
+            ("PR #183", pr_183_params(true)),
+        ] {
+            let kinds = handshake_kinds(&params);
+            for (index, &(pad, size, header, kind)) in kinds.iter().enumerate() {
+                let (mut wrong, mut predicted) = (0u64, 0f64);
+                for seed in 0..N {
+                    let len = pad as usize + size + 1 + (seed % 64) as usize;
+                    // The tests that run before this kind's relaxed one and
+                    // read random bytes: transport, other kinds' exact sizes,
+                    // earlier kinds' relaxed sizes.
+                    predicted += share(params.h4);
+                    for (other, &(other_pad, other_size, other_header, _)) in
+                        kinds.iter().enumerate()
+                    {
+                        let exact = other_pad as usize + other_size;
+                        if other != index
+                            && other_pad != pad
+                            && (len == exact || (other < index && len > exact))
+                        {
+                            predicted += share(other_header);
+                        }
+                    }
+                    let packet = datagram(&params, pad, header, len, seed);
+                    if classify(&params, &packet) != (size, kind, pad) {
+                        wrong += 1;
+                    }
+                }
+                let bound = predicted * 1.25 + 10.0;
+                assert!(
+                    (wrong as f64) <= bound,
+                    "{name}, type {kind}: {wrong}/{N} misclassified, predicted {predicted:.0}"
+                );
+            }
+        }
+
+        // The router's profile: H1-H4 = 1-4, S1-S4 = 56/85/61/12.
+        let router = AwgParams {
+            h1: UintRange::from_u32(1, 1),
+            h2: UintRange::from_u32(2, 2),
+            h3: UintRange::from_u32(3, 3),
+            h4: UintRange::from_u32(4, 4),
+            s1: 56,
+            s2: 85,
+            s3: 61,
+            s4: 12,
+            ..issue_186_params(true)
+        };
+        for (pad, size, header, kind) in handshake_kinds(&router) {
+            for seed in 0..N {
+                let len = pad as usize + size + (seed % 65) as usize;
+                let packet = datagram(&router, pad, header, len, seed);
+                assert_eq!(classify(&router, &packet), (size, kind, pad), "seed {seed}");
+            }
+        }
+        assert_eq!(misclassified_transport(&router, N), 0);
+    }
+
+    fn build_signed_initiation(
+        peer_priv: &crate::crypto::PrivateKey,
+        server_pub: &PublicKey,
+        sender_index: u32,
+        cookie_gen: &mut crate::device::cookie::CookieGenerator,
+        now: Instant,
+    ) -> Vec<u8> {
+        use crate::crypto::PresharedKey;
+        use crate::device::noise::Handshake;
+        use crate::util::tai64n;
+
+        let ss = peer_priv
+            .shared_secret(server_pub)
+            .expect("valid test keys");
+        let mut hs = Handshake::new(PresharedKey::from_bytes([0u8; 32]), *server_pub, ss);
+        let msg = hs
+            .create_initiation_at(
+                peer_priv,
+                MESSAGE_INITIATION_TYPE,
+                sender_index,
+                tai64n::stamp(1_700_000_000, 0),
+            )
+            .expect("initiation creation");
+        let mut packet = msg.to_bytes().to_vec();
+        cookie_gen.add_macs(&mut packet, now).expect("add_macs");
+        packet
+    }
+
+    fn build_valid_mac2_initiation(
+        device: &mut Device,
+        peer_priv: &crate::crypto::PrivateKey,
+        server_pub: &PublicKey,
+        sender_index: u32,
+        endpoint: &Endpoint,
+        now: Instant,
+    ) -> Vec<u8> {
+        use crate::device::cookie::CookieGenerator;
+
+        let mut cookie_gen = CookieGenerator::new(server_pub);
+        let mut packet =
+            build_signed_initiation(peer_priv, server_pub, sender_index, &mut cookie_gen, now);
+        let reply = device
+            .cookie_checker
+            .create_reply(
+                &packet,
+                sender_index,
+                &endpoint.dst_to_bytes(),
+                MESSAGE_COOKIE_REPLY_TYPE,
+                now,
+            )
+            .expect("create cookie reply");
+        assert!(cookie_gen.consume_reply(&reply, now));
+        cookie_gen.add_macs(&mut packet, now).expect("add mac2");
+        assert!(device.cookie_checker.check_mac1(&packet));
+        assert!(device
+            .cookie_checker
+            .check_mac2(&packet, &endpoint.dst_to_bytes(), now));
+        packet
+    }
+
+    #[test]
+    fn under_load_rate_limits_valid_mac2_handshakes_per_ip() {
+        use crate::crypto::PrivateKey;
+        use crate::device::device::QUEUE_HANDSHAKE_SIZE;
+
+        let server_priv = PrivateKey::from_bytes([10u8; 32]);
+        let server_pub = server_priv.public_key();
+        let mut device = Device::new(None, None, Logger::new());
+        device.set_private_key(server_priv);
+        device.params_mut().disable_cookies = false;
+        device.up().unwrap();
+
+        let now = Instant::now();
+        // Activate under-load state on the device.
+        device.handshake_backlog = QUEUE_HANDSHAKE_SIZE / 8;
+        assert!(device.is_under_load(now));
+        device.handshake_backlog = 0;
+        assert!(device.is_under_load_at(now));
+
+        let flood_ep = Endpoint::parse("198.51.100.1:51820").unwrap();
+        let other_ep = Endpoint::parse("198.51.100.2:51820").unwrap();
+
+        let mut flood_peers = Vec::new();
+        for i in 0u8..6 {
+            let peer_priv = PrivateKey::from_bytes([20 + i; 32]);
+            let peer_pub = peer_priv.public_key();
+            device.new_peer(peer_pub).unwrap();
+            device.start_peer(&peer_pub);
+            flood_peers.push((peer_priv, peer_pub));
+        }
+
+        let other_priv = PrivateKey::from_bytes([30u8; 32]);
+        let other_pub = other_priv.public_key();
+        device.new_peer(other_pub).unwrap();
+        device.start_peer(&other_pub);
+
+        // Send 6 valid-MAC2 handshake initiations from 198.51.100.1 at the same instant.
+        for (i, (peer_priv, _)) in flood_peers.iter().enumerate() {
+            let packet = build_valid_mac2_initiation(
+                &mut device,
+                peer_priv,
+                &server_pub,
+                100 + i as u32,
+                &flood_ep,
+                now,
+            );
+            device.handle_udp_packet(&packet, flood_ep.clone(), now);
+        }
+
+        // First 5 burst packets succeed; 6th from the same source IP is dropped.
+        for (i, (_, peer_pub)) in flood_peers[..5].iter().enumerate() {
+            let peer = device.lookup_peer(peer_pub).unwrap();
+            assert!(
+                peer.keypairs().incoming().is_some(),
+                "burst peer {i} should complete initiation"
+            );
+            assert_eq!(peer.rx_bytes(), MESSAGE_INITIATION_SIZE as u64);
+        }
+        let dropped_peer = device.lookup_peer(&flood_peers[5].1).unwrap();
+        assert!(
+            dropped_peer.keypairs().incoming().is_none(),
+            "6th initiation from same IP in same instant should be rate-limited"
+        );
+        assert_eq!(dropped_peer.rx_bytes(), 0);
+
+        // Another source IP proceeds independently at the same instant.
+        let other_packet =
+            build_valid_mac2_initiation(&mut device, &other_priv, &server_pub, 200, &other_ep, now);
+        device.handle_udp_packet(&other_packet, other_ep, now);
+        let other_peer = device.lookup_peer(&other_pub).unwrap();
+        assert!(
+            other_peer.keypairs().incoming().is_some(),
+            "other IP should not be rate-limited"
+        );
+        assert_eq!(other_peer.rx_bytes(), MESSAGE_INITIATION_SIZE as u64);
+        assert_eq!(device.ratelimiter().len(), 2);
+
+        // An invalid MAC2 packet under load triggers a cookie reply without consuming
+        // rate-limiter tokens for its source IP; a fresh IP still gets its 5-packet burst.
+        let third_ep = Endpoint::parse("198.51.100.3:51820").unwrap();
+        let third_priv = PrivateKey::from_bytes([31u8; 32]);
+        let third_pub = third_priv.public_key();
+        device.new_peer(third_pub).unwrap();
+        device.start_peer(&third_pub);
+        let mut third_gen = crate::device::cookie::CookieGenerator::new(&server_pub);
+        let no_mac2_pkt =
+            build_signed_initiation(&third_priv, &server_pub, 201, &mut third_gen, now);
+        device.handle_udp_packet(&no_mac2_pkt, third_ep.clone(), now);
+        assert!(device
+            .lookup_peer(&third_pub)
+            .unwrap()
+            .keypairs()
+            .incoming()
+            .is_none());
+        assert_eq!(
+            device.ratelimiter().len(),
+            2,
+            "failed MAC2 must not allocate bucket"
+        );
+
+        // After 50 ms, 1 token refills for 198.51.100.1 so the 6th peer succeeds on retry.
+        let later = now + Duration::from_millis(50);
+        let retry_pkt = build_valid_mac2_initiation(
+            &mut device,
+            &flood_peers[5].0,
+            &server_pub,
+            106,
+            &flood_ep,
+            later,
+        );
+        device.handle_udp_packet(&retry_pkt, flood_ep, later);
+        let retried_peer = device.lookup_peer(&flood_peers[5].1).unwrap();
+        assert!(retried_peer.keypairs().incoming().is_some());
+        assert_eq!(retried_peer.rx_bytes(), MESSAGE_INITIATION_SIZE as u64);
+    }
+
+    #[test]
+    fn disable_cookies_bypasses_under_load_rate_limiter() {
+        use crate::crypto::PrivateKey;
+        use crate::device::cookie::CookieGenerator;
+        use crate::device::device::QUEUE_HANDSHAKE_SIZE;
+
+        let server_priv = PrivateKey::from_bytes([11u8; 32]);
+        let server_pub = server_priv.public_key();
+        let mut device = Device::new(None, None, Logger::new());
+        device.set_private_key(server_priv);
+        device.params_mut().disable_cookies = true;
+        device.up().unwrap();
+
+        let now = Instant::now();
+        // Force under_load_until active directly via is_under_load to verify the
+        // disable_cookies guard bypasses both cookie verification and rate limiting.
+        device.handshake_backlog = QUEUE_HANDSHAKE_SIZE / 8;
+        assert!(device.is_under_load(now));
+        device.handshake_backlog = 0;
+        assert!(device.is_under_load_at(now));
+
+        let flood_ep = Endpoint::parse("198.51.100.1:51820").unwrap();
+        let mut peers = Vec::new();
+        for i in 0u8..8 {
+            let peer_priv = PrivateKey::from_bytes([40 + i; 32]);
+            let peer_pub = peer_priv.public_key();
+            device.new_peer(peer_pub).unwrap();
+            device.start_peer(&peer_pub);
+            peers.push((peer_priv, peer_pub));
+        }
+
+        // Send 8 initiations (without MAC2!) from the same IP in the same instant;
+        // with disable_cookies=true, all 8 bypass MAC2 and rate limiting.
+        for (i, (peer_priv, _)) in peers.iter().enumerate() {
+            let mut cookie_gen = CookieGenerator::new(&server_pub);
+            let packet = build_signed_initiation(
+                peer_priv,
+                &server_pub,
+                300 + i as u32,
+                &mut cookie_gen,
+                now,
+            );
+            device.handle_udp_packet(&packet, flood_ep.clone(), now);
+        }
+
+        for (i, (_, peer_pub)) in peers.iter().enumerate() {
+            let peer = device.lookup_peer(peer_pub).unwrap();
+            assert!(
+                peer.keypairs().incoming().is_some(),
+                "peer {i} should succeed when disable_cookies=true"
+            );
+            assert_eq!(peer.rx_bytes(), MESSAGE_INITIATION_SIZE as u64);
+        }
+        assert_eq!(
+            device.ratelimiter().len(),
+            0,
+            "rate limiter must not be consulted when disable_cookies=true"
+        );
+    }
+
+    #[test]
+    fn under_load_rate_limits_valid_mac2_responses_per_ip() {
+        use crate::crypto::{PresharedKey, PrivateKey};
+        use crate::device::cookie::CookieGenerator;
+        use crate::device::device::{IndexEntry, IndexKind, QUEUE_HANDSHAKE_SIZE};
+        use crate::device::noise::{Handshake, MESSAGE_RESPONSE_SIZE, MESSAGE_RESPONSE_TYPE};
+        use crate::util::tai64n;
+
+        let init_priv = PrivateKey::from_bytes([12u8; 32]);
+        let init_pub = init_priv.public_key();
+        let mut initiator = Device::new(None, None, Logger::new());
+        initiator.set_private_key(init_priv);
+        initiator.params_mut().disable_cookies = false;
+        initiator.up().unwrap();
+
+        let now = Instant::now();
+        initiator.handshake_backlog = QUEUE_HANDSHAKE_SIZE / 8;
+        assert!(initiator.is_under_load(now));
+        initiator.handshake_backlog = 0;
+
+        let flood_ep = Endpoint::parse("198.51.100.1:51820").unwrap();
+
+        // Exhaust the 5-token burst for 198.51.100.1 with valid-MAC2 initiations first.
+        for i in 0u8..5 {
+            let p_priv = PrivateKey::from_bytes([60 + i; 32]);
+            let p_pub = p_priv.public_key();
+            initiator.new_peer(p_pub).unwrap();
+            initiator.start_peer(&p_pub);
+            let pkt = build_valid_mac2_initiation(
+                &mut initiator,
+                &p_priv,
+                &init_pub,
+                500 + i as u32,
+                &flood_ep,
+                now,
+            );
+            initiator.handle_udp_packet(&pkt, flood_ep.clone(), now);
+        }
+
+        // Now prepare a real peer waiting for a MessageResponse from 198.51.100.1.
+        let resp_priv = PrivateKey::from_bytes([70u8; 32]);
+        let resp_pub = resp_priv.public_key();
+        initiator.new_peer(resp_pub).unwrap();
+        initiator.start_peer(&resp_pub);
+        let init_index = initiator
+            .index_table
+            .new_index_for_handshake(IndexEntry {
+                peer: resp_pub,
+                kind: IndexKind::Handshake,
+            })
+            .unwrap();
+        let init_msg = initiator
+            .lookup_peer(&resp_pub)
+            .unwrap()
+            .handshake_mut()
+            .create_initiation_at(
+                &init_priv,
+                MESSAGE_INITIATION_TYPE,
+                init_index,
+                tai64n::stamp(1_700_000_001, 0),
+            )
+            .unwrap();
+
+        let ss = resp_priv.shared_secret(&init_pub).unwrap();
+        let mut resp_hs = Handshake::new(PresharedKey::from_bytes([0u8; 32]), init_pub, ss);
+        resp_hs
+            .consume_initiation(&resp_priv, &init_msg, now)
+            .unwrap();
+        let resp_msg = resp_hs.create_response(MESSAGE_RESPONSE_TYPE, 999).unwrap();
+
+        let mut resp_gen = CookieGenerator::new(&init_pub);
+        let mut resp_pkt = resp_msg.to_bytes().to_vec();
+        resp_gen.add_macs(&mut resp_pkt, now).unwrap();
+        let reply = initiator
+            .cookie_checker
+            .create_reply(
+                &resp_pkt,
+                999,
+                &flood_ep.dst_to_bytes(),
+                MESSAGE_COOKIE_REPLY_TYPE,
+                now,
+            )
+            .unwrap();
+        assert!(resp_gen.consume_reply(&reply, now));
+        resp_gen.add_macs(&mut resp_pkt, now).unwrap();
+        assert!(initiator
+            .cookie_checker
+            .check_mac2(&resp_pkt, &flood_ep.dst_to_bytes(), now));
+
+        // Burst is exhausted at `now`, so valid-MAC2 MessageResponse is dropped.
+        initiator.handle_udp_packet(&resp_pkt, flood_ep.clone(), now);
+        let peer = initiator.lookup_peer(&resp_pub).unwrap();
+        assert!(peer.keypairs().current().is_none());
+        assert_eq!(peer.rx_bytes(), 0);
+
+        // After 50 ms, 1 token refills and the valid-MAC2 MessageResponse succeeds.
+        let later = now + Duration::from_millis(50);
+        initiator.handle_udp_packet(&resp_pkt, flood_ep, later);
+        let peer = initiator.lookup_peer(&resp_pub).unwrap();
+        assert!(peer.keypairs().current().is_some());
+        assert_eq!(peer.rx_bytes(), MESSAGE_RESPONSE_SIZE as u64);
+    }
+
+    #[test]
+    fn inline_batches_enforce_rx_batches_in_flight_bound_and_resume_on_drain() {
+        use crate::crypto::PrivateKey;
+        use crate::device::noise::DerivedKeypair;
+
+        let mut dev = Device::new(None, None, Logger::new());
+        let peer_pub = PrivateKey::from_bytes([88u8; 32]).public_key();
+        dev.new_peer(peer_pub).unwrap();
+        let snapshot = dev.snapshot();
+        let peer = Arc::clone(snapshot.peer(&peer_pub).unwrap());
+        let keypair = Arc::new(Keypair::from_derived(
+            &DerivedKeypair {
+                send_key: [0x11u8; 32],
+                recv_key: [0x22u8; 32],
+                is_initiator: true,
+            },
+            Instant::now(),
+            1,
+            2,
+        ));
+        let endpoint = Endpoint::parse("127.0.0.1:51820").unwrap();
+        let now = Instant::now();
+
+        let pool = Arc::new(Pool::new(1).unwrap());
+        let line = RxLine::new();
+        let mut reader = RxReader::new(Arc::clone(&pool), Arc::clone(&line));
+        let mut writer = RxWriter::new(pool, Arc::clone(&line));
+
+        const TOTAL_BATCHES: usize = RX_BATCHES * 4;
+        let submitted = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let submitted_bg = Arc::clone(&submitted);
+        let max_bg = Arc::clone(&max_in_flight);
+        let line_bg = Arc::clone(&line);
+
+        let reader_handle = std::thread::spawn(move || {
+            line_bg.set_reader(std::thread::current());
+            let mut sink = dev;
+            for i in 0..TOTAL_BATCHES {
+                let batch = reader.take_batch(&mut sink).expect("batch");
+                let session = SessionEntry {
+                    receiver: 1,
+                    peer_key: peer_pub,
+                    peer: Arc::clone(&peer),
+                    keypair: Arc::clone(&keypair),
+                };
+                let item = OpenItem {
+                    session: 0,
+                    counter: i as u64,
+                    endpoint: endpoint.clone(),
+                    now,
+                    slot: 0,
+                    content: 0..0,
+                };
+                reader.submit(batch, vec![item], vec![session], Arc::clone(&snapshot));
+                let cur = line_bg.in_flight_len.load(Ordering::Acquire);
+                max_bg.fetch_max(cur, Ordering::Relaxed);
+                assert!(
+                    cur <= RX_BATCHES,
+                    "in_flight_len {cur} exceeded RX_BATCHES ({RX_BATCHES})"
+                );
+                submitted_bg.fetch_add(1, Ordering::Release);
+            }
+            (reader.handed_over(), reader.buffers_made(), reader.made)
+        });
+
+        // Wait for the reader to saturate `in_flight` and park on `reader_waiting`.
+        let wait_start = Instant::now();
+        while submitted.load(Ordering::Acquire) < RX_BATCHES
+            || !line.reader_waiting.load(Ordering::SeqCst)
+        {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(2),
+                "reader did not reach RX_BATCHES inline bound"
+            );
+            std::thread::yield_now();
+        }
+        // Hold across multiple park_timeout cycles: the reader must not advance
+        // past `RX_BATCHES` while `RxWriter` has not popped from `in_flight`.
+        std::thread::sleep(RX_PARK_LIMIT * 3);
+        assert_eq!(line.lock().in_flight.len(), RX_BATCHES);
+        assert_eq!(submitted.load(Ordering::Acquire), RX_BATCHES);
+
+        // Drain the line via `RxWriter::finish_ready`; the reader must wake up,
+        // submit all remaining inline batches, and stay bounded throughout.
+        let mut writer_sink = Device::new(None, None, Logger::new());
+        let io = RxIo {
+            tun: None,
+            logger: Logger::new(),
+        };
+        let drain_start = Instant::now();
+        while submitted.load(Ordering::Acquire) < TOTAL_BATCHES
+            || line.in_flight_len.load(Ordering::Acquire) > 0
+        {
+            assert!(
+                drain_start.elapsed() < Duration::from_secs(5),
+                "writer drain stalled (submitted={})",
+                submitted.load(Ordering::Acquire)
+            );
+            if !writer.finish_ready(&mut writer_sink, io) {
+                std::thread::yield_now();
+            }
+        }
+
+        let (handed_over, buffers_made, batches_made) = reader_handle.join().unwrap();
+        assert_eq!(handed_over, TOTAL_BATCHES);
+        assert_eq!(max_in_flight.load(Ordering::Relaxed), RX_BATCHES);
+        assert_eq!(
+            batches_made, 1,
+            "inline bursts reuse the single spare batch"
+        );
+        assert!(
+            buffers_made <= RX_BATCHES + 1,
+            "buffers_made ({buffers_made}) exceeded bounded O(RX_BATCHES) pool"
+        );
+        assert!(line.lock().in_flight.is_empty());
+    }
+}

@@ -1,0 +1,47 @@
+# Tests, lint, supply-chain checks, and cross-arch static binary builds on every push and PR.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,armv7-unknown-linux-musleabihf
+          components: rustfmt,clippy
+
+      - uses: taiki-e/install-action@cargo-deny
+
+      - name: Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Unit, binary, CLI, and golden tests
+        run: cargo test --locked
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Dependency policy (cargo-deny)
+        run: cargo deny check
+
+      - name: Container entrypoint tests
+        run: for t in tests/container/*.sh; do sh "$t" || exit 1; done
+
+      - name: Release archive check tests
+        run: bash tools/release/test-check-archive.sh
+
+      - name: Third-party notices are current
+        run: bash tools/release/notices.sh --check
+
+      - name: Cross-arch static musl binaries
+        run: bash tools/release/build-binaries.sh "$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"

@@ -1,0 +1,19 @@
+# Shared by the release scripts (sourced, not run).
+# shellcheck shell=bash
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+
+# The three release architectures, as docker/build-image.sh names them, and the
+# Rust target of each.
+release_targets="amd64:x86_64-unknown-linux-musl arm64:aarch64-unknown-linux-musl armv7:armv7-unknown-linux-musleabihf"
+
+# check_version VERSION: prints VERSION without a leading v; fails unless it
+# is the version in Cargo.toml.
+check_version() {
+    local want="${1#v}" have
+    have="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo/Cargo.toml" | head -n 1)"
+    if [ "$want" != "$have" ]; then
+        echo "ERROR: release version $want does not match Cargo.toml ($have)" >&2
+        return 1
+    fi
+    echo "$want"
+}

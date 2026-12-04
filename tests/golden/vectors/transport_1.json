@@ -1,0 +1,16 @@
+{
+  "kind": "transport",
+  "file": "transport_1.bin",
+  "initiator_static_private": "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
+  "initiator_static_public": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+  "responder_static_private": "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb",
+  "responder_static_public": "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
+  "preshared_key": "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899",
+  "receiver": 4249014131,
+  "ephemeral_private": "38e0173b73f33befc6d891d623c7e08dcea15056628ede1abf66bda2934fde72",
+  "initiator_ephemeral_public": "effa95affa566af6fb10ddf33695206d3d220cf229427bce12274bd6ce5a8962",
+  "responder_ephemeral_public": "4bf59ee167d2c75e1b78fc098a869be03d24e1387fef0053e10d5970dc856533",
+  "counter": 1,
+  "key": "e9662ad157d09112b848c58d7a96bdcd463a2b18f6313f8dff05e953fab69ff1",
+  "plaintext": "42"
+}

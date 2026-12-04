@@ -1,0 +1,15 @@
+/target/
+/dist/
+/third_party/
+/.git/
+/.superpowers/
+/docs/superpowers/
+/docs/performance/
+/.agent-work/
+/.gstack/
+/graphify-out/
+/AGENTS_LOCAL.md
+docker/.image-context/
+docker/*.tar
+docker/*.meta
+**/*.rs.bk

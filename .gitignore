@@ -1,0 +1,27 @@
+/target/
+**/*.rs.bk
+
+# Release outputs (tools/release/)
+/dist/
+
+# Reference clones (tools/bootstrap-refs.sh)
+/third_party/
+
+# Built Go golden-vector generator binary (vectors are committed; binaries are not)
+/tools/golden/golden
+
+# Local container image build artifacts (docker/build-image.sh)
+docker/.image-context/
+docker/*.tar
+docker/*.meta
+
+# Local agent instructions and skill working artifacts
+/AGENTS_LOCAL.md
+/.agent-work/
+/.superpowers/
+/docs/superpowers/
+/.gstack/
+/graphify-out/
+
+# Local performance runs and one-off experiment evidence
+/docs/performance/

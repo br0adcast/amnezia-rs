@@ -1,0 +1,997 @@
+//! `epoll` run loop for the single-threaded device core (T1.12).
+//!
+//! The loop owns one `epoll` fd plus:
+//!
+//! * the TUN fd and the two UDP fds (registered/deregistered on up/down),
+//!   a route socket that follows the TUN's MTU (`link.rs`) and one that
+//!   follows route changes for the peers' sticky sources (`route.rs`),
+//! * an **eventfd** that external control planes (T1.13 IPC) write after
+//!   pushing an [`Event`] onto the queue, and
+//! * a **signalfd** delivering `SIGINT`/`SIGTERM`.
+//!
+//! There is deliberately **no `timerfd`** (architecture ruling): the wait
+//! timeout is computed from [`Device::next_timer_deadline`], and due timers are
+//! fired at the top of every iteration. There are no worker threads.
+//!
+//! AmneziaWG obfuscation is off in Phase 1, so there is no per-packet timer
+//! beyond the five Go timers.
+
+use std::io;
+use std::os::fd::RawFd;
+use std::time::Instant;
+
+use crate::conn::IpFamily;
+
+use super::device::Device;
+use super::queue::{Event, QUEUE_BATCH_SIZE};
+
+/// Maximum number of 64-slot event batches drained per loop wake.
+const MAX_EVENT_BATCHES: usize = 64;
+/// Maximum `epoll` events returned per wait.
+const EPOLL_MAX_EVENTS: usize = 32;
+
+impl Device {
+    /// Runs the device until it is closed by an [`Event::Close`], a
+    /// `SIGINT`/`SIGTERM` or the deletion of its UAPI socket file (each
+    /// triggers a graceful [`Device::close`]).
+    ///
+    /// On return the bind/TUN fds are closed and the epoll/eventfd/signalfd
+    /// resources are released. Call [`Device::up`] first; a device with no I/O
+    /// configured will still service events and timers and exit on `Close`.
+    pub fn run(&mut self) -> io::Result<()> {
+        let epoll_fd = epoll_create1()?;
+        let wake_fd = match eventfd_create() {
+            Ok(fd) => fd,
+            Err(err) => {
+                close_raw(epoll_fd);
+                return Err(err);
+            }
+        };
+        let (signal_fd, old_mask) = match signalfd_create() {
+            Ok(pair) => pair,
+            Err(err) => {
+                close_raw(wake_fd);
+                close_raw(epoll_fd);
+                return Err(err);
+            }
+        };
+
+        self.poll_fd = epoll_fd;
+        self.wake_fd = wake_fd;
+        struct RunCleanup<'a> {
+            device: &'a mut Device,
+            epoll_fd: RawFd,
+            wake_fd: RawFd,
+            signal_fd: RawFd,
+            old_mask: libc::sigset_t,
+        }
+        impl Drop for RunCleanup<'_> {
+            fn drop(&mut self) {
+                self.device.deregister_device_fds();
+                self.device.stop_link_watch();
+                self.device.stop_route_watch();
+                self.device.poll_fd = -1;
+                self.device.wake_fd = -1;
+                close_raw(self.signal_fd);
+                close_raw(self.wake_fd);
+                close_raw(self.epoll_fd);
+                // Restore the signal mask that `signalfd_create` replaced, so
+                // this thread's signal handling is left as the caller expects.
+                restore_signal_mask(&self.old_mask);
+            }
+        }
+        let guard = RunCleanup {
+            device: self,
+            epoll_fd,
+            wake_fd,
+            signal_fd,
+            old_mask,
+        };
+        guard.device.start_link_watch();
+        guard.device.start_route_watch();
+        guard.device.register_device_fds();
+        epoll_add(epoll_fd, wake_fd)?;
+        epoll_add(epoll_fd, signal_fd)?;
+        guard.device.run_loop(epoll_fd, wake_fd, signal_fd)
+    }
+
+    /// Registers the currently open TUN/UDP fds with the loop's epoll fd, if a
+    /// loop is running. Called from [`Device::up`] and [`Device::run`]. With
+    /// data threads the TUN and the sockets are theirs: the threads are started
+    /// instead, and this loop keeps only the control descriptors.
+    pub(super) fn register_device_fds(&mut self) {
+        if self.poll_fd < 0 {
+            return;
+        }
+        if self.workers > 1 {
+            // Falls back to the inline path (`workers` = 1) if it cannot start.
+            self.start_data_threads();
+        }
+        if self.workers <= 1 {
+            if let Some(tun) = self.tun.as_ref() {
+                epoll_add_ignore(self.poll_fd, tun.fd());
+            }
+            if let Some(bind) = self.bind.as_ref() {
+                if bind.has_v4() {
+                    epoll_add_ignore(self.poll_fd, bind.fd4());
+                }
+                if bind.has_v6() {
+                    epoll_add_ignore(self.poll_fd, bind.fd6());
+                }
+            }
+        }
+        // UAPI listener/clients (T1.13) are bound for the device lifetime; they
+        // are re-registered here because `up` may follow `bind_uapi`.
+        if let Some(listener) = self.uapi_listener.as_ref() {
+            epoll_add_ignore(self.poll_fd, listener.fd());
+            if self.uapi_accept_paused {
+                epoll_mod_ignore(self.poll_fd, listener.fd(), 0);
+            }
+            if let Some(watch_fd) = listener.watch_fd() {
+                epoll_add_ignore(self.poll_fd, watch_fd);
+            }
+        }
+        for conn in self.uapi_clients.values() {
+            epoll_add_ignore(self.poll_fd, conn.fd());
+        }
+    }
+
+    /// Deregisters the device fds (called from [`Device::down`]/close and at the
+    /// end of [`Device::run`]). A closed fd is auto-removed by the kernel, so
+    /// stale-fd errors are ignored.
+    pub(super) fn deregister_device_fds(&mut self) {
+        if self.poll_fd < 0 {
+            return;
+        }
+        self.stop_data_threads();
+        if let Some(tun) = self.tun.as_ref() {
+            epoll_del_ignore(self.poll_fd, tun.fd());
+        }
+        if let Some(bind) = self.bind.as_ref() {
+            if bind.has_v4() {
+                epoll_del_ignore(self.poll_fd, bind.fd4());
+            }
+            if bind.has_v6() {
+                epoll_del_ignore(self.poll_fd, bind.fd6());
+            }
+        }
+    }
+
+    /// Removes one UDP family's fd from epoll. Used by the receive path when a
+    /// non-transient socket error would otherwise hot-spin a level-triggered
+    /// `epoll_wait` (the equivalent of Go's receive goroutine exiting).
+    pub(super) fn deregister_bind_family(&self, family: IpFamily) {
+        if self.poll_fd < 0 {
+            return;
+        }
+        if let Some(bind) = self.bind.as_ref() {
+            let fd = match family {
+                IpFamily::V4 => bind.fd4(),
+                IpFamily::V6 => bind.fd6(),
+            };
+            epoll_del_ignore(self.poll_fd, fd);
+        }
+    }
+
+    /// Wakes the run loop (T1.13 writes the eventfd after queueing events).
+    pub fn wake(&self) {
+        if self.wake_fd >= 0 {
+            let one: u64 = 1;
+            // SAFETY: wake_fd is an eventfd owned by this device while running.
+            unsafe {
+                libc::write(
+                    self.wake_fd,
+                    &one as *const u64 as *const libc::c_void,
+                    std::mem::size_of::<u64>(),
+                );
+            }
+        }
+    }
+
+    fn run_loop(&mut self, epoll_fd: RawFd, wake_fd: RawFd, signal_fd: RawFd) -> io::Result<()> {
+        let mut events = [libc::epoll_event { events: 0, u64: 0 }; EPOLL_MAX_EVENTS];
+
+        loop {
+            if self.is_closed() {
+                break;
+            }
+            let more_events = self.process_events();
+            if self.is_closed() {
+                break;
+            }
+            self.service_pending_uapi();
+            if self.is_closed() {
+                break;
+            }
+
+            let now = Instant::now();
+            self.fire_due_timers(now);
+            self.gc_ratelimiter_if_due(now);
+            if self.is_closed() {
+                break;
+            }
+            // Whatever the events and timers changed reaches the data threads
+            // before this thread goes to sleep.
+            self.publish_snapshot();
+
+            let next_deadline = match (
+                self.next_timer_deadline(),
+                self.next_ratelimiter_gc_deadline(),
+            ) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let more_work = more_events || !self.uapi_pending.is_empty();
+            let timeout = compute_wait_timeout_ms(Instant::now(), next_deadline, more_work);
+
+            // SAFETY: epoll_fd is open; events is a valid output array.
+            let ready = unsafe {
+                libc::epoll_wait(
+                    epoll_fd,
+                    events.as_mut_ptr(),
+                    events.len() as libc::c_int,
+                    timeout,
+                )
+            };
+            if ready < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+
+            for slot in &events[..ready as usize] {
+                let fd = slot.u64 as RawFd;
+                if fd == signal_fd {
+                    self.logger
+                        .verbosef(format_args!("Received signal, closing device"));
+                    // Consume the pending signal from the signalfd before the
+                    // mask is restored; otherwise `restore_signal_mask` would
+                    // re-deliver it with the default disposition and kill the
+                    // process (exit 143) instead of returning 0.
+                    drain_signalfd(signal_fd);
+                    self.close();
+                    break;
+                } else if fd == wake_fd {
+                    drain_eventfd(wake_fd);
+                } else if Some(fd) == self.uapi_listener.as_ref().map(|listener| listener.fd()) {
+                    self.accept_uapi_clients();
+                    if self.is_closed() {
+                        break;
+                    }
+                } else if Some(fd)
+                    == self
+                        .uapi_listener
+                        .as_ref()
+                        .and_then(|listener| listener.watch_fd())
+                {
+                    if self.uapi_socket_removed() {
+                        self.logger
+                            .verbosef(format_args!("UAPI socket removed, closing device"));
+                        self.close();
+                        break;
+                    }
+                } else if self.uapi_clients.contains_key(&fd) {
+                    self.service_uapi_client(fd);
+                    if self.is_closed() {
+                        break;
+                    }
+                } else if Some(fd) == self.tun.as_ref().map(|tun| tun.fd()) {
+                    self.read_from_tun();
+                    if self.is_closed() {
+                        break;
+                    }
+                } else if Some(fd) == self.bind.as_ref().map(|bind| bind.fd4()) {
+                    self.recv_from_bind(IpFamily::V4);
+                    if self.is_closed() {
+                        break;
+                    }
+                } else if Some(fd) == self.bind.as_ref().map(|bind| bind.fd6()) {
+                    self.recv_from_bind(IpFamily::V6);
+                    if self.is_closed() {
+                        break;
+                    }
+                } else if Some(fd) == self.link_watch.as_ref().map(|watch| watch.fd()) {
+                    self.service_link_watch();
+                } else if Some(fd) == self.route_watch.as_ref().map(|watch| watch.fd()) {
+                    self.service_route_watch();
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Drains up to [`MAX_EVENT_BATCHES`] × [`QUEUE_BATCH_SIZE`] queued events
+    /// and dispatches them. Returns `true` if the cap was reached and more
+    /// queued events may still remain.
+    pub(super) fn process_events(&mut self) -> bool {
+        for batch in 0..MAX_EVENT_BATCHES {
+            let drained = self.drain_events();
+            if drained == 0 {
+                return false;
+            }
+            while let Some(event) = self.pop_event() {
+                self.handle_event(event);
+                if self.is_closed() {
+                    return false;
+                }
+            }
+            if drained < QUEUE_BATCH_SIZE {
+                return false;
+            }
+            if batch + 1 == MAX_EVENT_BATCHES {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Dispatches one queued [`Event`].
+    ///
+    /// `TimerArm`/`TimerFire` are vestigial after T1.11/T1.12 (timers are armed
+    /// and fired directly on the loop thread) but are honored for
+    /// compatibility. `IpcSet`/`IpcGet` are wired in T1.13.
+    fn handle_event(&mut self, event: Event) {
+        match event {
+            Event::Handshake { peer, packet } => {
+                if let Some(endpoint) = self.peers.get(&peer).and_then(|p| p.endpoint()) {
+                    if let Some(bind) = self.bind.as_ref() {
+                        if let Err(err) = bind.send(&packet, &endpoint) {
+                            self.logger.verbosef(format_args!(
+                                "Failed to send queued handshake packet: {err}"
+                            ));
+                        }
+                    }
+                }
+            }
+            Event::Send { peer, buffers } => {
+                if let Some(endpoint) = self.peers.get(&peer).and_then(|p| p.endpoint()) {
+                    if let Err(err) = self.send_peer_buffers(&peer, &buffers, &endpoint) {
+                        self.logger.verbosef(format_args!(
+                            "{} - Failed to send queued packets: {err}",
+                            super::peer::PeerName(&peer)
+                        ));
+                    }
+                }
+            }
+            Event::Recv {
+                endpoint,
+                family: _,
+                packet,
+            } => {
+                self.handle_udp_packet(&packet, endpoint, Instant::now());
+            }
+            Event::UdpSend { endpoint, packets } => {
+                if let Some(bind) = self.bind.as_ref() {
+                    for packet in &packets {
+                        if let Err(err) = bind.send(packet, &endpoint) {
+                            self.logger
+                                .verbosef(format_args!("Failed to send queued datagram: {err}"));
+                        }
+                    }
+                }
+            }
+            Event::Write { packet } => {
+                if let Some(tun) = self.tun.as_ref() {
+                    if let Err(err) = tun.write(&packet) {
+                        self.logger.verbosef(format_args!(
+                            "Failed to write queued packet to TUN device: {err}"
+                        ));
+                    }
+                }
+            }
+            Event::TimerArm {
+                peer,
+                kind,
+                timeout,
+            } => {
+                self.timers.arm(peer, kind, Instant::now() + timeout);
+            }
+            Event::TimerFire { peer, kind } => {
+                self.expire_timer(peer, kind, Instant::now());
+            }
+            Event::IpcSet { .. } | Event::IpcGet { .. } => {
+                // T1.13 applies UAPI requests.
+            }
+            Event::Data(event) => self.apply_data_event(event),
+            Event::Close => self.close(),
+        }
+    }
+}
+
+/// Computes `epoll_wait` timeout in milliseconds from `next_deadline`, rounding
+/// sub-millisecond waits up so the loop never busy-spins before a deadline.
+fn compute_wait_timeout_ms(
+    now: Instant,
+    next_deadline: Option<Instant>,
+    more_events: bool,
+) -> libc::c_int {
+    if more_events {
+        return 0;
+    }
+    match next_deadline {
+        Some(deadline) => {
+            let micros = deadline.saturating_duration_since(now).as_micros();
+            micros.div_ceil(1000).min(i32::MAX as u128) as libc::c_int
+        }
+        None => -1,
+    }
+}
+
+/// `epoll_create1(EPOLL_CLOEXEC)`.
+pub(super) fn epoll_create1() -> io::Result<RawFd> {
+    // SAFETY: plain syscall.
+    let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+    if fd < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(fd)
+    }
+}
+
+/// `epoll_ctl(ADD)` with level-triggered `EPOLLIN`.
+pub(super) fn epoll_add(epoll_fd: RawFd, fd: RawFd) -> io::Result<()> {
+    let mut event = libc::epoll_event {
+        events: libc::EPOLLIN as u32,
+        u64: fd as u64,
+    };
+    // SAFETY: epoll_fd and fd are open; event is a valid descriptor.
+    let rc = unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, fd, &mut event) };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// `epoll_ctl(ADD)` ignoring `EEXIST`/`ENOENT` (idempotent registration).
+pub(crate) fn epoll_add_ignore(epoll_fd: RawFd, fd: RawFd) {
+    if fd < 0 {
+        return;
+    }
+    let _ = epoll_add(epoll_fd, fd);
+}
+
+/// `epoll_ctl(MOD)` for a caller-supplied event mask, ignoring errors (the fd
+/// may have just been closed).
+pub(crate) fn epoll_mod_ignore(epoll_fd: RawFd, fd: RawFd, events: u32) {
+    if fd < 0 || epoll_fd < 0 {
+        return;
+    }
+    let mut event = libc::epoll_event {
+        events,
+        u64: fd as u64,
+    };
+    // SAFETY: epoll_fd is open; fd is a registered (or about-to-close) fd.
+    let _ = unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_MOD, fd, &mut event) };
+}
+
+/// `epoll_ctl(DEL)`, ignoring a missing fd (already closed by the kernel).
+pub(crate) fn epoll_del_ignore(epoll_fd: RawFd, fd: RawFd) {
+    if epoll_fd < 0 || fd < 0 {
+        return;
+    }
+    // SAFETY: epoll_fd is open; fd may already be closed, which is fine.
+    let _ = unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_DEL, fd, std::ptr::null_mut()) };
+}
+
+/// `eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)`.
+pub(super) fn eventfd_create() -> io::Result<RawFd> {
+    // SAFETY: plain syscall.
+    let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+    if fd < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(fd)
+    }
+}
+
+/// Consume the eventfd counter so the next `epoll_wait` blocks normally.
+fn drain_eventfd(fd: RawFd) {
+    let mut value: u64 = 0;
+    // SAFETY: fd is an eventfd; value is a valid 8-byte output.
+    unsafe {
+        libc::read(
+            fd,
+            &mut value as *mut u64 as *mut libc::c_void,
+            std::mem::size_of::<u64>(),
+        );
+    }
+}
+
+/// Drain every pending signal record from a `signalfd`.
+///
+/// Reading the signalfd clears the corresponding signals from the thread's
+/// pending set. Without this, unblocking the signal in
+/// [`restore_signal_mask`] would deliver it with the default action.
+fn drain_signalfd(fd: RawFd) {
+    // SAFETY: `signalfd_siginfo` is a plain C struct where all-zero bits are valid.
+    let mut info: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
+    loop {
+        // SAFETY: fd is a signalfd; `info` is a correctly-sized output buffer.
+        let n = unsafe {
+            libc::read(
+                fd,
+                &mut info as *mut libc::signalfd_siginfo as *mut libc::c_void,
+                std::mem::size_of::<libc::signalfd_siginfo>(),
+            )
+        };
+        if n > 0 {
+            continue;
+        }
+        break;
+    }
+}
+
+/// Block `SIGINT`/`SIGTERM` (per-thread) and return a non-blocking `signalfd`
+/// plus the previous signal mask, so the caller can restore it on exit.
+fn signalfd_create() -> io::Result<(RawFd, libc::sigset_t)> {
+    // SAFETY: sigset operations on a zeroed set.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        let mut old_mask: libc::sigset_t = std::mem::zeroed();
+        if libc::sigprocmask(libc::SIG_BLOCK, &set, &mut old_mask) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = libc::signalfd(-1, &set, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            // Undo the mask change before reporting the failure.
+            libc::sigprocmask(libc::SIG_SETMASK, &old_mask, std::ptr::null_mut());
+            return Err(err);
+        }
+        Ok((fd, old_mask))
+    }
+}
+
+/// Restore a signal mask previously returned by [`signalfd_create`].
+fn restore_signal_mask(mask: &libc::sigset_t) {
+    // SAFETY: mask is a valid sigset_t captured from sigprocmask.
+    unsafe {
+        libc::sigprocmask(libc::SIG_SETMASK, mask, std::ptr::null_mut());
+    }
+}
+
+/// Close a raw fd, ignoring errors.
+pub(super) fn close_raw(fd: RawFd) {
+    if fd >= 0 {
+        // SAFETY: fd is owned by the run loop and closed exactly here.
+        unsafe {
+            libc::close(fd);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    use crate::conn::{Endpoint, IpFamily, UdpBind};
+    use crate::crypto::{PrivateKey, PublicKey};
+    use crate::device::allowedips::IpPrefix;
+    use crate::device::device::{Device, Logger};
+    use crate::test_util::{ip, wait_until};
+
+    fn loopback_device(private_key: PrivateKey) -> Device {
+        let (bind, _port) = UdpBind::open(0).unwrap();
+        let mut device = Device::new(None, Some(bind), Logger::new());
+        device.set_private_key(private_key);
+        device
+    }
+
+    fn bind_port(device: &Device) -> u16 {
+        device.bind.as_ref().unwrap().port()
+    }
+
+    fn config_peer(
+        device: &mut Device,
+        peer_private: &PrivateKey,
+        endpoint: Endpoint,
+        allowed_ip: &str,
+    ) -> PublicKey {
+        let peer_public = peer_private.public_key();
+        device.new_peer(peer_public).unwrap();
+        device.add_allowed_ip(
+            &peer_public,
+            IpPrefix::from_addr(allowed_ip.parse().unwrap(), 32),
+        );
+        device
+            .lookup_peer(&peer_public)
+            .unwrap()
+            .set_endpoint(endpoint);
+        peer_public
+    }
+
+    fn data_packet(src: [u8; 4], dst: [u8; 4], length: usize) -> Vec<u8> {
+        let mut packet = vec![0u8; length];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&(length as u16).to_be_bytes());
+        packet[9] = 17;
+        packet[12..16].copy_from_slice(&src);
+        packet[16..20].copy_from_slice(&dst);
+        packet
+    }
+
+    #[test]
+    fn run_exits_on_close_event() {
+        let (bind, _port) = UdpBind::open(0).unwrap();
+        let mut device = Device::new(None, Some(bind), Logger::new());
+        device.up().unwrap();
+        device.event_sender().send(Event::Close).unwrap();
+
+        device.run().unwrap();
+        assert!(device.is_closed());
+    }
+
+    #[test]
+    fn wake_is_safe_without_run_loop() {
+        let device = Device::new(None, None, Logger::new());
+        device.wake();
+    }
+
+    #[test]
+    fn in_process_handshake_and_transport() {
+        let a_private = PrivateKey::from_bytes([1u8; 32]);
+        let b_private = PrivateKey::from_bytes([2u8; 32]);
+        let a_public = a_private.public_key();
+        let b_public = b_private.public_key();
+
+        let mut a = loopback_device(a_private);
+        let mut b = loopback_device(b_private);
+        let a_port = bind_port(&a);
+        let b_port = bind_port(&b);
+
+        config_peer(
+            &mut a,
+            &b_private,
+            Endpoint::parse(&format!("127.0.0.1:{b_port}")).unwrap(),
+            "10.0.0.2",
+        );
+        config_peer(
+            &mut b,
+            &a_private,
+            Endpoint::parse(&format!("127.0.0.1:{a_port}")).unwrap(),
+            "10.0.0.1",
+        );
+
+        a.up().unwrap();
+        b.up().unwrap();
+
+        a.send_handshake_initiation(&b_public, false);
+        assert!(a
+            .lookup_peer(&b_public)
+            .unwrap()
+            .last_sent_handshake()
+            .is_some());
+
+        // B consumes the initiation and derives an incoming keypair.
+        assert!(
+            wait_until(
+                || {
+                    b.recv_from_bind(IpFamily::V4);
+                    b.lookup_peer(&a_public)
+                        .unwrap()
+                        .keypairs()
+                        .incoming()
+                        .is_some()
+                },
+                Duration::from_secs(2)
+            ),
+            "B did not derive the incoming keypair"
+        );
+
+        // A consumes the response and derives the current (initiator) keypair.
+        assert!(
+            wait_until(
+                || {
+                    a.recv_from_bind(IpFamily::V4);
+                    a.lookup_peer(&b_public)
+                        .unwrap()
+                        .keypairs()
+                        .current()
+                        .is_some()
+                },
+                Duration::from_secs(2)
+            ),
+            "A did not derive the current keypair"
+        );
+
+        // B receives A's post-handshake keepalive and promotes the keypair.
+        assert!(
+            wait_until(
+                || {
+                    b.recv_from_bind(IpFamily::V4);
+                    b.lookup_peer(&a_public)
+                        .unwrap()
+                        .keypairs()
+                        .current()
+                        .is_some()
+                },
+                Duration::from_secs(2)
+            ),
+            "B did not promote the incoming keypair"
+        );
+
+        // A sends a real IPv4 packet; B decrypts and accepts it (allowed-IP src).
+        let before = b.lookup_peer(&a_public).unwrap().rx_bytes();
+        a.handle_tun_packet(&data_packet([10, 0, 0, 1], [10, 0, 0, 2], 24));
+        assert!(
+            wait_until(
+                || {
+                    b.recv_from_bind(IpFamily::V4);
+                    b.lookup_peer(&a_public).unwrap().rx_bytes() > before
+                },
+                Duration::from_secs(2)
+            ),
+            "B did not receive the transport packet"
+        );
+        assert_eq!(b.tun_writes.len(), 1);
+        assert_eq!(&b.tun_writes[0][12..16], &[10, 0, 0, 1]);
+
+        // A packet whose inner source is not in B's allowed-IPs must not reach
+        // the TUN, even though it decrypts and passes the replay filter
+        // (proves the inbound allowed-IP reject branch, not just rx growth).
+        let writes_before = b.tun_writes.len();
+        let rx_before = b.lookup_peer(&a_public).unwrap().rx_bytes();
+        a.handle_tun_packet(&data_packet([10, 9, 9, 9], [10, 0, 0, 2], 24));
+        assert!(
+            wait_until(
+                || {
+                    b.recv_from_bind(IpFamily::V4);
+                    b.lookup_peer(&a_public).unwrap().rx_bytes() > rx_before
+                },
+                Duration::from_secs(2)
+            ),
+            "B did not process the disallowed-source packet"
+        );
+        assert_eq!(
+            b.tun_writes.len(),
+            writes_before,
+            "disallowed source must not be written to the TUN"
+        );
+
+        // udpWindow grows to the on-wire size on both sides (`send.go:584`,
+        // `receive.go:518`): the sender measures the pre-padding plaintext
+        // (+MinMessageSize = 32), while the receiver measures the decrypted
+        // content *including* RFC padding (+MessageTransportHeaderSize = 16).
+        a.handle_tun_packet(&data_packet([10, 0, 0, 1], [10, 0, 0, 2], 1000));
+        assert_eq!(a.lookup_peer(&b_public).unwrap().udp_window(), 1032);
+        assert!(
+            wait_until(
+                || {
+                    b.recv_from_bind(IpFamily::V4);
+                    b.lookup_peer(&a_public).unwrap().udp_window() >= 1024
+                },
+                Duration::from_secs(2)
+            ),
+            "B did not grow its udpWindow on receive"
+        );
+        assert_eq!(b.lookup_peer(&a_public).unwrap().udp_window(), 1024);
+        assert_eq!(b.tun_writes.len(), writes_before + 1);
+    }
+
+    /// Replies leave from the address a peer wrote to. B knows A as
+    /// 127.0.0.2, and its datagrams come from 127.0.0.1, the address the
+    /// kernel picks for them. A takes 127.0.0.2 in as its source for B, so
+    /// its response comes from there; without that it would come from
+    /// 127.0.0.1, and B would see A roam to an address it never wrote to.
+    #[test]
+    fn replies_leave_from_the_address_the_peer_wrote_to() {
+        let a_private = PrivateKey::from_bytes([1u8; 32]);
+        let b_private = PrivateKey::from_bytes([2u8; 32]);
+        let a_public = a_private.public_key();
+        let b_public = b_private.public_key();
+        let mut a = loopback_device(a_private);
+        let mut b = loopback_device(b_private);
+        let a_port = bind_port(&a);
+        let b_port = bind_port(&b);
+        let b_seen_at: std::net::SocketAddr = format!("127.0.0.1:{b_port}").parse().unwrap();
+        let a_written_to: std::net::SocketAddr = format!("127.0.0.2:{a_port}").parse().unwrap();
+        config_peer(
+            &mut a,
+            &b_private,
+            Endpoint::parse(&b_seen_at.to_string()).unwrap(),
+            "10.0.0.2",
+        );
+        config_peer(
+            &mut b,
+            &a_private,
+            Endpoint::parse(&a_written_to.to_string()).unwrap(),
+            "10.0.0.1",
+        );
+        a.up().unwrap();
+        b.up().unwrap();
+
+        b.send_handshake_initiation(&a_public, false);
+        assert!(
+            wait_until(
+                || {
+                    a.recv_from_bind(IpFamily::V4);
+                    a.lookup_peer(&b_public)
+                        .unwrap()
+                        .keypairs()
+                        .incoming()
+                        .is_some()
+                },
+                Duration::from_secs(2)
+            ),
+            "A did not take the initiation"
+        );
+        let learned = a.lookup_peer(&b_public).unwrap().endpoint().unwrap();
+        assert_eq!(learned.to_socket_addr(), b_seen_at);
+        assert_eq!(
+            learned.src().map(|src| src.addr()),
+            Some(a_written_to.ip()),
+            "A keeps the address B wrote to"
+        );
+
+        assert!(
+            wait_until(
+                || {
+                    b.recv_from_bind(IpFamily::V4);
+                    b.lookup_peer(&a_public)
+                        .unwrap()
+                        .keypairs()
+                        .current()
+                        .is_some()
+                },
+                Duration::from_secs(2)
+            ),
+            "B did not take the response"
+        );
+        assert_eq!(
+            b.lookup_peer(&a_public)
+                .unwrap()
+                .endpoint()
+                .unwrap()
+                .to_socket_addr(),
+            a_written_to,
+            "the response came from the address B wrote to"
+        );
+    }
+
+    /// Two addresses on one interface, and a peer that writes to the one
+    /// that is not primary: the reply leaves from that one, for IPv4 and
+    /// IPv6, with an fwmark on the sockets as well. The peer, B, writes from
+    /// the primary address (its own source pinned), so the kernel alone would
+    /// answer from the primary one too.
+    /// Needs `CAP_NET_ADMIN` in a network namespace of its own: `sudo -n
+    /// unshare -n <test binary> --ignored --exact
+    /// device::run::tests::replies_leave_from_the_address_written_to_among_several`.
+    #[test]
+    #[ignore = "requires CAP_NET_ADMIN (run under: unshare -Urn --map-root-user)"]
+    fn replies_leave_from_the_address_written_to_among_several() {
+        ip("link set lo up");
+        ip("link add awgsrc0 type dummy");
+        ip("addr add 10.77.0.1/24 dev awgsrc0");
+        ip("addr add 10.77.0.2/24 dev awgsrc0");
+        ip("-6 addr add fd77::1/64 dev awgsrc0 nodad");
+        ip("-6 addr add fd77::2/64 dev awgsrc0 nodad");
+        ip("link set awgsrc0 up");
+
+        for (primary, secondary, family) in [
+            ("10.77.0.1", "10.77.0.2", IpFamily::V4),
+            ("fd77::1", "fd77::2", IpFamily::V6),
+        ] {
+            let primary: std::net::IpAddr = primary.parse().unwrap();
+            let secondary: std::net::IpAddr = secondary.parse().unwrap();
+            let a_private = PrivateKey::from_bytes([1u8; 32]);
+            let b_private = PrivateKey::from_bytes([2u8; 32]);
+            let (a_public, b_public) = (a_private.public_key(), b_private.public_key());
+            let mut a = loopback_device(a_private);
+            let mut b = loopback_device(b_private);
+            let b_at = std::net::SocketAddr::new(primary, bind_port(&b));
+            let a_written_to = std::net::SocketAddr::new(secondary, bind_port(&a));
+            config_peer(
+                &mut a,
+                &b_private,
+                Endpoint::parse(&b_at.to_string()).unwrap(),
+                "10.0.0.2",
+            );
+            let mut to_a = Endpoint::parse(&a_written_to.to_string()).unwrap();
+            to_a.set_src(crate::conn::Source::new(primary, 0));
+            config_peer(&mut b, &a_private, to_a, "10.0.0.1");
+            a.up().unwrap();
+            b.up().unwrap();
+            a.ipc_set_fwmark(0x2a).unwrap();
+            let a_fd = match family {
+                IpFamily::V4 => a.bind.as_ref().unwrap().fd4(),
+                IpFamily::V6 => a.bind.as_ref().unwrap().fd6(),
+            };
+            assert_eq!(crate::conn::get_mark(a_fd).unwrap(), 0x2a);
+
+            b.send_handshake_initiation(&a_public, false);
+            let initiated = || {
+                a.recv_from_bind(family);
+                a.lookup_peer(&b_public)
+                    .unwrap()
+                    .keypairs()
+                    .incoming()
+                    .is_some()
+            };
+            assert!(
+                wait_until(initiated, Duration::from_secs(2)),
+                "{family:?}: no initiation"
+            );
+            let learned = a.lookup_peer(&b_public).unwrap().endpoint().unwrap();
+            assert_eq!(
+                learned.to_socket_addr(),
+                b_at,
+                "{family:?}: B wrote from its primary address"
+            );
+            assert_eq!(
+                learned.src().map(|src| src.addr()),
+                Some(secondary),
+                "{family:?}"
+            );
+
+            let responded = || {
+                b.recv_from_bind(family);
+                b.lookup_peer(&a_public)
+                    .unwrap()
+                    .keypairs()
+                    .current()
+                    .is_some()
+            };
+            assert!(
+                wait_until(responded, Duration::from_secs(2)),
+                "{family:?}: no response"
+            );
+            assert_eq!(
+                b.lookup_peer(&a_public)
+                    .unwrap()
+                    .endpoint()
+                    .unwrap()
+                    .to_socket_addr(),
+                a_written_to,
+                "{family:?}: the response came from the address B wrote to"
+            );
+        }
+    }
+
+    #[test]
+    fn run_loop_drains_more_than_max_event_batches_without_missing_wakeup() {
+        let mut device = Device::new(None, None, Logger::new());
+        let events = device.event_sender();
+        // More than MAX_EVENT_BATCHES * QUEUE_BATCH_SIZE (4096) events queued before run().
+        for _ in 0..(MAX_EVENT_BATCHES * QUEUE_BATCH_SIZE + 100) {
+            events.send(Event::IpcSet { data: Vec::new() }).unwrap();
+        }
+        events.send(Event::Close).unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let res = device.run();
+            let _ = done_tx.send(res);
+            device
+        });
+        let res = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("run_loop missed remaining queued events past MAX_EVENT_BATCHES");
+        res.unwrap();
+        let device = handle.join().unwrap();
+        assert!(device.is_closed());
+    }
+
+    #[test]
+    fn compute_wait_timeout_ms_rounds_up_and_honors_more_events() {
+        let now = Instant::now();
+        assert_eq!(compute_wait_timeout_ms(now, None, false), -1);
+        assert_eq!(compute_wait_timeout_ms(now, None, true), 0);
+        assert_eq!(compute_wait_timeout_ms(now, Some(now), false), 0);
+        assert_eq!(
+            compute_wait_timeout_ms(now, Some(now + Duration::from_micros(500)), false),
+            1
+        );
+        assert_eq!(
+            compute_wait_timeout_ms(now, Some(now + Duration::from_millis(25)), true),
+            0
+        );
+    }
+}

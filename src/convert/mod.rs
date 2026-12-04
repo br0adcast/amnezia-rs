@@ -1,0 +1,1616 @@
+//! `amnezia-rs convert` (T2.7): the AmneziaVPN app's export -> a `--config`
+//! file. `config.rs` keeps the daemon's own startup file.
+
+use std::fmt;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+
+use crate::config::{parse_mtu, ConfigFile, MTU_PREFIX};
+use crate::device::device::{Device, Logger};
+use crate::ipc::IpcError;
+
+mod json;
+mod keys;
+mod native_conf;
+mod vpn_key;
+
+use keys::key_to_hex;
+
+// ===========================================================================
+// T2.7 — `amnezia-rs convert`: Amnezia app JSON export -> UAPI `set` text
+// ===========================================================================
+//
+// Schema source (pinned from the Amnezia VPN client, `amnezia-vpn/amnezia-client`
+// `dev` branch at commit `2a8242d3067d1fafcc5e17417c1eb98a430896d9`; the
+// repository is **not** vendored under `third_party/`):
+//
+// * Field key strings: `client/core/utils/constants/configKeys.h:11-104`
+//   (`client_priv_key`, `server_pub_key`, `hostName`, `port`, `psk_key`,
+//   `allowed_ips`, `persistent_keep_alive`, and the uppercase AWG keys
+//   `Jc`/`Jmin`/`Jmax`/`S1..S4`/`H1..H4`/`I1..I5`/`HeaderProtectionKey`/
+//   `ContentPaddingAddition`/`RekeyAfterTime`/`RekeyTimeout`/`RejectAfterTime`/
+//   `KeepaliveTimeout`/`MaxHandshakeAttempts`/`RandomTrailers`/`DisableCookies`).
+// * Client serialization: `client/core/models/protocols/awgProtocolConfig.cpp:208-386`
+//   (`AwgClientConfig::toJson`/`fromJson`).
+// * Enclosing protocol object: `awgProtocolConfig.cpp:388-415` — server-level
+//   AWG params at the top level, the client object in the JSON-encoded
+//   `last_config` string.
+// * Container nesting: `client/core/models/containerConfig.cpp:25-37`
+//   (`{"container": "...", "AmneziaWG": {...}}`; the proto name for `Proto::Awg`
+//   is `"AmneziaWG"`, `client/core/protocols/protocolUtils.cpp:63`).
+// * Self-hosted export: `client/core/models/selfhosted/selfHostedAdminServerConfig.cpp:83-125`
+//   (`{"containers": [...]}`).
+//
+// The reader accepts the bare client object, the `AmneziaWG` protocol object, a
+// container object, or the full self-hosted export; it unwraps as needed.
+// `config` (the native INI string) is deliberately ignored: this command is a
+// structured-JSON convenience, and the UAPI parser is the single source of
+// validation.
+
+/// Failure parsing the dependency-free JSON subset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsonParseError {
+    /// Byte offset of the failure.
+    pub offset: usize,
+    /// Human-readable reason.
+    pub message: String,
+}
+
+impl fmt::Display for JsonParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "malformed JSON at byte {}: {}",
+            self.offset, self.message
+        )
+    }
+}
+
+impl std::error::Error for JsonParseError {}
+
+/// Failure converting an Amnezia JSON export into UAPI text.
+#[derive(Debug)]
+pub enum ConvertError {
+    /// The input was not valid JSON.
+    Json(JsonParseError),
+    /// A required Amnezia field was absent.
+    MissingField(&'static str),
+    /// A field was present but could not be mapped.
+    Invalid(String),
+    /// The generated UAPI text was rejected by the T1.13 parser.
+    Validation(IpcError),
+}
+
+impl fmt::Display for ConvertError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConvertError::Json(err) => write!(f, "{err}"),
+            ConvertError::MissingField(field) => {
+                write!(f, "missing required field {field:?}")
+            }
+            ConvertError::Invalid(message) => write!(f, "{message}"),
+            ConvertError::Validation(err) => {
+                write!(f, "generated UAPI rejected by parser: {err}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConvertError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ConvertError::Json(err) => Some(err),
+            ConvertError::Validation(err) => Some(err),
+            ConvertError::MissingField(_) | ConvertError::Invalid(_) => None,
+        }
+    }
+}
+
+impl From<JsonParseError> for ConvertError {
+    fn from(err: JsonParseError) -> Self {
+        ConvertError::Json(err)
+    }
+}
+
+/// Maximum accepted JSON input size: 1 MiB, far more than any app export holds.
+const MAX_JSON_BYTES: usize = 1 << 20;
+/// Maximum JSON nesting depth (bounds the recursive parser's stack use).
+const MAX_JSON_DEPTH: usize = 64;
+
+/// Largest input [`convert`] takes: 1 MiB, far more than anything the app issues.
+pub const MAX_INPUT_BYTES: usize = MAX_JSON_BYTES;
+
+/// What [`convert`] says about an input it cannot place.
+const UNRECOGNISED: &str =
+    "unrecognised input: expected a vpn:// key, an Amnezia JSON export or a .conf file";
+
+/// Why [`convert`] refuses an Amnezia subscription key.
+const SUBSCRIPTION: &str =
+    "Amnezia subscription keys carry no tunnel settings and are not supported";
+
+/// Whether `root` is the JSON of an Amnezia subscription key: a token for
+/// Amnezia's servers (`auth_data`, `api_key`, `api_config`) and no tunnel
+/// (`containers`), as the app tells them apart (`checkConfigFormat`,
+/// `apiUtils.cpp:227-249`).
+fn is_subscription(root: &json::Json) -> bool {
+    root.get("containers").is_none()
+        && ["auth_data", "api_key", "api_config"]
+            .iter()
+            .any(|key| root.get(key).is_some())
+}
+
+/// What [`convert`] read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputKind {
+    /// A `vpn://` key.
+    VpnKey,
+    /// An Amnezia JSON export.
+    AmneziaJson,
+    /// A native `.conf` file (`[Interface]`, `[Peer]`).
+    NativeConf,
+}
+
+impl InputKind {
+    /// How `convert` and the container log name it.
+    pub fn describe(self) -> &'static str {
+        match self {
+            InputKind::VpnKey => "vpn key",
+            InputKind::AmneziaJson => "Amnezia JSON export",
+            InputKind::NativeConf => ".conf file",
+        }
+    }
+}
+
+/// The result of [`convert`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conversion {
+    /// What was read.
+    pub input: InputKind,
+    /// The `--config` text: a first line `mtu=N` when asked for and the
+    /// profile names an MTU, then the UAPI `set` body.
+    pub config: String,
+    /// The profile's MTU, whether `config` carries it or not.
+    pub mtu: Option<u32>,
+    /// The tunnel addresses as CIDRs, in the profile's order; empty when the
+    /// profile names none.
+    pub addresses: Vec<String>,
+}
+
+/// Converts what the AmneziaVPN app issues into a `--config` file, validated
+/// through the daemon's own parser. `keep_mtu` writes the profile's MTU as
+/// the first line; without it the MTU is only reported.
+pub fn convert(input: &str, keep_mtu: bool) -> Result<Conversion, ConvertError> {
+    if input.len() > MAX_INPUT_BYTES {
+        return Err(ConvertError::Invalid(format!(
+            "input is {} bytes, exceeding the {MAX_INPUT_BYTES}-byte limit",
+            input.len()
+        )));
+    }
+    let text = input.strip_prefix('\u{feff}').unwrap_or(input).trim();
+    let unpacked: String;
+    let (from_key, text) = if text.starts_with(vpn_key::PREFIX) {
+        unpacked = vpn_key::unpack(text)?;
+        (true, unpacked.trim())
+    } else {
+        (false, text)
+    };
+    let kind = |own| if from_key { InputKind::VpnKey } else { own };
+    if text.starts_with('{') {
+        let root = json::parse(text)?;
+        if is_subscription(&root) {
+            return Err(ConvertError::Invalid(SUBSCRIPTION.to_string()));
+        }
+        return convert_json(&root, kind(InputKind::AmneziaJson), keep_mtu);
+    }
+    if native_conf::is_native_conf(text) {
+        let conf = native_conf::read(text)?;
+        return convert_native_conf(kind(InputKind::NativeConf), &conf, keep_mtu);
+    }
+    Err(ConvertError::Invalid(UNRECOGNISED.to_string()))
+}
+
+/// The JSON export path: the export's wrappers down to the client and
+/// protocol objects, then [`emit_and_validate`].
+fn convert_json(
+    root: &json::Json,
+    input: InputKind,
+    keep_mtu: bool,
+) -> Result<Conversion, ConvertError> {
+    let protocol = locate_protocol_config(root)?;
+    let client = locate_client_config(protocol)?;
+    let mtu = export_mtu(&client, protocol)?;
+    let uapi = build_uapi(&client, protocol)?;
+    let addresses = tunnel_addresses(&client, protocol)?;
+    emit_and_validate(input, mtu, &uapi, addresses, keep_mtu)
+}
+
+/// The native `.conf` path (client or server): emits UAPI for `[Interface]`
+/// and `0..N` `[Peer]` blocks, then validates via [`emit_and_validate`].
+fn convert_native_conf(
+    input: InputKind,
+    conf: &native_conf::NativeConf,
+    keep_mtu: bool,
+) -> Result<Conversion, ConvertError> {
+    let mtu = match conf.interface.mtu.as_deref() {
+        Some(value) => parse_mtu(value.trim()).map(Some).map_err(|err| {
+            ConvertError::Invalid(format!("invalid mtu in the .conf file: {err}"))
+        })?,
+        None => None,
+    };
+    let uapi = build_native_conf_uapi(conf)?;
+    let addresses = conf
+        .interface
+        .addresses
+        .iter()
+        .map(|entry| cidr(entry))
+        .collect::<Result<Vec<_>, _>>()?;
+    emit_and_validate(input, mtu, &uapi, addresses, keep_mtu)
+}
+
+/// Prepends `mtu=` when requested, validates the generated UAPI body through
+/// [`Device::ipc_set`], and packages the [`Conversion`].
+fn emit_and_validate(
+    input: InputKind,
+    mtu: Option<u32>,
+    uapi: &str,
+    addresses: Vec<String>,
+    keep_mtu: bool,
+) -> Result<Conversion, ConvertError> {
+    let mut config = match mtu {
+        Some(mtu) if keep_mtu => format!("{MTU_PREFIX}{mtu}\n"),
+        _ => String::new(),
+    };
+    config.push_str(uapi);
+    validate_config(&config)?;
+    Ok(Conversion {
+        input,
+        config,
+        mtu,
+        addresses,
+    })
+}
+
+/// The tunnel addresses: `client_ip` (the app's name for a `.conf` file's
+/// `Address`), split on commas, spaces and tabs.
+fn tunnel_addresses(client: &json::Json, server: &json::Json) -> Result<Vec<String>, ConvertError> {
+    let Some(value) = optional_string(client, server, &["client_ip"]) else {
+        return Ok(Vec::new());
+    };
+    value
+        .split([',', ' ', '\t'])
+        .filter(|part| !part.is_empty())
+        .map(cidr)
+        .collect()
+}
+
+/// `text` as `address/prefix`; an address without a prefix gets the full
+/// length, /32 or /128.
+fn cidr(text: &str) -> Result<String, ConvertError> {
+    let invalid = || ConvertError::Invalid(format!("tunnel address {text:?} is not an IP address"));
+    let (address, prefix) = match text.split_once('/') {
+        Some((address, prefix)) => (address, Some(prefix)),
+        None => (text, None),
+    };
+    let address: IpAddr = address.parse().map_err(|_| invalid())?;
+    let full = if address.is_ipv4() { 32 } else { 128 };
+    let prefix = match prefix {
+        Some(prefix) => prefix
+            .parse::<u8>()
+            .ok()
+            .filter(|prefix| *prefix <= full)
+            .ok_or_else(invalid)?,
+        None => full,
+    };
+    Ok(format!("{address}/{prefix}"))
+}
+
+/// Amnezia JSON AWG key -> UAPI device key, in emission order (the T1.13 `get`
+/// order: junk, paddings, magic headers, i-chain, then the v3 keys).
+const AMNEZIA_AWG_KEYS: &[(&str, &str)] = &[
+    ("Jc", "jc"),
+    ("Jmin", "jmin"),
+    ("Jmax", "jmax"),
+    ("S1", "s1"),
+    ("S2", "s2"),
+    ("S3", "s3"),
+    ("S4", "s4"),
+    ("H1", "h1"),
+    ("H2", "h2"),
+    ("H3", "h3"),
+    ("H4", "h4"),
+    ("I1", "i1"),
+    ("I2", "i2"),
+    ("I3", "i3"),
+    ("I4", "i4"),
+    ("I5", "i5"),
+    ("HeaderProtectionKey", "header_protection_key"),
+    ("ContentPaddingAddition", "content_padding_addition"),
+    ("RekeyAfterTime", "rekey_after_time"),
+    ("RekeyTimeout", "rekey_timeout"),
+    ("RejectAfterTime", "reject_after_time"),
+    ("KeepaliveTimeout", "keepalive_timeout"),
+    ("MaxHandshakeAttempts", "max_handshake_attempts"),
+    ("RandomTrailers", "random_trailers"),
+    ("DisableCookies", "disable_cookies"),
+];
+
+/// Converts an Amnezia app JSON export (AmneziaWG protocol) into the UAPI `set`
+/// body accepted by [`Device::ipc_set`], validating it through that parser.
+///
+/// The returned text contains no `set=1` header, exactly like
+/// [`crate::config::apply_uapi_file`] expects. It starts with `private_key=`, or with a
+/// Rust-only line `mtu=N` when the export names an MTU (see [`ConfigFile`]).
+pub fn convert_amnezia_json(json_text: &str) -> Result<String, ConvertError> {
+    if json_text.len() > MAX_JSON_BYTES {
+        return Err(ConvertError::Invalid(format!(
+            "JSON input is {} bytes, exceeding the {MAX_JSON_BYTES}-byte limit",
+            json_text.len()
+        )));
+    }
+    let root = json::parse(json_text)?;
+    if is_subscription(&root) {
+        return Err(ConvertError::Invalid(SUBSCRIPTION.to_string()));
+    }
+    Ok(convert_json(&root, InputKind::AmneziaJson, true)?.config)
+}
+
+/// The export's MTU: `mtu` in the client config, which
+/// `AwgClientConfig::toJson` writes only when set (`awgProtocolConfig.cpp:250-252`)
+/// and AmneziaVPN on Android reads back, using 1280 without one (`Wireguard.kt`
+/// `optStringOrNull("mtu")`). An empty value is no value, as there.
+fn export_mtu(client: &json::Json, server: &json::Json) -> Result<Option<u32>, ConvertError> {
+    let Some(value) = optional_string(client, server, &["mtu"]) else {
+        return Ok(None);
+    };
+    parse_mtu(value.trim())
+        .map(Some)
+        .map_err(|err| ConvertError::Invalid(format!("invalid mtu in the export: {err}")))
+}
+
+/// Descends the known Amnezia export wrappers to the `AmneziaWG` protocol
+/// object (or returns `root` when already one).
+fn locate_protocol_config(root: &json::Json) -> Result<&json::Json, ConvertError> {
+    if let Some(containers) = root.get("containers").and_then(json::Json::as_array) {
+        for container in containers {
+            for key in ["AmneziaWG", "awg"] {
+                if let Some(protocol) = container.get(key) {
+                    if protocol.as_object().is_some() {
+                        return Ok(protocol);
+                    }
+                }
+            }
+            let name = container
+                .get("container")
+                .and_then(json::Json::as_str)
+                .unwrap_or("");
+            if name.to_ascii_lowercase().contains("awg") {
+                return Ok(container);
+            }
+        }
+        return Err(ConvertError::Invalid(
+            "no AmneziaWG container found in export".to_string(),
+        ));
+    }
+
+    for key in ["AmneziaWG", "awg"] {
+        if let Some(protocol) = root.get(key) {
+            if protocol.as_object().is_some() {
+                return Ok(protocol);
+            }
+        }
+    }
+    Ok(root)
+}
+
+/// Returns the client config object: the JSON-decoded `last_config`, or the
+/// protocol object itself when no `last_config` is present.
+fn locate_client_config(protocol: &json::Json) -> Result<json::Json, ConvertError> {
+    match protocol.get("last_config") {
+        Some(json::Json::String(text)) if !text.trim().is_empty() => Ok(json::parse(text)?),
+        Some(value) if value.as_object().is_some() => Ok(value.clone()),
+        _ => Ok(protocol.clone()),
+    }
+}
+
+/// Builds the UAPI `set` body from the client/server JSON objects.
+fn build_uapi(client: &json::Json, server: &json::Json) -> Result<String, ConvertError> {
+    let private_key = required_string(
+        client,
+        server,
+        &["client_priv_key", "private_key"],
+        "client_priv_key",
+    )?;
+    let server_public_key = required_string(
+        client,
+        server,
+        &["server_pub_key", "server_public_key"],
+        "server_pub_key",
+    )?;
+    let endpoint = endpoint_string(client, server)?;
+
+    let mut out = String::new();
+    push_line(
+        &mut out,
+        "private_key",
+        &key_to_hex(&private_key, "the private key")?,
+    )?;
+    for (amnezia_key, uapi_key) in AMNEZIA_AWG_KEYS {
+        if let Some(value) = awg_value(client, server, amnezia_key) {
+            let value = format_awg_value(amnezia_key, &value)?;
+            push_line(&mut out, uapi_key, &value)?;
+        }
+    }
+
+    push_line(
+        &mut out,
+        "public_key",
+        &key_to_hex(&server_public_key, "the server's public key")?,
+    )?;
+    if let Some(psk) = optional_string(client, server, &["psk_key", "preshared_key"]) {
+        push_line(
+            &mut out,
+            "preshared_key",
+            &key_to_hex(&psk, "the preshared key")?,
+        )?;
+    }
+    push_line(&mut out, "endpoint", &endpoint)?;
+    if let Some(keepalive) = optional_string(
+        client,
+        server,
+        &["persistent_keep_alive", "persistent_keepalive_interval"],
+    ) {
+        push_line(&mut out, "persistent_keepalive_interval", &keepalive)?;
+    }
+    for prefix in allowed_ips(client, server)? {
+        push_line(&mut out, "allowed_ip", &prefix)?;
+    }
+    Ok(out)
+}
+
+/// Builds the UAPI `set` body from a parsed native `.conf` (`[Interface]` and
+/// `0..N` `[Peer]` blocks).
+fn build_native_conf_uapi(conf: &native_conf::NativeConf) -> Result<String, ConvertError> {
+    let private_key = conf
+        .interface
+        .private_key
+        .as_deref()
+        .ok_or(ConvertError::MissingField("PrivateKey"))?;
+    let mut out = String::new();
+    push_line(
+        &mut out,
+        "private_key",
+        &key_to_hex(private_key, "the private key")?,
+    )?;
+    if let Some(port) = &conf.interface.listen_port {
+        push_line(&mut out, "listen_port", port)?;
+    }
+    for (amnezia_key, uapi_key) in AMNEZIA_AWG_KEYS {
+        if let Some(raw) = conf.interface.awg_value(amnezia_key) {
+            let value = format_awg_value(amnezia_key, raw)?;
+            push_line(&mut out, uapi_key, &value)?;
+        }
+    }
+
+    for peer in &conf.peers {
+        let public_key = peer
+            .public_key
+            .as_deref()
+            .ok_or(ConvertError::MissingField("PublicKey"))?;
+        push_line(
+            &mut out,
+            "public_key",
+            &key_to_hex(public_key, "the peer's public key")?,
+        )?;
+        if let Some(psk) = &peer.preshared_key {
+            push_line(
+                &mut out,
+                "preshared_key",
+                &key_to_hex(psk, "the preshared key")?,
+            )?;
+        }
+        if let Some(endpoint) = &peer.endpoint {
+            let resolved = resolve_endpoint(&native_conf::with_port(endpoint))?;
+            push_line(&mut out, "endpoint", &resolved)?;
+        }
+        if let Some(keepalive) = &peer.persistent_keepalive {
+            push_line(&mut out, "persistent_keepalive_interval", keepalive)?;
+        }
+        for prefix in &peer.allowed_ips {
+            let normalized = normalize_allowed_ip(prefix);
+            push_line(&mut out, "allowed_ip", &normalized)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Normalizes bare IPs in `.conf` `AllowedIPs` (e.g. `10.8.0.2` -> `10.8.0.2/32`)
+/// to match `wg setconf`; values with `/` pass through to UAPI validation.
+fn normalize_allowed_ip(prefix: &str) -> String {
+    if !prefix.contains('/') {
+        if let Ok(address) = prefix.parse::<IpAddr>() {
+            let len = if address.is_ipv4() { 32 } else { 128 };
+            return format!("{address}/{len}");
+        }
+    }
+    prefix.to_string()
+}
+
+/// Formats an AmneziaWG device field value for UAPI emission.
+fn format_awg_value(amnezia_key: &str, raw: &str) -> Result<String, ConvertError> {
+    match amnezia_key {
+        "HeaderProtectionKey" => key_to_hex(raw, "the header protection key"),
+        "RandomTrailers" | "DisableCookies" => Ok(toggle_enabled(raw).to_string()),
+        _ => Ok(raw.to_string()),
+    }
+}
+
+/// First present scalar among `client` then `server`.
+fn lookup<'a>(client: &'a json::Json, server: &'a json::Json, key: &str) -> Option<&'a json::Json> {
+    client.get(key).or_else(|| server.get(key))
+}
+
+/// A non-empty scalar for `key`, or `None`.
+fn scalar(client: &json::Json, server: &json::Json, key: &str) -> Option<String> {
+    let value = lookup(client, server, key)?.scalar_string()?;
+    (!value.trim().is_empty()).then_some(value)
+}
+
+/// A non-empty scalar among `aliases`, or a [`ConvertError::MissingField`].
+fn required_string(
+    client: &json::Json,
+    server: &json::Json,
+    aliases: &[&str],
+    field: &'static str,
+) -> Result<String, ConvertError> {
+    aliases
+        .iter()
+        .find_map(|alias| scalar(client, server, alias))
+        .ok_or(ConvertError::MissingField(field))
+}
+
+/// A non-empty scalar among `aliases`, or `None`.
+fn optional_string(client: &json::Json, server: &json::Json, aliases: &[&str]) -> Option<String> {
+    aliases
+        .iter()
+        .find_map(|alias| scalar(client, server, alias))
+}
+
+/// An AWG field from JSON, mapping toggles to UAPI booleans.
+fn awg_value(client: &json::Json, server: &json::Json, key: &str) -> Option<String> {
+    scalar(client, server, key)
+}
+
+/// Amnezia `AwgProtocolConfig::isToggleEnabled`: enabled unless blank/`off`
+/// (`awgProtocolConfig.cpp:427-432`, `awgBoolOff = "off"`), plus `.conf`
+/// `false`/`0` forms.
+fn toggle_enabled(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty()
+        && !trimmed.eq_ignore_ascii_case("off")
+        && !trimmed.eq_ignore_ascii_case("false")
+        && trimmed != "0"
+}
+
+/// Builds a numeric `ip:port` endpoint from `endpoint`, or `hostName` + `port`.
+///
+/// The UAPI parser accepts numeric `SocketAddr` only (`ipc.rs`, T1.13 note 5:
+/// no DNS on the single-threaded loop). The Amnezia `hostName` may be a DNS
+/// name, so it is resolved here, at convert time, via `getaddrinfo`
+/// ([`ToSocketAddrs`]). The emitted UAPI text stays numeric and Go-compatible.
+fn endpoint_string(client: &json::Json, server: &json::Json) -> Result<String, ConvertError> {
+    let candidate = match optional_string(client, server, &["endpoint"]) {
+        Some(endpoint) => endpoint,
+        None => {
+            let host = required_string(
+                client,
+                server,
+                &["hostName", "host_name", "hostname"],
+                "hostName",
+            )?;
+            let port = required_string(client, server, &["port"], "port")?;
+            let port: u16 = port
+                .trim()
+                .parse()
+                .map_err(|_| ConvertError::Invalid(format!("invalid port {port:?}")))?;
+            join_host_port(&host, port)
+        }
+    };
+    resolve_endpoint(&candidate)
+}
+
+/// Resolves `candidate` (`host:port`) to a numeric `SocketAddr`.
+///
+/// A numeric literal is returned as-is; a DNS name is resolved with the first
+/// `getaddrinfo` result. Resolution failure is reported clearly.
+fn resolve_endpoint(candidate: &str) -> Result<String, ConvertError> {
+    if let Ok(addr) = candidate.parse::<SocketAddr>() {
+        return Ok(addr.to_string());
+    }
+    match candidate.to_socket_addrs() {
+        Ok(mut addrs) => addrs.next().map(|addr| addr.to_string()).ok_or_else(|| {
+            ConvertError::Invalid(format!(
+                "endpoint {candidate:?} did not resolve to any address"
+            ))
+        }),
+        Err(err) => Err(ConvertError::Invalid(format!(
+            "failed to resolve endpoint {candidate:?}: {err}"
+        ))),
+    }
+}
+
+/// Brackets an IPv6 literal before appending the port.
+fn join_host_port(host: &str, port: u16) -> String {
+    if host.starts_with('[') || !host.contains(':') {
+        format!("{host}:{port}")
+    } else {
+        format!("[{host}]:{port}")
+    }
+}
+
+/// Allowed IPs as UAPI `allowed_ip` values (an array, or a list separated by
+/// commas, spaces or tabs).
+fn allowed_ips(client: &json::Json, server: &json::Json) -> Result<Vec<String>, ConvertError> {
+    let Some(value) = lookup(client, server, "allowed_ips") else {
+        return Ok(Vec::new());
+    };
+    match value {
+        json::Json::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let prefix = item.scalar_string().ok_or_else(|| {
+                    ConvertError::Invalid("allowed_ips entries must be strings".to_string())
+                })?;
+                if !prefix.trim().is_empty() {
+                    out.push(prefix);
+                }
+            }
+            Ok(out)
+        }
+        other => {
+            let Some(text) = other.scalar_string() else {
+                return Err(ConvertError::Invalid(
+                    "allowed_ips must be an array of strings".to_string(),
+                ));
+            };
+            Ok(text
+                .split([',', ' ', '\t'])
+                .filter(|part| !part.is_empty())
+                .map(str::to_string)
+                .collect())
+        }
+    }
+}
+
+/// Appends `key=value` as one profile line.
+///
+/// Every value of the profile passes through here, and a value holding a line
+/// break is refused: the profile is line-based, so such a value would become
+/// profile lines of its own (`listen_port=`, or a whole second peer with its
+/// own `allowed_ip=`, which the container turns into a route), and the
+/// validating parser would accept them, each line being well formed. The
+/// input is a file or a key someone else issued, so the value is named but
+/// never echoed.
+fn push_line(out: &mut String, key: &str, value: &str) -> Result<(), ConvertError> {
+    if value.contains(['\n', '\r']) {
+        return Err(ConvertError::Invalid(format!(
+            "the value for {key} holds a line break, which would add profile lines of its own"
+        )));
+    }
+    out.push_str(key);
+    out.push('=');
+    out.push_str(value);
+    out.push('\n');
+    Ok(())
+}
+
+/// Validates generated text the way `--config` reads it: [`ConfigFile::parse`]
+/// takes the `mtu=` line off, and the T1.13 parser (`Device::ipc_set`) the
+/// rest.
+///
+/// A throwaway device is used; `ipc_set` is atomic, so on error nothing is
+/// mutated and the caller can safely discard the text.
+fn validate_config(text: &str) -> Result<(), ConvertError> {
+    let config = ConfigFile::parse(text).map_err(|err| ConvertError::Invalid(err.to_string()))?;
+    let mut device = Device::new(None, None, Logger::new());
+    device
+        .ipc_set(&config.uapi)
+        .map_err(ConvertError::Validation)
+}
+
+#[cfg(test)]
+mod convert_tests {
+    use super::*;
+    use crate::conn::UdpBind;
+    use crate::device::device::{Device, Logger};
+
+    /// Fixture in the real self-hosted export shape from `amnezia-client`
+    /// (`SelfHostedAdminServerConfig::toJson`, `containerConfig.cpp:25-37`):
+    /// a `containers` array whose `amnezia-awg` entry carries the `AmneziaWG`
+    /// protocol object (server-level AWG params) with the JSON-encoded client
+    /// config in `last_config` (`awgProtocolConfig.cpp:388-415`).
+    const CLIENT_FIXTURE: &str = "amnezia_awg_client.json";
+
+    /// Exact text the fixture must produce: the `mtu=` line from its client
+    /// config first, then the UAPI `set` body (device keys first, then the
+    /// peer block; no `set=1` header, trailing newline).
+    fn golden() -> String {
+        format!(
+            "mtu=1280\n\
+private_key={PRIV}\n\
+jc=5\n\
+jmin=500\n\
+jmax=1000\n\
+s1=15\n\
+s2=18\n\
+s3=20\n\
+s4=25\n\
+h1=123456-123500\n\
+h2=67543-67550\n\
+h3=123123-123200\n\
+h4=32345-32350\n\
+i1=<b 0xf6ab3267fa>\n\
+i2=<r 10>\n\
+header_protection_key={HPK}\n\
+content_padding_addition=10-20\n\
+rekey_after_time=100-200\n\
+rekey_timeout=5-10\n\
+reject_after_time=180-200\n\
+keepalive_timeout=10-15\n\
+max_handshake_attempts=18\n\
+random_trailers=true\n\
+disable_cookies=true\n\
+public_key={SERVER_PUB}\n\
+preshared_key={PSK}\n\
+endpoint=192.0.2.1:51820\n\
+persistent_keepalive_interval=25\n\
+allowed_ip=0.0.0.0/0\n\
+allowed_ip=::/0\n"
+        )
+    }
+
+    /// Builds a 32-byte deterministic base64 test key from `[start..start+32]`.
+    fn seq_b64(start: u8) -> String {
+        let bytes: [u8; 32] = std::array::from_fn(|i| start.wrapping_add(i as u8));
+        let mut dst = [0u8; 44];
+        crate::util::base64_raw_encode(&mut dst[..43], &bytes);
+        dst[43] = b'=';
+        String::from_utf8(dst.to_vec()).unwrap()
+    }
+
+    const PRIV: &str = "a0b1c2d3e4f5061728394a5b6c7d8e9f00112233445566778899aabbccddee5f";
+    const SERVER_PUB: &str = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
+    const PSK: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+    const HPK: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    #[test]
+    fn convert_takes_keys_in_base64_as_the_app_writes_them() {
+        // The same export with every key the way the app writes it: base64.
+        let export = fixture(CLIENT_FIXTURE)
+            .replace(PRIV, "oLHC0+T1BhcoOUpbbH2OnwARIjNEVWZ3iJmqu8zd7l8=")
+            .replace(SERVER_PUB, "uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek=")
+            .replace(PSK, "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI=")
+            .replace(HPK, "ABEiM0RVZneImaq7zN3u/wARIjNEVWZ3iJmqu8zd7v8=");
+        for hex in [PRIV, SERVER_PUB, PSK, HPK] {
+            assert!(!export.contains(hex), "{hex} still in the fixture");
+        }
+        assert_eq!(convert_amnezia_json(&export).unwrap(), golden());
+    }
+
+    fn fixture(name: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join(name);
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
+    }
+
+    fn fake_device() -> Device {
+        let (bind, _port) = UdpBind::open(0).unwrap();
+        Device::new(None, Some(bind), Logger::new())
+    }
+
+    // --- minimal JSON reader (no new dependency) ---
+
+    #[test]
+    fn convert_json_parses_objects_arrays_and_scalars() {
+        let value = json::parse(r#"{"a":"x","b":[1,2.5,true,false,null],"c":{"d":-3}}"#).unwrap();
+        assert_eq!(value.get("a").unwrap().as_str(), Some("x"));
+        let array = value.get("b").unwrap().as_array().unwrap();
+        assert_eq!(array.len(), 5);
+        assert_eq!(array[0].scalar_string().as_deref(), Some("1"));
+        assert!(matches!(array[2], json::Json::Bool(true)));
+        assert!(matches!(array[3], json::Json::Bool(false)));
+        assert!(matches!(array[4], json::Json::Null));
+        assert_eq!(
+            value
+                .get("c")
+                .unwrap()
+                .get("d")
+                .unwrap()
+                .scalar_string()
+                .as_deref(),
+            Some("-3")
+        );
+    }
+
+    #[test]
+    fn convert_json_handles_string_escapes_and_unicode() {
+        let value = json::parse(r#"{"s":"a\"b\\c\/d\n\u0041\u00e9\ud83d\ude00"}"#).unwrap();
+        assert_eq!(
+            value.get("s").unwrap().as_str(),
+            Some("a\"b\\c/d\nA\u{e9}\u{1f600}")
+        );
+    }
+
+    #[test]
+    fn convert_json_rejects_malformed_input() {
+        for bad in [
+            r#"{"a":}"#,
+            r#"{"a":1"#,
+            r#"[1,]"#,
+            r#"tru"#,
+            r#""unterminated"#,
+            r#"{"a":1} extra"#,
+            r#"{"a" 1}"#,
+        ] {
+            assert!(json::parse(bad).is_err(), "should reject {bad:?}");
+        }
+    }
+
+    // --- conversion ---
+
+    #[test]
+    fn convert_golden_self_hosted_export() {
+        let text = convert_amnezia_json(&fixture(CLIENT_FIXTURE)).unwrap();
+        assert_eq!(text, golden());
+    }
+
+    /// A bare client config (`AwgClientConfig::toJson`) with `extra` members.
+    fn client_json(extra: &str) -> String {
+        format!(
+            r#"{{"client_priv_key":"{PRIV}","server_pub_key":"{SERVER_PUB}","endpoint":"192.0.2.9:1234"{extra}}}"#
+        )
+    }
+
+    #[test]
+    fn convert_carries_the_profile_mtu_as_a_first_line() {
+        // `AwgClientConfig::toJson` writes `mtu` into the client config when
+        // set (`awgProtocolConfig.cpp:250-252`), as a string; a number is
+        // taken too, as for every other scalar.
+        for mtu in [r#""1400""#, "1400", r#"" 1400 ""#] {
+            let text = convert_amnezia_json(&client_json(&format!(r#","mtu":{mtu}"#))).unwrap();
+            assert!(
+                text.starts_with(&format!("mtu=1400\nprivate_key={PRIV}\n")),
+                "{mtu}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn convert_without_mtu_starts_with_private_key() {
+        // Amnezia writes no `mtu` when it is empty; null is no value either.
+        for extra in ["", r#","mtu":"""#, r#","mtu":null"#] {
+            let text = convert_amnezia_json(&client_json(extra)).unwrap();
+            assert!(
+                text.starts_with(&format!("private_key={PRIV}\n")),
+                "{extra}: {text}"
+            );
+            assert!(!text.contains("mtu="), "{extra}: {text}");
+        }
+    }
+
+    #[test]
+    fn convert_rejects_an_invalid_mtu() {
+        for mtu in [
+            r#""abc""#,
+            r#""0""#,
+            r#""67""#,
+            r#""65536""#,
+            r#""-1""#,
+            r#""+1400""#,
+            "1400.5",
+        ] {
+            let err = convert_amnezia_json(&client_json(&format!(r#","mtu":{mtu}"#))).unwrap_err();
+            assert!(matches!(err, ConvertError::Invalid(_)), "{mtu}: {err}");
+            let message = err.to_string();
+            assert!(
+                message.contains("mtu") && message.contains("expected an integer from 68 to 65535"),
+                "{mtu}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn convert_bare_client_config_accepts_camelcase_hostname() {
+        // The bare `AwgClientConfig::toJson` shape uses camelCase `hostName`
+        // (`configKeys.h:11`); this is the key authentic exports carry.
+        let json = format!(
+            r#"{{"client_priv_key":"{PRIV}","server_pub_key":"{SERVER_PUB}","hostName":"192.0.2.1","port":51820,"allowed_ips":["0.0.0.0/0"]}}"#
+        );
+        let text = convert_amnezia_json(&json).unwrap();
+        assert!(text.contains("endpoint=192.0.2.1:51820"), "{text}");
+    }
+
+    #[test]
+    fn convert_missing_private_key_errors() {
+        let json = format!(r#"{{"server_pub_key":"{SERVER_PUB}","endpoint":"192.0.2.1:51820"}}"#);
+        let err = convert_amnezia_json(&json).unwrap_err();
+        assert!(
+            matches!(err, ConvertError::MissingField("client_priv_key")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn convert_missing_server_public_key_errors() {
+        let json = format!(r#"{{"client_priv_key":"{PRIV}","endpoint":"192.0.2.1:51820"}}"#);
+        let err = convert_amnezia_json(&json).unwrap_err();
+        assert!(
+            matches!(err, ConvertError::MissingField("server_pub_key")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn convert_missing_endpoint_errors() {
+        let json = format!(r#"{{"client_priv_key":"{PRIV}","server_pub_key":"{SERVER_PUB}"}}"#);
+        let err = convert_amnezia_json(&json).unwrap_err();
+        assert!(
+            matches!(err, ConvertError::MissingField("hostName")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn convert_accepts_endpoint_key_instead_of_hostname_port() {
+        let json = format!(
+            r#"{{"client_priv_key":"{PRIV}","server_pub_key":"{SERVER_PUB}","endpoint":"192.0.2.9:1234"}}"#
+        );
+        let text = convert_amnezia_json(&json).unwrap();
+        assert!(text.contains("endpoint=192.0.2.9:1234"), "{text}");
+    }
+
+    #[test]
+    fn convert_resolves_dns_hostname_to_numeric_endpoint() {
+        // `localhost` is resolvable via /etc/hosts in any environment; the
+        // converter must emit a numeric SocketAddr (the UAPI parser rejects DNS).
+        let json = format!(
+            r#"{{"client_priv_key":"{PRIV}","server_pub_key":"{SERVER_PUB}","hostName":"localhost","port":51820}}"#
+        );
+        let text = convert_amnezia_json(&json).unwrap();
+        let endpoint = text
+            .lines()
+            .find_map(|line| line.strip_prefix("endpoint="))
+            .expect("endpoint line");
+        let addr: SocketAddr = endpoint
+            .parse()
+            .unwrap_or_else(|_| panic!("endpoint {endpoint:?} is not a numeric SocketAddr"));
+        assert_eq!(addr.port(), 51820);
+    }
+
+    #[test]
+    fn convert_unresolvable_hostname_errors() {
+        let json = format!(
+            r#"{{"client_priv_key":"{PRIV}","server_pub_key":"{SERVER_PUB}","hostName":"no such host","port":51820}}"#
+        );
+        let err = convert_amnezia_json(&json).unwrap_err();
+        assert!(matches!(err, ConvertError::Invalid(_)), "{err}");
+    }
+
+    #[test]
+    fn convert_malformed_endpoint_port_errors() {
+        let json = format!(
+            r#"{{"client_priv_key":"{PRIV}","server_pub_key":"{SERVER_PUB}","endpoint":"192.0.2.1:99999"}}"#
+        );
+        let err = convert_amnezia_json(&json).unwrap_err();
+        assert!(matches!(err, ConvertError::Invalid(_)), "{err}");
+    }
+
+    #[test]
+    fn convert_json_rejects_excessive_nesting() {
+        let deep = format!(
+            "{}{}",
+            "[".repeat(MAX_JSON_DEPTH + 20),
+            "]".repeat(MAX_JSON_DEPTH + 20)
+        );
+        assert!(
+            json::parse(&deep).is_err(),
+            "deep nesting must error, not overflow"
+        );
+    }
+
+    #[test]
+    fn convert_amnezia_json_rejects_oversized_input() {
+        let huge = " ".repeat(MAX_JSON_BYTES + 1);
+        let err = convert_amnezia_json(&huge).unwrap_err();
+        assert!(matches!(err, ConvertError::Invalid(_)), "{err}");
+    }
+
+    #[test]
+    fn convert_malformed_json_errors() {
+        let err = convert_amnezia_json("{not json").unwrap_err();
+        assert!(matches!(err, ConvertError::Json(_)), "{err}");
+    }
+
+    #[test]
+    fn convert_bad_private_key_errors_without_echoing_it() {
+        let json = format!(
+            r#"{{"client_priv_key":"not-hex","server_pub_key":"{SERVER_PUB}","endpoint":"192.0.2.1:51820"}}"#
+        );
+        let err = convert_amnezia_json(&json).unwrap_err();
+        assert!(matches!(err, ConvertError::Invalid(_)), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "the private key is not a 32-byte key in base64 or hex"
+        );
+    }
+
+    #[test]
+    fn convert_roundtrip_is_accepted_by_the_config_loader_and_reads_back() {
+        // What `--config` does with the file: the `mtu=` line comes off, the
+        // rest goes to `ipc_set`.
+        let text = convert_amnezia_json(&fixture(CLIENT_FIXTURE)).unwrap();
+        let config = ConfigFile::parse(&text).unwrap();
+        assert_eq!(config.mtu, Some(1280));
+        let mut device = fake_device();
+        config.apply(&mut device).unwrap();
+        let got = device.ipc_get().unwrap();
+        let priv_line = format!("private_key={PRIV}");
+        for needle in [
+            priv_line.as_str(),
+            "jc=5",
+            "jmin=500",
+            "jmax=1000",
+            "s1=15",
+            "s4=25",
+            "h1=123456-123500",
+            "h4=32345-32350",
+            "i1=<b 0xf6ab3267fa>",
+            "i2=<r 10>",
+            "header_protection_key=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+            "content_padding_addition=10-20",
+            "rekey_after_time=100-200",
+            "rekey_timeout=5-10",
+            "reject_after_time=180-200",
+            "keepalive_timeout=10-15",
+            "max_handshake_attempts=18",
+            "random_trailers=1",
+            "disable_cookies=1",
+            "public_key=b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
+            "preshared_key=2222222222222222222222222222222222222222222222222222222222222222",
+            "endpoint=192.0.2.1:51820",
+            "persistent_keepalive_interval=25",
+            "allowed_ip=0.0.0.0/0",
+            "allowed_ip=::/0",
+        ] {
+            assert!(got.contains(needle), "missing {needle:?} in:\n{got}");
+        }
+    }
+
+    #[test]
+    fn convert_reports_the_export_its_mtu_and_its_address() {
+        let conversion = convert(&fixture(CLIENT_FIXTURE), true).unwrap();
+        assert_eq!(conversion.input, InputKind::AmneziaJson);
+        assert_eq!(conversion.input.describe(), "Amnezia JSON export");
+        assert_eq!(conversion.config, golden());
+        assert_eq!(conversion.mtu, Some(1280));
+        assert_eq!(conversion.addresses, ["10.8.1.2/32"]);
+    }
+
+    #[test]
+    fn convert_leaves_the_mtu_out_on_request() {
+        let conversion = convert(&fixture(CLIENT_FIXTURE), false).unwrap();
+        let expected = golden();
+        assert_eq!(
+            conversion.config,
+            expected.strip_prefix("mtu=1280\n").unwrap()
+        );
+        assert_eq!(conversion.mtu, Some(1280));
+    }
+
+    #[test]
+    fn tunnel_addresses_get_a_prefix_and_keep_their_order() {
+        for (client_ip, expected) in [
+            ("10.8.1.2", vec!["10.8.1.2/32"]),
+            ("10.8.1.2/24", vec!["10.8.1.2/24"]),
+            ("10.8.1.2/32, fd00::2", vec!["10.8.1.2/32", "fd00::2/128"]),
+            ("fd00::2/64 10.8.1.2", vec!["fd00::2/64", "10.8.1.2/32"]),
+        ] {
+            let json = client_json(&format!(r#","client_ip":"{client_ip}""#));
+            assert_eq!(
+                convert(&json, true).unwrap().addresses,
+                expected,
+                "{client_ip}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bad_tunnel_address_is_refused_by_value() {
+        for client_ip in [
+            "10.8.1.300",
+            "10.8.1.2/33",
+            "fd00::2/129",
+            "vpn.example.com",
+        ] {
+            let json = client_json(&format!(r#","client_ip":"{client_ip}""#));
+            let err = convert(&json, true).unwrap_err();
+            assert!(err.to_string().contains(client_ip), "{client_ip}: {err}");
+        }
+    }
+
+    #[test]
+    fn convert_without_an_address_gives_none() {
+        assert!(convert(&client_json(""), true)
+            .unwrap()
+            .addresses
+            .is_empty());
+    }
+
+    // --- line breaks in a value cannot add profile lines ---
+
+    /// Another test-only key, for the peer an injected value would add.
+    const OTHER_PUB: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+    #[test]
+    fn a_value_with_a_line_break_cannot_add_a_device_line() {
+        // `Jc` reaches the profile as `jc=<value>`; a newline in it would make
+        // the rest a device line of its own, which the parser would accept.
+        let json = client_json(r#","Jc":"5\nlisten_port=12345""#);
+        let err = convert(&json, true).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("jc"), "{message}");
+        assert!(message.contains("line break"), "{message}");
+        assert!(
+            !message.contains("listen_port"),
+            "the value is echoed: {message}"
+        );
+    }
+
+    #[test]
+    fn a_value_with_a_line_break_cannot_add_a_second_peer() {
+        // The worst shape: a keepalive whose newline adds a peer of its own,
+        // with an allowed IP the container would turn into a route.
+        let json = client_json(&format!(
+            r#","persistent_keep_alive":"25\npublic_key={OTHER_PUB}\nallowed_ip=0.0.0.0/0""#
+        ));
+        let err = convert(&json, true).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("persistent_keepalive_interval"),
+            "{message}"
+        );
+        assert!(message.contains("line break"), "{message}");
+        assert!(
+            !message.contains(OTHER_PUB),
+            "the value is echoed: {message}"
+        );
+    }
+
+    #[test]
+    fn a_value_with_a_carriage_return_is_refused_too() {
+        for (extra, field) in [
+            (
+                r#","persistent_keep_alive":"25\rlisten_port=12345""#.to_string(),
+                "persistent_keepalive_interval",
+            ),
+            (
+                r#","allowed_ips":["0.0.0.0/0\rendpoint=198.51.100.9:1234"]"#.to_string(),
+                "allowed_ip",
+            ),
+        ] {
+            let err = convert(&client_json(&extra), true).unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains(field), "{extra}: {message}");
+            assert!(message.contains("line break"), "{extra}: {message}");
+        }
+    }
+
+    #[test]
+    fn an_allowed_ip_with_a_line_break_cannot_add_a_line() {
+        let json = client_json(r#","allowed_ips":["0.0.0.0/0\nendpoint=198.51.100.9:1234"]"#);
+        let err = convert(&json, true).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("allowed_ip"), "{message}");
+        assert!(message.contains("line break"), "{message}");
+    }
+
+    #[test]
+    fn values_without_a_line_break_still_convert_unchanged() {
+        // The check refuses line breaks only: a normal profile is untouched,
+        // as the golden tests above also assert.
+        let json =
+            client_json(r#","persistent_keep_alive":"25","Jc":"5","allowed_ips":["0.0.0.0/0"]"#);
+        let config = convert(&json, true).unwrap().config;
+        for needle in [
+            "jc=5\n",
+            "persistent_keepalive_interval=25\n",
+            "allowed_ip=0.0.0.0/0\n",
+        ] {
+            assert!(config.contains(needle), "missing {needle:?} in:\n{config}");
+        }
+        assert_eq!(
+            convert(&fixture(CLIENT_FIXTURE), true).unwrap().config,
+            golden()
+        );
+        assert_eq!(
+            convert(&import_fixture("profile.conf"), true)
+                .unwrap()
+                .config,
+            expected_profile()
+        );
+    }
+
+    #[test]
+    fn convert_takes_a_byte_order_mark_and_surrounding_space() {
+        let text = format!("\u{feff}\n  {}\n\n", fixture(CLIENT_FIXTURE));
+        assert_eq!(convert(&text, true).unwrap().config, golden());
+    }
+
+    #[test]
+    fn convert_rejects_oversized_input() {
+        let err = convert(&" ".repeat(MAX_INPUT_BYTES + 1), true).unwrap_err();
+        assert!(err.to_string().contains("limit"), "{err}");
+    }
+
+    // --- native .conf files (fixtures from tools/import-fixtures/gen.py) ---
+
+    fn import_fixture(name: &str) -> String {
+        fixture(&format!("import/{name}"))
+    }
+
+    fn expected_profile() -> String {
+        import_fixture("expected.uapi")
+    }
+
+    #[test]
+    fn conf_file_converts_like_the_app_reads_it() {
+        let conversion = convert(&import_fixture("profile.conf"), true).unwrap();
+        assert_eq!(conversion.input, InputKind::NativeConf);
+        assert_eq!(conversion.config, expected_profile());
+        assert_eq!(conversion.mtu, None);
+        assert_eq!(conversion.addresses, ["10.8.1.2/32"]);
+    }
+
+    #[test]
+    fn conf_file_takes_windows_line_ends_comments_and_any_key_case() {
+        let conf = import_fixture("profile.conf");
+        for text in [
+            conf.replace('\n', "\r\n"),
+            format!("# exported by AmneziaVPN\n; test\n\n{conf}"),
+            conf.replace("PrivateKey", "privatekey")
+                .replace("Endpoint", "ENDPOINT")
+                .replace("PresharedKey", "PreSharedKey"),
+            format!("\u{feff}{conf}"),
+        ] {
+            assert_eq!(
+                convert(&text, true).unwrap().config,
+                expected_profile(),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn conf_file_mtu_is_kept_or_left_out_on_request() {
+        let conf =
+            import_fixture("profile.conf").replace("[Interface]\n", "[Interface]\nMTU = 1376\n");
+        let kept = convert(&conf, true).unwrap();
+        assert_eq!(kept.config, format!("mtu=1376\n{}", expected_profile()));
+        let left_out = convert(&conf, false).unwrap();
+        assert_eq!(
+            (left_out.config, left_out.mtu),
+            (expected_profile(), Some(1376))
+        );
+    }
+
+    #[test]
+    fn conf_file_with_two_peers_emits_both_peers() {
+        let conf = import_fixture("profile.conf");
+        let second_pub = "d0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeef";
+        let peer2 = format!("\n[Peer]\nPublicKey = {second_pub}\nAllowedIPs = 10.9.0.0/24\n");
+        let conversion = convert(&format!("{conf}\n{peer2}"), true).unwrap();
+        assert!(conversion
+            .config
+            .contains(&format!("public_key={second_pub}\n")));
+        assert!(conversion.config.contains("allowed_ip=10.9.0.0/24\n"));
+    }
+
+    #[test]
+    fn conf_file_names_a_missing_required_key() {
+        let conf = import_fixture("profile.conf");
+        for key in ["PrivateKey", "PublicKey"] {
+            let text: String = conf
+                .lines()
+                .filter(|line| !line.starts_with(key))
+                .map(|line| format!("{line}\n"))
+                .collect();
+            let err = convert(&text, true).unwrap_err();
+            assert!(
+                matches!(err, ConvertError::MissingField(name) if name == key),
+                "{key}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn conf_file_without_address_or_endpoint_still_converts() {
+        let priv_b64 = seq_b64(0x00);
+        let pub_b64 = seq_b64(0x20);
+        let conf = format!(
+            "[Interface]\n\
+             PrivateKey = {priv_b64}\n\
+             ListenPort = 51820\n\
+             [Peer]\n\
+             PublicKey = {pub_b64}\n\
+             AllowedIPs = 10.8.0.2\n"
+        );
+        let conversion = convert(&conf, true).unwrap();
+        assert!(conversion.addresses.is_empty());
+        assert!(conversion.config.contains("allowed_ip=10.8.0.2/32\n"));
+        assert!(!conversion.config.contains("endpoint="));
+    }
+
+    #[test]
+    fn conf_file_endpoint_without_a_port_gets_51820() {
+        let conf = import_fixture("profile.conf");
+        for (endpoint, expected) in [
+            ("192.0.2.1", "192.0.2.1:51820"),
+            ("2001:db8::1", "[2001:db8::1]:51820"),
+            ("[2001:db8::1]", "[2001:db8::1]:51820"),
+            ("[2001:db8::1]:443", "[2001:db8::1]:443"),
+        ] {
+            let text = conf.replace(
+                "Endpoint = 192.0.2.1:51820",
+                &format!("Endpoint = {endpoint}"),
+            );
+            let config = convert(&text, true).unwrap().config;
+            assert!(
+                config.contains(&format!("\nendpoint={expected}\n")),
+                "{endpoint}: {config}"
+            );
+        }
+    }
+
+    #[test]
+    fn conf_file_addresses_add_up_and_get_a_prefix() {
+        let conf = import_fixture("profile.conf").replace(
+            "Address = 10.8.1.2/32",
+            "Address = 10.8.1.2, fd00::2\nAddress = 10.9.0.1/24",
+        );
+        assert_eq!(
+            convert(&conf, true).unwrap().addresses,
+            ["10.8.1.2/32", "fd00::2/128", "10.9.0.1/24"]
+        );
+    }
+
+    #[test]
+    fn conf_file_ignores_keys_the_daemon_has_no_use_for() {
+        let conf = import_fixture("profile.conf").replace(
+            "[Interface]\n",
+            "[Interface]\nTable = off\nPostUp = echo up\n",
+        );
+        assert_eq!(convert(&conf, true).unwrap().config, expected_profile());
+    }
+
+    #[test]
+    fn conf_file_key_of_the_wrong_length_is_refused_without_echoing_it() {
+        let priv_b64 = seq_b64(0x00);
+        let conf = import_fixture("profile.conf")
+            .replace(&format!("PrivateKey = {priv_b64}"), "PrivateKey = c2hvcnQ=");
+        let message = convert(&conf, true).unwrap_err().to_string();
+        assert_eq!(
+            message,
+            "the private key is not a 32-byte key in base64 or hex"
+        );
+    }
+
+    #[test]
+    fn unrecognised_input_is_named() {
+        let err = convert("hello", true).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "unrecognised input: expected a vpn:// key, an Amnezia JSON export or a .conf file"
+        );
+    }
+
+    // --- vpn:// keys (fixtures from tools/import-fixtures/gen.py) ---
+
+    #[test]
+    fn vpn_keys_convert_like_the_app_reads_them() {
+        for name in ["vpn-key.txt", "vpn-key-plain.txt", "vpn-key-conf.txt"] {
+            let conversion =
+                convert(&import_fixture(name), true).unwrap_or_else(|err| panic!("{name}: {err}"));
+            assert_eq!(conversion.input, InputKind::VpnKey, "{name}");
+            assert_eq!(conversion.config, expected_profile(), "{name}");
+            assert_eq!(conversion.addresses, ["10.8.1.2/32"], "{name}");
+        }
+    }
+
+    #[test]
+    fn the_export_inside_a_key_converts_as_a_plain_export_too() {
+        let conversion = convert(&import_fixture("export.json"), true).unwrap();
+        assert_eq!(conversion.input, InputKind::AmneziaJson);
+        assert_eq!(conversion.config, expected_profile());
+    }
+
+    #[test]
+    fn vpn_keys_take_line_breaks_and_padding() {
+        let key = import_fixture("vpn-key.txt");
+        let key = key.trim();
+        let body = &key[vpn_key::PREFIX.len()..];
+        let wrapped: String = body
+            .as_bytes()
+            .chunks(60)
+            .map(|chunk| format!("{}\n", std::str::from_utf8(chunk).unwrap()))
+            .collect();
+        let padded = format!("{key}{}", "=".repeat((4 - body.len() % 4) % 4));
+        for text in [format!("vpn://{wrapped}"), padded] {
+            assert_eq!(
+                convert(&text, true).unwrap().config,
+                expected_profile(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn subscription_keys_are_refused_with_the_reason() {
+        let err = convert(&import_fixture("subscription-key.txt"), true).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Amnezia subscription keys carry no tunnel settings and are not supported"
+        );
+    }
+
+    #[test]
+    fn a_key_that_is_not_base64_is_refused() {
+        let err = convert("vpn://not*base64", true).unwrap_err();
+        assert_eq!(err.to_string(), "the vpn:// key is not valid base64");
+    }
+
+    #[test]
+    fn a_key_that_unpacks_beyond_the_limit_is_refused() {
+        let stream = miniz_oxide::deflate::compress_to_vec_zlib(
+            &vec![b' '; 2 * vpn_key::MAX_UNPACKED_BYTES],
+            6,
+        );
+        let mut packed = (vpn_key::MAX_UNPACKED_BYTES as u32).to_be_bytes().to_vec();
+        packed.extend_from_slice(&stream);
+        let mut encoded = vec![0u8; (packed.len() * 8).div_ceil(6)];
+        crate::util::base64_raw_encode(&mut encoded, &packed);
+        let key = format!("vpn://{}", String::from_utf8(encoded).unwrap());
+        let err = convert(&key, true).unwrap_err();
+        assert!(err.to_string().contains("unpacks to more than"), "{err}");
+    }
+
+    // --- server .conf & Audit Group D fixes ---
+
+    #[test]
+    fn convert_server_conf_multi_peer_without_endpoints() {
+        let priv_b64 = seq_b64(0x00);
+        let peer1_pub = seq_b64(0x20);
+        let peer1_psk = seq_b64(0x40);
+        let peer2_pub = "d0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeef";
+        let peer2_psk = "3333333333333333333333333333333333333333333333333333333333333333";
+        let conf = format!(
+            "[Interface]\n\
+             PrivateKey = {priv_b64}\n\
+             Address = 10.8.0.1/24\n\
+             ListenPort = 51820\n\
+             Jc = 4\n\
+             Jmin = 10\n\
+             Jmax = 50\n\
+             S1 = 56\n\
+             S2 = 85\n\
+             S3 = 61\n\
+             S4 = 12\n\
+             H1 = 1\n\
+             H2 = 2\n\
+             H3 = 3\n\
+             H4 = 4\n\
+             \n\
+             [Peer]\n\
+             PublicKey = {peer1_pub}\n\
+             PresharedKey = {peer1_psk}\n\
+             AllowedIPs = 10.8.0.2/32\n\
+             \n\
+             [Peer]\n\
+             PublicKey = {peer2_pub}\n\
+             PresharedKey = {peer2_psk}\n\
+             AllowedIPs = 10.8.0.3/32, fd00::3/128\n"
+        );
+        let conversion = convert(&conf, true).unwrap();
+        assert_eq!(conversion.input, InputKind::NativeConf);
+        assert_eq!(conversion.addresses, ["10.8.0.1/24"]);
+        assert!(
+            conversion.config.contains("listen_port=51820\n"),
+            "{}",
+            conversion.config
+        );
+        assert!(
+            !conversion.config.contains("endpoint="),
+            "{}",
+            conversion.config
+        );
+        for needle in [
+            "public_key=202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f\n",
+            "preshared_key=404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f\n",
+            "allowed_ip=10.8.0.2/32\n",
+            &format!("public_key={peer2_pub}\n"),
+            &format!("preshared_key={peer2_psk}\n"),
+            "allowed_ip=10.8.0.3/32\n",
+            "allowed_ip=fd00::3/128\n",
+        ] {
+            assert!(
+                conversion.config.contains(needle),
+                "missing {needle:?} in:\n{}",
+                conversion.config
+            );
+        }
+        let cfg = ConfigFile::parse(&conversion.config).unwrap();
+        let mut dev = fake_device();
+        cfg.apply(&mut dev).unwrap();
+    }
+
+    #[test]
+    fn convert_server_conf_zero_peers() {
+        let priv_b64 = seq_b64(0x00);
+        let conf = format!(
+            "[Interface]\n\
+             PrivateKey = {priv_b64}\n\
+             Address = 10.8.0.1/24\n\
+             ListenPort = 51820\n"
+        );
+        let conversion = convert(&conf, true).unwrap();
+        assert_eq!(conversion.input, InputKind::NativeConf);
+        assert_eq!(conversion.addresses, ["10.8.0.1/24"]);
+        assert!(conversion.config.contains("listen_port=51820\n"));
+        assert!(!conversion.config.contains("public_key="));
+    }
+
+    #[test]
+    fn convert_client_conf_still_works_and_resolves_endpoint() {
+        let conf = import_fixture("profile.conf")
+            .replace("Endpoint = 192.0.2.1:51820", "Endpoint = localhost:51820");
+        let conversion = convert(&conf, true).unwrap();
+        assert_eq!(conversion.input, InputKind::NativeConf);
+        let endpoint = conversion
+            .config
+            .lines()
+            .find_map(|line| line.strip_prefix("endpoint="))
+            .expect("endpoint line");
+        let addr: SocketAddr = endpoint.parse().expect("numeric SocketAddr");
+        assert_eq!(addr.port(), 51820);
+
+        // Case-insensitive [interface] and [peer] headers.
+        let lower = import_fixture("profile.conf")
+            .replace("[Interface]", "[interface]")
+            .replace("[Peer]", "[peer]");
+        assert_eq!(convert(&lower, true).unwrap().config, expected_profile());
+
+        // Subscription JSON rejected by convert_amnezia_json as well as convert.
+        let sub_json = r#"{"auth_data":{"token":"test"}}"#;
+        let err = convert_amnezia_json(sub_json).unwrap_err();
+        assert!(err.to_string().contains("subscription"), "{err}");
+    }
+
+    #[test]
+    fn convert_server_conf_invalid_listen_port_rejected() {
+        let priv_b64 = seq_b64(0x00);
+        for bad_port in ["99999", "notaport", "-1"] {
+            let conf = format!(
+                "[Interface]\n\
+                 PrivateKey = {priv_b64}\n\
+                 Address = 10.8.0.1/24\n\
+                 ListenPort = {bad_port}\n"
+            );
+            let err = convert(&conf, true).unwrap_err();
+            assert!(
+                matches!(err, ConvertError::Invalid(_) | ConvertError::Validation(_))
+                    && err.to_string().contains("listen_port"),
+                "{bad_port}: {err}"
+            );
+        }
+    }
+}

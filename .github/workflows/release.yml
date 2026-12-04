@@ -1,0 +1,115 @@
+# On tag vX.Y.Z: verify all gates, build static musl binaries and RouterOS container
+# tarballs (amd64, arm64, armv7), publish multi-arch image to ghcr.io (and optionally
+# Docker Hub if vars.DOCKERHUB_REPOSITORY is configured), and create a GitHub Release.
+name: release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,armv7-unknown-linux-musleabihf
+          components: rustfmt,clippy
+
+      - uses: taiki-e/install-action@cargo-deny
+
+      # Full CI gate on the tagged commit before any build or publish step runs.
+      - name: Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Unit, binary, CLI, and golden tests
+        run: cargo test --locked
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Dependency policy (cargo-deny)
+        run: cargo deny check
+
+      - name: Container entrypoint tests
+        run: for t in tests/container/*.sh; do sh "$t" || exit 1; done
+
+      - name: Release archive check tests
+        run: bash tools/release/test-check-archive.sh
+
+      - name: Third-party notices are current
+        run: bash tools/release/notices.sh --check
+
+      # Emulation for arm64/armv7 `apk` layers. Keep the default Docker builder
+      # (no setup-buildx-action) so `docker save` archives match local builds.
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64,arm
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub (optional)
+        if: vars.DOCKERHUB_REPOSITORY != ''
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build static musl binaries
+        run: bash tools/release/build-binaries.sh "$GITHUB_REF_NAME"
+
+      - name: Build RouterOS tarballs and push multi-arch image to ghcr.io
+        env:
+          AWG_IMAGE_SOURCE: ${{ github.server_url }}/${{ github.repository }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          ghcr_repo="ghcr.io/$(echo "$GITHUB_REPO" | tr '[:upper:]' '[:lower:]')"
+          echo "GHCR_REPO=$ghcr_repo" >> "$GITHUB_ENV"
+          bash tools/release/build-images.sh "$GITHUB_REF_NAME" --push "$ghcr_repo"
+
+      - name: Push multi-arch image to Docker Hub (optional)
+        if: vars.DOCKERHUB_REPOSITORY != ''
+        env:
+          DOCKERHUB_REPO: ${{ vars.DOCKERHUB_REPOSITORY }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          refs=""
+          for arch in amd64 arm64 armv7; do
+            docker tag "amnezia-rs:$version-$arch" "$DOCKERHUB_REPO:$version-$arch"
+            docker push "$DOCKERHUB_REPO:$version-$arch"
+            refs="$refs $DOCKERHUB_REPO:$version-$arch"
+          done
+          # shellcheck disable=SC2086
+          docker buildx imagetools create \
+            -t "$DOCKERHUB_REPO:$version" \
+            -t "$DOCKERHUB_REPO:${version%.*}" \
+            -t "$DOCKERHUB_REPO:latest" \
+            $refs
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DOCKERHUB_REPO: ${{ vars.DOCKERHUB_REPOSITORY }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          notes="$(printf 'Container image: `%s:%s` (also `:%s` and `:latest`).\n\nSee `README.md`, `docs/docker.md`, and `docs/mikrotik-routeros.md` for installation and RouterOS archive usage.' \
+            "$GHCR_REPO" "$version" "${version%.*}")"
+          if [ -n "$DOCKERHUB_REPO" ]; then
+            notes="$(printf '%s\nDocker Hub mirror: `docker.io/%s:%s`.' "$notes" "$DOCKERHUB_REPO" "$version")"
+          fi
+          gh release create "$GITHUB_REF_NAME" \
+            --title "$GITHUB_REF_NAME" \
+            --notes "$notes" \
+            dist/* LICENSE THIRD-PARTY-NOTICES

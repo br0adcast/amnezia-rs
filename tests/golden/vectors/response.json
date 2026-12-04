@@ -1,0 +1,20 @@
+{
+  "kind": "response",
+  "file": "response.bin",
+  "initiator_static_private": "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
+  "initiator_static_public": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+  "responder_static_private": "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb",
+  "responder_static_public": "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
+  "preshared_key": "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899",
+  "type": 2,
+  "sender": 4249014131,
+  "receiver": 75051456,
+  "ephemeral_public": "4bf59ee167d2c75e1b78fc098a869be03d24e1387fef0053e10d5970dc856533",
+  "timestamp": "400000006aa6876913000000",
+  "empty_field": "ecc833565ceede6b2e17ef7fda0bcadb",
+  "initiator_ephemeral_public": "effa95affa566af6fb10ddf33695206d3d220cf229427bce12274bd6ce5a8962",
+  "responder_ephemeral_public": "4bf59ee167d2c75e1b78fc098a869be03d24e1387fef0053e10d5970dc856533",
+  "mac1": "4c9e2372561ca1e1e2c48a6b02afd7a7",
+  "mac2": "00000000000000000000000000000000",
+  "recipient_public": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+}

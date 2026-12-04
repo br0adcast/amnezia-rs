@@ -1,0 +1,3830 @@
+//! WireGuard UAPI text protocol + UNIX-domain socket server (T1.13).
+//!
+//! This ports `device/uapi.go` (`IpcGetOperation`/`IpcSetOperation` +
+//! `handleDeviceLine`/`handlePeerLine`) and `ipc/uapi_unix.go` (socket setup and
+//! error codes) of `amneziawg-go`.
+//!
+//! **Integration (v1 ruling):** the UDS server runs **inline in the
+//! single-threaded epoll loop** (`run.rs`); there is no IPC thread and no
+//! `ipcMutex`. `run.rs` registers the listener/client fds and calls
+//! [`Device::ipc_get`]/[`Device::ipc_set`] synchronously. Reads and writes are
+//! non-blocking and buffered so a slow client cannot stall the loop.
+//!
+//! **Atomicity deviation:** Go applies most `set` keys as it parses them and
+//! only stages `H1`-`H4`/`S1`-`S4`/`header_protection_key` in `ipcSetDevice`.
+//! This port parses the whole request into a staging struct, validates it, and
+//! commits only when every line is valid (the brief's v1 ruling). The error
+//! code for the first offending line still matches Go; on error device state is
+//! left unchanged (stronger than Go). The only commit steps that can still fail
+//! are binding the listen port / setting `fwmark` (mapped to `EADDRINUSE`, like
+//! Go) and hitting the peer limit.
+
+use std::ffi::CString;
+use std::fmt;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::os::fd::RawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use crate::awg::ObfChain;
+use crate::conn::Endpoint;
+use crate::crypto::{HeaderCipherKey, PresharedKey, PrivateKey, PublicKey};
+use crate::device::allowedips::IpPrefix;
+use crate::device::device::{Device, Logger};
+use crate::device::peer::PeerName;
+use crate::util::UintRange;
+
+/// Maximum number of UAPI clients serviced at once. Go serves every connection
+/// in its own goroutine (`main.go:238-247`). Here an idle client costs one
+/// descriptor and one table entry, holds no buffer and is found in O(1), so
+/// the cap only bounds what a runaway local client can pin: 4096 connections
+/// at a few KiB of kernel memory each. [`uapi_client_limit`] lowers it when
+/// the open-file limit would run out first.
+const MAX_UAPI_CLIENTS: usize = 4096;
+
+/// The fixed cap this limit replaced; still kept as a test sanity threshold.
+#[cfg(test)]
+const MIN_UAPI_CLIENTS: usize = 64;
+
+/// Maximum input bytes read per epoll wake from a single UAPI client.
+const MAX_UAPI_READ_PER_WAKE: usize = 1 << 20;
+
+/// Maximum pipelined UAPI requests parsed and executed per epoll wake for a single client.
+const MAX_UAPI_REQUESTS_PER_WAKE: usize = 64;
+
+/// Synchronizes process-global `umask(0o077)` around UNIX socket creation in
+/// [`UapiListener::bind`].
+static UMASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct UmaskGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    old_umask: libc::mode_t,
+}
+
+impl UmaskGuard {
+    fn push(mask: libc::mode_t) -> UmaskGuard {
+        let lock = UMASK_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: serialized among Rust callers by `UMASK_LOCK`; `Drop` restores `old_umask`.
+        let old_umask = unsafe { libc::umask(mask) };
+        UmaskGuard {
+            _lock: lock,
+            old_umask,
+        }
+    }
+}
+
+impl Drop for UmaskGuard {
+    fn drop(&mut self) {
+        // SAFETY: `old_umask` came from the matching `umask` call in `push`
+        // while `_lock` remains held.
+        unsafe { libc::umask(self.old_umask) };
+    }
+}
+
+/// Descriptors left for everything else the process holds open (TUN, sockets,
+/// epoll, eventfd, signalfd, the socket watch, the data threads'), so clients
+/// alone never exhaust the open-file limit: at `EMFILE` the level-triggered
+/// listener could not be drained and the loop would spin.
+const RESERVED_FDS: u64 = 64;
+
+/// Maximum `accept4` calls per loop iteration. Bounds how long a connection
+/// flood can monopolize the single-threaded loop; excess pending connections
+/// are drained on the next iteration (the listener is level-triggered).
+const MAX_UAPI_ACCEPTS_PER_LOOP: usize = 128;
+
+/// Maximum buffered request size per client before the connection is dropped.
+///
+/// A `set` is validated whole before anything is committed, so it is buffered
+/// whole; Go applies it line by line as it reads and has no cap
+/// (`uapi.go:249`). A `set` of the 65536-peer limit (Go's `MaxPeers`) at the
+/// ~300 bytes per peer of a typical configuration (keys, endpoint, keepalive,
+/// two allowed IPs) is about 19 MiB, and a full IPv4 routing table as allowed
+/// IPs (~1M prefixes) about 25 MiB: 64 MiB covers both. The buffer grows only
+/// as the client sends and leaves with the request, so memory stays
+/// proportional to the request; the cap only stops a runaway client.
+pub(crate) const MAX_UAPI_REQUEST: usize = 64 << 20;
+
+/// A UAPI protocol error, carrying the Go error code (a **negative** `errno`,
+/// exactly as printed on the wire by `uapi.go:783`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpcError {
+    code: i64,
+    message: String,
+}
+
+impl IpcError {
+    /// `IpcErrorIO` (`uapi_unix.go:20`) = `-EIO`.
+    pub const IO: i64 = -(libc::EIO as i64);
+    /// `IpcErrorProtocol` (`uapi_unix.go:21`) = `-EPROTO`.
+    pub const PROTOCOL: i64 = -(libc::EPROTO as i64);
+    /// `IpcErrorInvalid` (`uapi_unix.go:22`) = `-EINVAL`.
+    pub const INVALID: i64 = -(libc::EINVAL as i64);
+    /// `IpcErrorPortInUse` (`uapi_unix.go:23`) = `-EADDRINUSE`.
+    pub const PORT_IN_USE: i64 = -(libc::EADDRINUSE as i64);
+    /// `IpcErrorUnknown` (`uapi_unix.go:24`) = `-ENOANO` (`-55`).
+    pub const UNKNOWN: i64 = -55;
+
+    /// Builds an error with an explicit code.
+    pub fn new(code: i64, message: impl Into<String>) -> Self {
+        IpcError {
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// `-EIO` wrapper.
+    pub fn io(message: impl Into<String>) -> Self {
+        IpcError::new(Self::IO, message)
+    }
+
+    /// `-EPROTO` wrapper.
+    pub fn protocol(message: impl Into<String>) -> Self {
+        IpcError::new(Self::PROTOCOL, message)
+    }
+
+    /// `-EINVAL` wrapper.
+    pub fn invalid(message: impl Into<String>) -> Self {
+        IpcError::new(Self::INVALID, message)
+    }
+
+    /// `-EADDRINUSE` wrapper.
+    pub fn port_in_use(message: impl Into<String>) -> Self {
+        IpcError::new(Self::PORT_IN_USE, message)
+    }
+
+    /// The Go error code (negative `errno`), as printed after `errno=`.
+    pub fn code(&self) -> i64 {
+        self.code
+    }
+
+    /// Alias of [`IpcError::code`], since Go stores an errno here.
+    pub fn errno(&self) -> i64 {
+        self.code
+    }
+
+    /// The human-readable message (not sent on the wire).
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl fmt::Display for IpcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "IPC error {}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for IpcError {}
+
+/// Renders one `key=value\n` line (`sendf`/`keyf` in `uapi.go`).
+fn push_line(out: &mut String, key: &str, value: &str) {
+    out.push_str(key);
+    out.push('=');
+    out.push_str(value);
+    out.push('\n');
+}
+
+/// Renders `key=<unsigned>\n` (Go `fmt.Fprintf(..., "%d", uint)`).
+fn push_uint(out: &mut String, key: &str, value: u64) {
+    out.push_str(key);
+    out.push('=');
+    out.push_str(&value.to_string());
+    out.push('\n');
+}
+
+/// Renders `key=<signed>\n` (Go `fmt.Fprintf(..., "%d", int64)`).
+fn push_int(out: &mut String, key: &str, value: i64) {
+    out.push_str(key);
+    out.push('=');
+    out.push_str(&value.to_string());
+    out.push('\n');
+}
+
+/// Renders `key=0|1\n` (`boolf` in `uapi.go`).
+fn push_bool(out: &mut String, key: &str, value: bool) {
+    push_line(out, key, if value { "1" } else { "0" });
+}
+
+impl Device {
+    /// `IpcGetOperation` (`uapi.go:51-230`): the exact `get` text, device keys
+    /// first in Go's order, then one block per peer. The `errno=0` terminator is
+    /// **not** included here — it is appended by the wire server
+    /// (`IpcHandle`, `uapi.go:785`), exactly as Go's `IpcGet` (`uapi.go:724`).
+    pub fn ipc_get(&self) -> Result<String, IpcError> {
+        let mut out = String::new();
+
+        let private = self.ipc_private_key();
+        if !private.is_zero() {
+            push_line(&mut out, "private_key", &private.to_hex());
+        }
+
+        let port = self.ipc_listen_port();
+        if port != 0 {
+            push_uint(&mut out, "listen_port", port as u64);
+        }
+
+        let fwmark = self.ipc_fwmark();
+        if fwmark != 0 {
+            push_uint(&mut out, "fwmark", fwmark as u64);
+        }
+
+        let params = self.params();
+        if params.jc != 0 {
+            push_uint(&mut out, "jc", params.jc as u64);
+        }
+        if params.jmin != 0 {
+            push_uint(&mut out, "jmin", params.jmin as u64);
+        }
+        if params.jmax != 0 {
+            push_uint(&mut out, "jmax", params.jmax as u64);
+        }
+        if params.s1 != 0 {
+            push_uint(&mut out, "s1", params.s1 as u64);
+        }
+        if params.s2 != 0 {
+            push_uint(&mut out, "s2", params.s2 as u64);
+        }
+        if params.s3 != 0 {
+            push_uint(&mut out, "s3", params.s3 as u64);
+        }
+        if params.s4 != 0 {
+            push_uint(&mut out, "s4", params.s4 as u64);
+        }
+        if !params.h1.is_zero() {
+            push_line(&mut out, "h1", &params.h1.to_string());
+        }
+        if !params.h2.is_zero() {
+            push_line(&mut out, "h2", &params.h2.to_string());
+        }
+        if !params.h3.is_zero() {
+            push_line(&mut out, "h3", &params.h3.to_string());
+        }
+        if !params.h4.is_zero() {
+            push_line(&mut out, "h4", &params.h4.to_string());
+        }
+
+        for (i, chain) in params.ipackets.iter().enumerate() {
+            if let Some(chain) = chain {
+                push_line(&mut out, &format!("i{}", i + 1), chain.spec());
+            }
+        }
+
+        if !params.header_protection_key.is_zero() {
+            push_line(
+                &mut out,
+                "header_protection_key",
+                &params.header_protection_key.to_hex(),
+            );
+        }
+        if !params.content_padding_addition.is_zero() {
+            push_line(
+                &mut out,
+                "content_padding_addition",
+                &params.content_padding_addition.to_string(),
+            );
+        }
+        if !params.rekey_after_time.is_zero() {
+            push_line(
+                &mut out,
+                "rekey_after_time",
+                &params.rekey_after_time.to_string(),
+            );
+        }
+        if !params.rekey_timeout.is_zero() {
+            push_line(&mut out, "rekey_timeout", &params.rekey_timeout.to_string());
+        }
+        if !params.reject_after_time.is_zero() {
+            push_line(
+                &mut out,
+                "reject_after_time",
+                &params.reject_after_time.to_string(),
+            );
+        }
+        if !params.keepalive_timeout.is_zero() {
+            push_line(
+                &mut out,
+                "keepalive_timeout",
+                &params.keepalive_timeout.to_string(),
+            );
+        }
+        if !params.max_handshake_attempts.is_zero() {
+            push_line(
+                &mut out,
+                "max_handshake_attempts",
+                &params.max_handshake_attempts.to_string(),
+            );
+        }
+        push_bool(&mut out, "random_trailers", params.random_trailers);
+        push_bool(&mut out, "disable_cookies", params.disable_cookies);
+
+        for (key, peer) in self.ipc_peers() {
+            push_line(&mut out, "public_key", &key.to_hex());
+            push_line(
+                &mut out,
+                "preshared_key",
+                &peer.handshake().preshared_key.to_hex(),
+            );
+            out.push_str("protocol_version=1\n");
+
+            if let Some(endpoint) = peer.endpoint() {
+                push_line(&mut out, "endpoint", &endpoint.to_socket_addr().to_string());
+            }
+
+            let nanos = peer.last_handshake_nanos();
+            push_int(&mut out, "last_handshake_time_sec", nanos / 1_000_000_000);
+            push_int(&mut out, "last_handshake_time_nsec", nanos % 1_000_000_000);
+            push_uint(&mut out, "tx_bytes", peer.tx_bytes());
+            push_uint(&mut out, "rx_bytes", peer.rx_bytes());
+
+            let keepalive = peer.persistent_keepalive_interval();
+            if !keepalive.is_zero() {
+                push_line(
+                    &mut out,
+                    "persistent_keepalive_interval",
+                    &keepalive.to_string(),
+                );
+            }
+
+            for prefix in self.ipc_allowed_ips_for(key) {
+                push_line(&mut out, "allowed_ip", &format_prefix(prefix));
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// `IpcSetOperation` (`uapi.go:234-303`). Accepts a body containing
+    /// `key=value` lines terminated by a blank line (or EOF), parses it into a
+    /// staging struct and commits atomically.
+    ///
+    /// Error codes mirror Go exactly: `-EPROTO` for a line without `=`,
+    /// `-EINVAL` for malformed/unknown keys and validation failures,
+    /// `-EADDRINUSE` for a failed port rebind/`SO_MARK` update.
+    ///
+    /// Every error is logged at the error level, as Go's deferred log does
+    /// (`uapi.go:238-242`). At the verbose level a request that is applied
+    /// logs Go's lines for what it changes; a rejected one changes nothing, so
+    /// it logs none of them.
+    pub fn ipc_set(&mut self, text: &str) -> Result<(), IpcError> {
+        let result = self.ipc_set_operation(text);
+        if let Err(err) = &result {
+            self.logger().errorf(format_args!("{err}"));
+        }
+        result
+    }
+
+    /// [`Device::ipc_set`] but for its error line.
+    fn ipc_set_operation(&mut self, text: &str) -> Result<(), IpcError> {
+        let mut stage = Stage {
+            verbose: self.logger().is_verbose(),
+            ..Stage::default()
+        };
+        let mut device_config = true;
+        let mut current: Option<StagedPeer> = None;
+
+        for line in text.split('\n') {
+            if line.is_empty() {
+                // Blank line terminates the operation (`uapi.go:252-260`).
+                if let Some(peer) = current.take() {
+                    stage.finish_peer(peer);
+                }
+                return stage.commit(self);
+            }
+
+            let (key, value) = line
+                .split_once('=')
+                .ok_or_else(|| IpcError::protocol(format!("failed to parse line {line:?}")))?;
+
+            if key == "public_key" {
+                device_config = false;
+                if let Some(peer) = current.take() {
+                    stage.finish_peer(peer);
+                }
+                if !stage.live_seeded {
+                    stage.live_seeded = true;
+                    if !stage.replace_peers {
+                        for (key, _) in self.ipc_peers() {
+                            stage.live_keys.insert(*key);
+                        }
+                    }
+                }
+                current = Some(self.stage_public_key(value, &stage)?);
+                continue;
+            }
+
+            if device_config {
+                stage_device_line(&mut stage, key, value)?;
+            } else {
+                let peer = current
+                    .as_mut()
+                    .ok_or_else(|| IpcError::protocol("peer key before public_key".to_string()))?;
+                stage_peer_line(peer, key, value)?;
+            }
+        }
+
+        // EOF without a blank line still commits (Go `uapi.go:293-297`).
+        if let Some(peer) = current.take() {
+            stage.finish_peer(peer);
+        }
+        stage.commit(self)
+    }
+
+    /// Starts a peer block (`handlePublicKeyLine`, `uapi.go:577-608`).
+    fn stage_public_key(&self, value: &str, stage: &Stage) -> Result<StagedPeer, IpcError> {
+        let public_key = PublicKey::from_hex(value)
+            .map_err(|err| IpcError::invalid(format!("failed to get peer by public key: {err}")))?;
+        // Go applies `private_key` immediately, so the dummy test uses the key
+        // in effect after this request's `private_key` line (device.go:...).
+        let effective_public = match stage.private_key {
+            Some(private_key) => private_key.public_key(),
+            None => self.device_public_key(),
+        };
+        let dummy = public_key == effective_public;
+        // `stage.live_keys` mirrors the device's peer set as prior blocks in
+        // this request would leave it (including `replace_peers`/`remove`).
+        let exists = stage.live_keys.contains(&public_key);
+
+        let mut peer = StagedPeer {
+            public_key,
+            dummy,
+            exists,
+            verbose: stage.verbose,
+            ..StagedPeer::default()
+        };
+        if !dummy && !exists {
+            // Go creates the peer on this line (`uapi.go:600-606`).
+            peer.note("UAPI: Created");
+        }
+        Ok(peer)
+    }
+}
+
+/// One peer block being built during `ipc_set`.
+struct StagedPeer {
+    public_key: PublicKey,
+    dummy: bool,
+    exists: bool,
+    preshared_key: Option<PresharedKey>,
+    endpoint: Option<Endpoint>,
+    keepalive: Option<UintRange>,
+    /// `allowed_ip`/`replace_allowed_ips` in encounter order (`uapi.go:676-710`).
+    allowed_ops: Vec<AllowedIpOp>,
+    removed: bool,
+    update_only: bool,
+    /// Whether `notes` are kept: only when the logger shows them.
+    verbose: bool,
+    /// Go's verbose line for each line of the block (`uapi.go:577-710`), in
+    /// request order, each marked when Go prints it for its placeholder peer
+    /// (see [`StagedPeer::dropped`]).
+    notes: Vec<(bool, &'static str)>,
+    /// Where `notes` splits when `remove=true` actually removes the peer
+    /// (`uapi.go:630-640`): `notes[..removed_at]` logs before
+    /// `device.remove_peer` runs, the rest after (H4.4). Recorded when the
+    /// removing line is staged, rather than found later by searching `notes`
+    /// for its text, which only works because no other note shares it.
+    removed_at: Option<usize>,
+}
+
+/// An ordered allowed-IP mutation within one peer block.
+enum AllowedIpOp {
+    Replace,
+    Add(IpPrefix),
+    Remove(IpPrefix),
+}
+
+impl Default for StagedPeer {
+    fn default() -> Self {
+        StagedPeer {
+            public_key: PublicKey::from_bytes([0u8; 32]),
+            dummy: false,
+            exists: false,
+            preshared_key: None,
+            endpoint: None,
+            keepalive: None,
+            allowed_ops: Vec::new(),
+            removed: false,
+            update_only: false,
+            verbose: false,
+            notes: Vec::new(),
+            removed_at: None,
+        }
+    }
+}
+
+impl StagedPeer {
+    /// Whether Go has swapped the block's peer for its placeholder by now
+    /// (`peer.dummy`, `uapi.go:586-597`, `:620-640`): the device's own key,
+    /// `remove=true`, or `update_only` for a peer that did not exist. Go's log
+    /// names the placeholder by its all-zero key.
+    fn dropped(&self) -> bool {
+        self.dummy || self.removed || (self.update_only && !self.exists)
+    }
+
+    /// Keeps Go's verbose line for the line just parsed.
+    fn note(&mut self, line: &'static str) {
+        if self.verbose {
+            self.notes.push((self.dropped(), line));
+        }
+    }
+}
+
+/// Go's line for `remove=true`: Go removes the peer as it logs it.
+const REMOVING_NOTE: &str = "UAPI: Removing";
+
+/// Device-level staging for one `ipc_set`.
+#[derive(Default)]
+struct Stage {
+    private_key: Option<PrivateKey>,
+    listen_port: Option<u16>,
+    fwmark: Option<u32>,
+    replace_peers: bool,
+    jc: Option<u32>,
+    jmin: Option<u32>,
+    jmax: Option<u32>,
+    s: [Option<u32>; 4],
+    h: [Option<UintRange>; 4],
+    ipackets: [Option<Option<ObfChain>>; 5],
+    header_protection_key: Option<HeaderCipherKey>,
+    content_padding_addition: Option<UintRange>,
+    rekey_after_time: Option<UintRange>,
+    rekey_timeout: Option<UintRange>,
+    reject_after_time: Option<UintRange>,
+    keepalive_timeout: Option<UintRange>,
+    max_handshake_attempts: Option<UintRange>,
+    random_trailers: Option<bool>,
+    disable_cookies: Option<bool>,
+    peers: Vec<StagedPeer>,
+    /// Peer keys as the device's peer set would look after the blocks staged so
+    /// far (seeded from the live device on the first peer block).
+    live_keys: std::collections::HashSet<PublicKey>,
+    live_seeded: bool,
+    /// Whether `notes` are kept: only when the logger shows them.
+    verbose: bool,
+    /// Go's verbose lines for the device keys committed with the parameters
+    /// (`uapi.go:305-551`), in request order. The listen port, the mark and
+    /// the peer removal are logged at their own commit steps.
+    notes: Vec<&'static str>,
+}
+
+impl Stage {
+    /// Keeps Go's verbose line for the device key just parsed.
+    fn note(&mut self, line: &'static str) {
+        if self.verbose {
+            self.notes.push(line);
+        }
+    }
+
+    /// Records the logical effect of a completed peer block and queues it for
+    /// commit. `handlePostConfig` (`uapi.go:561-575`) is where Go's device peer
+    /// set updates for a block, so subsequent `public_key` lookups must observe
+    /// it.
+    fn finish_peer(&mut self, peer: StagedPeer) {
+        if !peer.dummy {
+            if peer.removed || (peer.update_only && !peer.exists) {
+                self.live_keys.remove(&peer.public_key);
+            } else {
+                self.live_keys.insert(peer.public_key);
+            }
+        }
+        self.peers.push(peer);
+    }
+    /// Validates and applies every staged change (`mergeWithDevice` +
+    /// `handlePostConfig`). Called once, after all lines parsed.
+    fn commit(mut self, device: &mut Device) -> Result<(), IpcError> {
+        // 1. Build the candidate params and run Go's cross-field validation
+        //    before touching anything (`uapi.go:824-859`).
+        let mut params = device.params().clone();
+        if let Some(v) = self.jc {
+            params.jc = v;
+        }
+        if let Some(v) = self.jmin {
+            params.jmin = v;
+        }
+        if let Some(v) = self.jmax {
+            params.jmax = v;
+        }
+        if let Some(v) = self.s[0] {
+            params.s1 = v;
+        }
+        if let Some(v) = self.s[1] {
+            params.s2 = v;
+        }
+        if let Some(v) = self.s[2] {
+            params.s3 = v;
+        }
+        if let Some(v) = self.s[3] {
+            params.s4 = v;
+        }
+        if let Some(v) = self.h[0] {
+            params.h1 = v;
+        }
+        if let Some(v) = self.h[1] {
+            params.h2 = v;
+        }
+        if let Some(v) = self.h[2] {
+            params.h3 = v;
+        }
+        if let Some(v) = self.h[3] {
+            params.h4 = v;
+        }
+        for (i, chain) in self.ipackets.iter_mut().enumerate() {
+            if let Some(chain) = chain.take() {
+                params.ipackets[i] = chain;
+            }
+        }
+        if let Some(v) = self.header_protection_key {
+            params.header_protection_key = v;
+        }
+        if let Some(v) = self.content_padding_addition {
+            params.content_padding_addition = v;
+        }
+        if let Some(v) = self.rekey_after_time {
+            params.rekey_after_time = v;
+        }
+        if let Some(v) = self.rekey_timeout {
+            params.rekey_timeout = v;
+        }
+        if let Some(v) = self.reject_after_time {
+            params.reject_after_time = v;
+        }
+        if let Some(v) = self.keepalive_timeout {
+            params.keepalive_timeout = v;
+        }
+        if let Some(v) = self.max_handshake_attempts {
+            params.max_handshake_attempts = v;
+        }
+        if let Some(v) = self.random_trailers {
+            params.random_trailers = v;
+        }
+        if let Some(v) = self.disable_cookies {
+            params.disable_cookies = v;
+        }
+        params
+            .validate()
+            .map_err(|err| IpcError::invalid(format!("failed to merge with device: {err}")))?;
+
+        // 2. Bind-side effects first: these are the only fallible commits, so a
+        //    failure leaves the remaining state untouched. Go logs each one
+        //    before it tries it (`uapi.go:323`, `:339`).
+        let logger = device.logger();
+        if let Some(port) = self.listen_port {
+            logger.verbosef(format_args!("UAPI: Updating listen port"));
+            device.ipc_set_listen_port(port).map_err(|err| {
+                IpcError::port_in_use(format!("failed to set listen_port: {err}"))
+            })?;
+        }
+        if let Some(mark) = self.fwmark {
+            logger.verbosef(format_args!("UAPI: Updating fwmark"));
+            device
+                .ipc_set_fwmark(mark)
+                .map_err(|err| IpcError::port_in_use(format!("failed to update fwmark: {err}")))?;
+        }
+
+        // 3. Replace peers, then commit keys and the AWG params.
+        if self.replace_peers {
+            logger.verbosef(format_args!("UAPI: Removing all peers"));
+            device.remove_all_peers();
+        }
+        for line in &self.notes {
+            logger.verbosef(format_args!("{line}"));
+        }
+        if let Some(private_key) = self.private_key {
+            device.set_private_key(private_key);
+        }
+        *device.params_mut() = params;
+
+        // 4. Peers, in request order (`handlePostConfig` per block). Go merges
+        //    the staged header and padding fields as the request ends, just
+        //    before it starts the last block's peer (`uapi.go:252-258`).
+        let count = self.peers.len();
+        for (index, peer) in self.peers.drain(..).enumerate() {
+            let start = apply_peer(device, peer)?;
+            if index + 1 == count {
+                log_merge(logger);
+            }
+            if let Some(key) = start {
+                device.start_peer(&key);
+            }
+        }
+        if count == 0 {
+            log_merge(logger);
+        }
+        device.publish_snapshot();
+        Ok(())
+    }
+}
+
+/// `mergeWithDevice` logs these for every request it merges, whatever the
+/// request held (`uapi.go:840-874`).
+fn log_merge(logger: Logger) {
+    if !logger.is_verbose() {
+        return;
+    }
+    for field in ["h1", "h2", "h3", "h4", "s1", "s2", "s3", "s4"] {
+        logger.verbosef(format_args!("UAPI: Updating {field} padding"));
+    }
+    logger.verbosef(format_args!("UAPI: Updating header protection key"));
+}
+
+/// Logs a block's lines as Go prints them, `peer(xxxx…xxxx) - <line>`, those
+/// Go prints for its placeholder peer under the all-zero key.
+fn log_peer_notes(logger: Logger, peer: &StagedPeer, notes: &[(bool, &'static str)]) {
+    let placeholder = PublicKey::from_bytes([0u8; 32]);
+    for &(dropped, line) in notes {
+        let key = if dropped {
+            &placeholder
+        } else {
+            &peer.public_key
+        };
+        logger.verbosef(format_args!("{} - {line}", PeerName(key)));
+    }
+}
+
+/// Applies one staged peer block (the peer lines, logged as Go logs them) and
+/// returns the peer to start when it is new on a running device: Go starts it
+/// in `handlePostConfig` (`uapi.go:561-575`), and the caller does so after the
+/// merge for the last block, as Go does.
+fn apply_peer(device: &mut Device, peer: StagedPeer) -> Result<Option<PublicKey>, IpcError> {
+    let logger = device.logger();
+    if peer.dummy {
+        log_peer_notes(logger, &peer, &peer.notes);
+        return Ok(None);
+    }
+    if peer.update_only && !peer.exists {
+        // Go removes the just-created placeholder and marks it dummy.
+        log_peer_notes(logger, &peer, &peer.notes);
+        return Ok(None);
+    }
+    if peer.removed {
+        // Go removes the peer on its `remove=true` line (`uapi.go:630-640`), so
+        // the peer's stop line comes before the lines after it. `removed_at`
+        // was recorded when that line was staged (H4.4).
+        let removing = peer.removed_at.unwrap_or(0);
+        let (before, after) = peer.notes.split_at(removing);
+        log_peer_notes(logger, &peer, before);
+        device.remove_peer(&peer.public_key);
+        log_peer_notes(logger, &peer, after);
+        return Ok(None);
+    }
+
+    let newly_created = device.lookup_peer(&peer.public_key).is_none();
+    if newly_created {
+        device
+            .new_peer(peer.public_key)
+            .map_err(|err| IpcError::invalid(format!("failed to create new peer: {err}")))?;
+    }
+    log_peer_notes(logger, &peer, &peer.notes);
+
+    if let Some(preshared_key) = peer.preshared_key {
+        if let Some(entry) = device.lookup_peer(&peer.public_key) {
+            entry.set_preshared_key(preshared_key);
+        }
+    }
+    if let Some(endpoint) = peer.endpoint {
+        if let Some(entry) = device.lookup_peer(&peer.public_key) {
+            entry.set_endpoint(endpoint);
+        }
+    }
+    if let Some(keepalive) = peer.keepalive {
+        let old = device
+            .lookup_peer(&peer.public_key)
+            .map(|entry| entry.persistent_keepalive_interval())
+            .unwrap_or_else(|| UintRange::from_u32(0, 0));
+        if let Some(entry) = device.lookup_peer(&peer.public_key) {
+            entry.set_persistent_keepalive_interval(keepalive);
+        }
+        // `pkaOn`: turned on from off (`uapi.go:671-674`).
+        if old.is_zero() && !keepalive.is_zero() && device.is_up() {
+            device.send_keepalive(&peer.public_key);
+        }
+    }
+    // Apply allowed-IP mutations in encounter order (`uapi.go:676-710`); a
+    // later `replace_allowed_ips` must clear earlier adds and vice versa.
+    for op in peer.allowed_ops {
+        match op {
+            AllowedIpOp::Replace => device.ipc_clear_allowed_ips(&peer.public_key),
+            AllowedIpOp::Add(prefix) => device.add_allowed_ip(&peer.public_key, prefix),
+            AllowedIpOp::Remove(prefix) => device.remove_allowed_ip(&peer.public_key, prefix),
+        }
+    }
+
+    Ok((newly_created && device.is_up()).then_some(peer.public_key))
+}
+
+/// `handleDeviceLine` (`uapi.go:305-551`), validation only. A key that Go logs
+/// as it applies it leaves Go's line in `stage.notes`.
+fn stage_device_line(stage: &mut Stage, key: &str, value: &str) -> Result<(), IpcError> {
+    match key {
+        "private_key" => {
+            let key = PrivateKey::from_maybe_zero_hex(value)
+                .map_err(|err| IpcError::invalid(format!("failed to set private_key: {err}")))?;
+            stage.private_key = Some(key);
+            stage.note("UAPI: Updating private key");
+        }
+        "listen_port" => {
+            stage.listen_port = Some(parse_u16(value).ok_or_else(|| {
+                IpcError::invalid(format!("failed to parse listen_port: {value}"))
+            })?);
+        }
+        "fwmark" => {
+            stage.fwmark = Some(
+                parse_u32(value)
+                    .ok_or_else(|| IpcError::invalid(format!("invalid fwmark: {value}")))?,
+            );
+        }
+        "replace_peers" => {
+            if value != "true" {
+                return Err(IpcError::invalid(format!(
+                    "failed to set replace_peers, invalid value: {value}"
+                )));
+            }
+            stage.replace_peers = true;
+        }
+        "jc" => {
+            stage.jc = Some(
+                parse_u32(value)
+                    .ok_or_else(|| IpcError::invalid(format!("failed to parse jc: {value}")))?,
+            );
+            stage.note("UAPI: Updating junk count");
+        }
+        "jmin" => {
+            stage.jmin = Some(
+                parse_u32(value)
+                    .ok_or_else(|| IpcError::invalid(format!("failed to parse jmin: {value}")))?,
+            );
+            stage.note("UAPI: Updating junk min");
+        }
+        "jmax" => {
+            stage.jmax = Some(
+                parse_u32(value)
+                    .ok_or_else(|| IpcError::invalid(format!("failed to parse jmax: {value}")))?,
+            );
+            stage.note("UAPI: Updating junk max");
+        }
+        "s1" | "s2" | "s3" | "s4" => {
+            let index = (key.as_bytes()[1] - b'1') as usize;
+            stage.s[index] = Some(
+                parse_u16(value)
+                    .ok_or_else(|| IpcError::invalid(format!("failed to parse {key}: {value}")))?
+                    as u32,
+            );
+        }
+        "h1" | "h2" | "h3" | "h4" => {
+            let index = (key.as_bytes()[1] - b'1') as usize;
+            stage.h[index] = Some(UintRange::from_str(value).map_err(|err| {
+                IpcError::invalid(format!(
+                    "failed to parse {}: {err}",
+                    key.to_ascii_uppercase()
+                ))
+            })?);
+        }
+        "i1" | "i2" | "i3" | "i4" | "i5" => {
+            let index = (key.as_bytes()[1] - b'1') as usize;
+            // T2.3: validate by building the real chain (Go `newObfChain`).
+            // Only the original spec string is stored (`obfChain.Spec`) so
+            // `get` round-trips byte-for-byte; no randomness is drawn.
+            let chain = ObfChain::parse(value).map_err(|err| {
+                IpcError::invalid(format!(
+                    "failed to parse {}: {err}",
+                    key.to_ascii_uppercase()
+                ))
+            })?;
+            stage.ipackets[index] = Some(chain);
+        }
+        "header_protection_key" => {
+            let key = HeaderCipherKey::from_hex(value).map_err(|err| {
+                IpcError::invalid(format!("failed to set header_protection_key: {err}"))
+            })?;
+            stage.header_protection_key = Some(key);
+        }
+        "content_padding_addition" => {
+            stage.content_padding_addition = Some(UintRange::from_str(value).map_err(|err| {
+                IpcError::invalid(format!("failed to parse content_padding_addition: {err}"))
+            })?);
+            stage.note("UAPI: Updating content padding addition");
+        }
+        "rekey_after_time" => {
+            stage.rekey_after_time = Some(UintRange::from_str(value).map_err(|err| {
+                IpcError::invalid(format!("failed to parse rekey after time: {err}"))
+            })?);
+            stage.note("UAPI: Updating rekey after time");
+        }
+        "rekey_timeout" => {
+            stage.rekey_timeout = Some(UintRange::from_str(value).map_err(|err| {
+                IpcError::invalid(format!("failed to parse rekey timeout: {err}"))
+            })?);
+            stage.note("UAPI: Updating rekey timeout");
+        }
+        "reject_after_time" => {
+            stage.reject_after_time = Some(UintRange::from_str(value).map_err(|err| {
+                IpcError::invalid(format!("failed to parse reject after time: {err}"))
+            })?);
+            stage.note("UAPI: Updating reject after time");
+        }
+        "keepalive_timeout" => {
+            stage.keepalive_timeout = Some(UintRange::from_str(value).map_err(|err| {
+                IpcError::invalid(format!("failed to parse keepalive timeout: {err}"))
+            })?);
+            stage.note("UAPI: Updating keepalive timeout");
+        }
+        "max_handshake_attempts" => {
+            stage.max_handshake_attempts = Some(UintRange::from_str(value).map_err(|err| {
+                IpcError::invalid(format!("failed to parse max handshake attempts: {err}"))
+            })?);
+            stage.note("UAPI: Updating max handshake attempts");
+        }
+        "random_trailers" => {
+            stage.random_trailers = Some(parse_bool(value).ok_or_else(|| {
+                IpcError::invalid(format!("failed to parse random trailers: {value}"))
+            })?);
+            stage.note("UAPI: Updating random trailers");
+        }
+        "disable_cookies" => {
+            stage.disable_cookies = Some(parse_bool(value).ok_or_else(|| {
+                IpcError::invalid(format!("failed to parse disable cookies: {value}"))
+            })?);
+            stage.note("UAPI: Updating disable cookies");
+        }
+        _ => {
+            return Err(IpcError::invalid(format!("invalid UAPI device key: {key}")));
+        }
+    }
+    Ok(())
+}
+
+/// `handlePeerLine` (`uapi.go:610-722`), validation only. Each line Go logs
+/// leaves Go's line in the block's notes.
+fn stage_peer_line(peer: &mut StagedPeer, key: &str, value: &str) -> Result<(), IpcError> {
+    match key {
+        "update_only" => {
+            if value != "true" {
+                return Err(IpcError::invalid(format!(
+                    "failed to set update only, invalid value: {value}"
+                )));
+            }
+            peer.update_only = true;
+        }
+        "remove" => {
+            if value != "true" {
+                return Err(IpcError::invalid(format!(
+                    "failed to set remove, invalid value: {value}"
+                )));
+            }
+            // Go logs and removes only a peer it has not dropped already.
+            if !peer.dropped() {
+                peer.note(REMOVING_NOTE);
+                peer.removed_at = Some(peer.notes.len());
+            }
+            peer.removed = true;
+        }
+        "preshared_key" => {
+            peer.preshared_key =
+                Some(PresharedKey::from_hex(value).map_err(|err| {
+                    IpcError::invalid(format!("failed to set preshared key: {err}"))
+                })?);
+            peer.note("UAPI: Updating preshared key");
+        }
+        "endpoint" => {
+            // Match `netip.ParseAddrPort`: numeric `ip:port` only (no DNS).
+            let addr: SocketAddr = value.parse().map_err(|_| {
+                IpcError::invalid(format!("failed to set endpoint {value}: invalid address"))
+            })?;
+            let endpoint = Endpoint::parse(&addr.to_string()).map_err(|err| {
+                IpcError::invalid(format!("failed to set endpoint {value}: {err}"))
+            })?;
+            peer.endpoint = Some(endpoint);
+            peer.note("UAPI: Updating endpoint");
+        }
+        "persistent_keepalive_interval" => {
+            peer.keepalive = Some(UintRange::from_str(value).map_err(|err| {
+                IpcError::invalid(format!(
+                    "failed to set persistent keepalive interval: {err}"
+                ))
+            })?);
+            peer.note("UAPI: Updating persistent keepalive interval");
+        }
+        "replace_allowed_ips" => {
+            if value != "true" {
+                return Err(IpcError::invalid(format!(
+                    "failed to replace allowedips, invalid value: {value}"
+                )));
+            }
+            peer.allowed_ops.push(AllowedIpOp::Replace);
+            peer.note("UAPI: Removing all allowedips");
+        }
+        "allowed_ip" => {
+            let (add, prefix) = match value.strip_prefix('-') {
+                Some(rest) => (false, rest),
+                None => (true, value),
+            };
+            let prefix = parse_prefix(prefix)
+                .map_err(|()| IpcError::invalid(format!("failed to set allowed ip: {prefix}")))?;
+            if add {
+                peer.allowed_ops.push(AllowedIpOp::Add(prefix));
+                peer.note("UAPI: Adding allowedip");
+            } else {
+                peer.allowed_ops.push(AllowedIpOp::Remove(prefix));
+                peer.note("UAPI: Removing allowedip");
+            }
+        }
+        "protocol_version" => {
+            if value != "1" {
+                return Err(IpcError::invalid(format!(
+                    "invalid protocol version: {value}"
+                )));
+            }
+        }
+        _ => {
+            return Err(IpcError::invalid(format!("invalid UAPI peer key: {key}")));
+        }
+    }
+    Ok(())
+}
+
+/// Go `strconv.ParseUint(s, 10, bits)`: decimal digits only (no sign).
+fn parse_uint(value: &str, max: u64) -> Option<u64> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let number: u64 = value.parse().ok()?;
+    (number <= max).then_some(number)
+}
+
+fn parse_u16(value: &str) -> Option<u16> {
+    parse_uint(value, u16::MAX as u64).map(|number| number as u16)
+}
+
+fn parse_u32(value: &str) -> Option<u32> {
+    parse_uint(value, u32::MAX as u64).map(|number| number as u32)
+}
+
+/// Go `strconv.ParseBool`.
+fn parse_bool(value: &str) -> Option<bool> {
+    match value {
+        "1" | "t" | "T" | "TRUE" | "true" | "True" => Some(true),
+        "0" | "f" | "F" | "FALSE" | "false" | "False" => Some(false),
+        _ => None,
+    }
+}
+
+/// `netip.ParsePrefix`: `addr/len`, numeric, in range.
+fn parse_prefix(value: &str) -> Result<IpPrefix, ()> {
+    let (addr, cidr) = value.split_once('/').ok_or(())?;
+    let cidr: u8 = cidr.parse().map_err(|_| ())?;
+    match addr.parse::<IpAddr>().map_err(|_| ())? {
+        IpAddr::V4(addr) if cidr <= 32 => Ok(IpPrefix::V4(addr, cidr)),
+        IpAddr::V6(addr) if cidr <= 128 => Ok(IpPrefix::V6(addr, cidr)),
+        _ => Err(()),
+    }
+}
+
+/// Renders an [`IpPrefix`] like Go's `netip.Prefix.String()`.
+fn format_prefix(prefix: IpPrefix) -> String {
+    format!("{}/{}", prefix.addr(), prefix.cidr())
+}
+
+/// A non-blocking UAPI UNIX-domain listener (`UAPIOpen`, `uapi_unix.go:35-66`).
+pub struct UapiListener {
+    fd: RawFd,
+    path: PathBuf,
+    /// Clients served at once ([`uapi_client_limit`] when created).
+    max_clients: usize,
+    /// The watch on the socket file, once [`UapiListener::watch_socket`] has
+    /// set it up.
+    watch: Option<SocketWatch>,
+}
+
+/// An inotify watch on the socket file (`UAPIListen`,
+/// `ipc/uapi_linux.go:75-113`), and the identity of the file it was set on.
+struct SocketWatch {
+    fd: RawFd,
+    /// `(st_dev, st_ino)` of the socket file.
+    file: (u64, u64),
+}
+
+/// Clients to serve at once under the open-file limit `soft_limit`: up to
+/// [`MAX_UAPI_CLIENTS`], leaving [`RESERVED_FDS`] for the process itself and
+/// clamping at `>= 1` even under a tiny `RLIMIT_NOFILE`.
+fn uapi_client_limit(soft_limit: u64) -> usize {
+    let available = soft_limit.saturating_sub(RESERVED_FDS);
+    usize::try_from(available)
+        .unwrap_or(usize::MAX)
+        .clamp(1, MAX_UAPI_CLIENTS)
+}
+
+/// The process's open-file limit (`RLIMIT_NOFILE`).
+fn open_file_limit() -> io::Result<libc::rlimit> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `getrlimit` writes into a valid `rlimit`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(limit)
+}
+
+/// Raises the soft open-file limit to the hard one, as every Go program does
+/// at startup (`syscall/rlimit.go`): a soft limit of 1024 would otherwise hold
+/// the UAPI clients below what Go serves. Failures are ignored, as in Go.
+pub fn raise_open_file_limit() {
+    if let Ok(mut limit) = open_file_limit() {
+        if limit.rlim_cur < limit.rlim_max {
+            limit.rlim_cur = limit.rlim_max;
+            // SAFETY: `setrlimit` reads a valid `rlimit`.
+            unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+        }
+    }
+}
+
+/// `(st_dev, st_ino)` of `path` itself (`lstat`).
+fn file_identity(path: &Path) -> io::Result<(u64, u64)> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+/// Reads and discards everything pending on the non-blocking `fd`.
+fn drain_fd(fd: RawFd) {
+    let mut buffer = [0u8; 4096];
+    // SAFETY: `fd` is an open non-blocking descriptor; `buffer` is valid.
+    while unsafe { libc::read(fd, buffer.as_mut_ptr() as *mut libc::c_void, buffer.len()) } > 0 {}
+}
+
+impl UapiListener {
+    /// The UAPI socket path for `iface` under `dir` (`sockPath`, `uapi_unix.go:31`).
+    pub fn socket_path(iface: &str, dir: &Path) -> PathBuf {
+        dir.join(format!("{iface}.sock"))
+    }
+
+    /// Wraps an already-listening UAPI socket fd (T1.14 `WG_UAPI_FD`, fd 4 after
+    /// re-exec), analogous to Go's `UAPIListen(name, file)` wrapping
+    /// `net.FileListener`. No `bind`/`listen` is performed, but the fd is set
+    /// non-blocking exactly like `net.FileListener`/`syscall.SetNonblock`; the
+    /// run loop's `accept_uapi_clients` depends on `EAGAIN` to stop draining.
+    /// The path is remembered so `Drop` unlinks it, matching
+    /// `SetUnlinkOnClose(true)`.
+    pub fn from_fd(fd: RawFd, path: PathBuf) -> io::Result<UapiListener> {
+        set_nonblocking(fd)?;
+        Ok(UapiListener::new(fd, path))
+    }
+
+    /// Binds `<dir>/<iface>.sock`, creating `dir` with mode 0755 and the socket
+    /// with mode 0700 (via `umask 077`), cleaning up a stale socket on
+    /// `EADDRINUSE` exactly like `uapi_unix.go`.
+    pub fn bind(iface: &str, dir: &Path) -> io::Result<UapiListener> {
+        if iface.is_empty() || iface.contains('/') || iface.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid interface name",
+            ));
+        }
+        std::fs::create_dir_all(dir)?;
+        let path = UapiListener::socket_path(iface, dir);
+        let path_bytes = path.as_os_str().as_bytes();
+        if path_bytes.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "socket path contains NUL byte",
+            ));
+        }
+        if path_bytes.len() >= 108 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "socket path too long",
+            ));
+        }
+
+        let _umask = UmaskGuard::push(0o077);
+        // SAFETY: plain syscall creating a non-blocking close-on-exec Unix stream socket.
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let addr = sockaddr_un(&path);
+        let mut result = bind_unix(fd, &addr).and_then(|()| listen_unix(fd));
+        if let Err(err) = result.as_ref() {
+            if err.raw_os_error() == Some(libc::EADDRINUSE) {
+                // A live listener answers `connect`; otherwise the path is stale.
+                if probe_unix(&path).is_ok() {
+                    result = Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        "unix socket in use",
+                    ));
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                    result = bind_unix(fd, &addr).and_then(|()| listen_unix(fd));
+                }
+            }
+        }
+        drop(_umask);
+
+        match result {
+            Ok(()) => Ok(UapiListener::new(fd, path)),
+            Err(err) => {
+                // SAFETY: `fd` was opened in this function and is not stored anywhere.
+                unsafe { libc::close(fd) };
+                Err(err)
+            }
+        }
+    }
+
+    /// The listening fd (for epoll).
+    pub fn fd(&self) -> RawFd {
+        self.fd
+    }
+
+    /// The bound socket path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn new(fd: RawFd, path: PathBuf) -> UapiListener {
+        let soft_limit = open_file_limit().map_or(u64::MAX, |limit| limit.rlim_cur);
+        UapiListener {
+            fd,
+            path,
+            max_clients: uapi_client_limit(soft_limit),
+            watch: None,
+        }
+    }
+
+    /// Watches the socket file so that the run loop can close the device once
+    /// it is deleted, as `UAPIListen` does (`ipc/uapi_linux.go:75-113`), with
+    /// Go's mask `IN_ATTRIB | IN_DELETE | IN_DELETE_SELF`. Unlinking a socket
+    /// that is still bound raises `IN_ATTRIB` (its link count drops); the inode
+    /// itself lives on until the listener is closed.
+    ///
+    /// Fails with `NotFound` when the file is gone already.
+    pub fn watch_socket(&mut self) -> io::Result<()> {
+        let path = CString::new(self.path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in socket path"))?;
+        // SAFETY: plain syscall.
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mask = libc::IN_ATTRIB | libc::IN_DELETE | libc::IN_DELETE_SELF;
+        // The identity is read once the watch is in place, as Go `Lstat`s
+        // after adding it, so a deletion in between cannot go unnoticed.
+        // SAFETY: `fd` is an inotify descriptor; `path` is NUL-terminated.
+        let file = if unsafe { libc::inotify_add_watch(fd, path.as_ptr(), mask) } < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            file_identity(&self.path)
+        };
+        match file {
+            Ok(file) => {
+                if let Some(old) = self.watch.replace(SocketWatch { fd, file }) {
+                    // SAFETY: the replaced watch owned its descriptor.
+                    unsafe { libc::close(old.fd) };
+                }
+                Ok(())
+            }
+            Err(err) => {
+                // SAFETY: `fd` is ours and not stored anywhere.
+                unsafe { libc::close(fd) };
+                Err(err)
+            }
+        }
+    }
+
+    /// The watch's inotify descriptor (for epoll), if there is a watch.
+    pub fn watch_fd(&self) -> Option<RawFd> {
+        self.watch.as_ref().map(|watch| watch.fd)
+    }
+
+    /// Consumes the watch's pending events and tells whether the socket file
+    /// is gone: deleted, or replaced by another file at the same path. An
+    /// attribute change (`chmod`, `touch`) leaves it in place. Go stops at the
+    /// first event of any kind: its watcher reads the inotify descriptor into
+    /// a zero-length buffer, which fails with `EINVAL` once an event is queued.
+    pub fn socket_removed(&self) -> bool {
+        let Some(watch) = self.watch.as_ref() else {
+            return false;
+        };
+        drain_fd(watch.fd);
+        match file_identity(&self.path) {
+            Ok(file) => file != watch.file,
+            Err(err) => matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)),
+        }
+    }
+
+    /// Accepts one client, returning a non-blocking connection.
+    pub fn accept(&self) -> io::Result<UapiConn> {
+        // SAFETY: `fd` is a listening socket; null address output is allowed.
+        let fd = unsafe {
+            libc::accept4(
+                self.fd,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(UapiConn::new(fd))
+        }
+    }
+}
+
+impl Drop for UapiListener {
+    fn drop(&mut self) {
+        // SAFETY: `fd` is owned by this listener.
+        unsafe { libc::close(self.fd) };
+        // Unlinked like Go's `SetUnlinkOnClose(true)`, but with a watch only
+        // while the path still names our socket: a file put there after ours
+        // was deleted belongs to someone else.
+        if let Some(watch) = self.watch.take() {
+            // SAFETY: the watch owns its descriptor.
+            unsafe { libc::close(watch.fd) };
+            if file_identity(&self.path).ok() != Some(watch.file) {
+                return;
+            }
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// One accepted UAPI client. Buffers partial requests and pending responses so
+/// the loop never blocks on it.
+pub struct UapiConn {
+    fd: RawFd,
+    in_buf: Vec<u8>,
+    /// Start offset of unparsed bytes in `in_buf` so pipelined requests do
+    /// not trigger O(N^2) `Vec::drain` shifts.
+    in_pos: usize,
+    out_buf: Vec<u8>,
+    /// Start offset of unsent bytes in `out_buf`.
+    out_pos: usize,
+    /// How far into `in_buf` the end of the first line has been searched for
+    /// (the bytes before it hold no `\n`), so that a line arriving over many
+    /// reads is scanned once rather than once per read.
+    line_scanned: usize,
+    /// How far into `in_buf` the end of a pending `set` body has been searched
+    /// for, so that a large body arriving over many reads is scanned once
+    /// rather than once per read.
+    scanned: usize,
+    /// Last `parse_requests` call stopped at `MAX_UAPI_REQUESTS_PER_WAKE`.
+    parsed_capped: bool,
+    /// Peer closed its write side; drain responses then close.
+    read_closed: bool,
+    /// No response for a malformed operation; close after flushing.
+    close_on_drain: bool,
+    closed: bool,
+    /// Bytes the request searches have looked at (a test pins it to linear).
+    #[cfg(test)]
+    examined: usize,
+}
+
+impl UapiConn {
+    fn new(fd: RawFd) -> UapiConn {
+        UapiConn {
+            fd,
+            in_buf: Vec::new(),
+            in_pos: 0,
+            out_buf: Vec::new(),
+            out_pos: 0,
+            line_scanned: 0,
+            scanned: 0,
+            parsed_capped: false,
+            read_closed: false,
+            close_on_drain: false,
+            closed: false,
+            #[cfg(test)]
+            examined: 0,
+        }
+    }
+
+    /// The client fd (for epoll).
+    pub fn fd(&self) -> RawFd {
+        self.fd
+    }
+
+    /// Whether the connection is finished and should be reaped.
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Whether a response is still pending (EPOLLOUT interest).
+    pub fn has_pending_output(&self) -> bool {
+        self.out_pos < self.out_buf.len()
+    }
+
+    /// Whether parsing stopped at the per-wake request cap with buffered bytes remaining.
+    fn has_unparsed_requests(&self) -> bool {
+        !self.closed
+            && !self.close_on_drain
+            && self.parsed_capped
+            && self.in_pos < self.in_buf.len()
+    }
+
+    fn compact_in_buf(&mut self) {
+        if self.in_pos == 0 {
+            return;
+        }
+        let remaining = self.in_buf.len() - self.in_pos;
+        if remaining == 0 {
+            self.in_buf = Vec::new();
+            self.in_pos = 0;
+            self.line_scanned = 0;
+            self.scanned = 0;
+            return;
+        }
+        self.in_buf.copy_within(self.in_pos.., 0);
+        self.in_buf.truncate(remaining);
+        self.line_scanned = self.line_scanned.saturating_sub(self.in_pos);
+        self.scanned = self.scanned.saturating_sub(self.in_pos);
+        self.in_pos = 0;
+    }
+
+    fn compact_out_buf(&mut self) {
+        if self.out_pos == 0 {
+            return;
+        }
+        let remaining = self.out_buf.len() - self.out_pos;
+        if remaining == 0 {
+            self.out_buf = Vec::new();
+            self.out_pos = 0;
+            return;
+        }
+        self.out_buf.copy_within(self.out_pos.., 0);
+        self.out_buf.truncate(remaining);
+        self.out_pos = 0;
+    }
+
+    /// Reads up to [`MAX_UAPI_READ_PER_WAKE`] available bytes without blocking.
+    fn read_available(&mut self) {
+        if self.closed || self.close_on_drain || self.read_closed {
+            return;
+        }
+        if self.in_pos >= self.in_buf.len() / 2 && self.in_pos > 4096 {
+            self.compact_in_buf();
+        }
+        let mut read_this_wake = 0usize;
+        let mut buffer = [0u8; 4096];
+        while read_this_wake < MAX_UAPI_READ_PER_WAKE {
+            let chunk_len = buffer.len().min(MAX_UAPI_READ_PER_WAKE - read_this_wake);
+            // SAFETY: `fd` is an open non-blocking stream socket; `buffer[..chunk_len]` is valid.
+            let n =
+                unsafe { libc::read(self.fd, buffer.as_mut_ptr() as *mut libc::c_void, chunk_len) };
+            if n > 0 {
+                let n = n as usize;
+                let live = self.in_buf.len() - self.in_pos;
+                if live.saturating_add(n) > MAX_UAPI_REQUEST {
+                    self.closed = true;
+                    return;
+                }
+                if self.in_buf.len() + n > MAX_UAPI_REQUEST {
+                    self.compact_in_buf();
+                }
+                self.in_buf.extend_from_slice(&buffer[..n]);
+                read_this_wake += n;
+                continue;
+            }
+            if n == 0 {
+                self.read_closed = true;
+                return;
+            }
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EAGAIN) => return,
+                Some(libc::EINTR) => continue,
+                _ => {
+                    self.closed = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The first `\n` in the input buffer at or after `from`.
+    fn find_newline(&mut self, from: usize) -> Option<usize> {
+        let found = self
+            .in_buf
+            .get(from..)?
+            .iter()
+            .position(|&byte| byte == b'\n');
+        #[cfg(test)]
+        {
+            self.examined += found.map_or(self.in_buf.len() - from, |index| index + 1);
+        }
+        found.map(|index| from + index)
+    }
+
+    /// Extracts up to [`MAX_UAPI_REQUESTS_PER_WAKE`] complete requests from the input buffer.
+    fn parse_requests(&mut self) -> Vec<UapiRequest> {
+        self.parsed_capped = false;
+        if self.closed || self.close_on_drain {
+            return Vec::new();
+        }
+        let mut requests = Vec::new();
+        loop {
+            if requests.len() >= MAX_UAPI_REQUESTS_PER_WAKE {
+                self.parsed_capped = true;
+                break;
+            }
+            let start = self.in_pos;
+            // The first line, searched from where the last read left off.
+            let search_from = self.line_scanned.max(start);
+            let Some(newline) = self.find_newline(search_from) else {
+                self.line_scanned = self.in_buf.len();
+                break;
+            };
+            self.line_scanned = newline;
+            let header = &self.in_buf[start..newline];
+
+            if header == b"set=1" {
+                // The body ends at its first empty line: the first "\n\n"
+                // from the header's own newline on.
+                let from = self.scanned.max(newline);
+                let end = find_double_newline(&self.in_buf, from);
+                #[cfg(test)]
+                {
+                    self.examined += end.unwrap_or(self.in_buf.len()) - from;
+                }
+                match end {
+                    Some(end) => {
+                        let body = if start == 0 && end == self.in_buf.len() {
+                            // Single request spanning the whole buffer: take without cloning.
+                            let mut body = std::mem::take(&mut self.in_buf);
+                            body.drain(..newline + 1);
+                            self.in_pos = 0;
+                            self.line_scanned = 0;
+                            self.scanned = 0;
+                            String::from_utf8(body).unwrap_or_else(|err| {
+                                String::from_utf8_lossy(err.as_bytes()).into_owned()
+                            })
+                        } else {
+                            let body = String::from_utf8_lossy(&self.in_buf[newline + 1..end])
+                                .into_owned();
+                            self.in_pos = end;
+                            self.line_scanned = end;
+                            self.scanned = end;
+                            body
+                        };
+                        requests.push(UapiRequest::Set(body));
+                    }
+                    None => {
+                        // The last byte may be the first half of the "\n\n".
+                        self.scanned = self.in_buf.len() - 1;
+                        break;
+                    }
+                }
+            } else if header == b"get=1" {
+                if self.in_buf.len() < newline + 2 {
+                    break;
+                }
+                let next = self.in_buf[newline + 1];
+                self.in_pos = newline + 2;
+                self.line_scanned = self.in_pos;
+                self.scanned = self.in_pos;
+                if next != b'\n' {
+                    // `IpcHandle` reports a trailing byte as EINVAL and keeps
+                    // the connection open (`uapi.go:757-768`).
+                    requests.push(UapiRequest::InvalidGetTrailing(next));
+                } else {
+                    requests.push(UapiRequest::Get);
+                }
+            } else {
+                // Unknown operation: Go logs it and closes without a response
+                // (`uapi.go:770-772`).
+                let operation = String::from_utf8_lossy(header).into_owned();
+                requests.push(UapiRequest::InvalidOperation(operation));
+                self.close_on_drain = true;
+                self.in_buf = Vec::new();
+                self.in_pos = 0;
+                self.line_scanned = 0;
+                self.scanned = 0;
+                break;
+            }
+        }
+        if self.in_pos >= self.in_buf.len() {
+            // An idle connection holds no buffer.
+            self.in_buf = Vec::new();
+            self.in_pos = 0;
+            self.line_scanned = 0;
+            self.scanned = 0;
+        } else if self.in_pos >= self.in_buf.len() / 2 && self.in_pos > 4096 {
+            self.compact_in_buf();
+        }
+        requests
+    }
+
+    /// Queues response bytes, closing the connection if the buffer would exceed [`MAX_UAPI_REQUEST`].
+    fn push_response(&mut self, bytes: &[u8]) {
+        let pending = self.out_buf.len() - self.out_pos;
+        if pending
+            .checked_add(bytes.len())
+            .is_none_or(|total| total > MAX_UAPI_REQUEST)
+        {
+            self.closed = true;
+            self.out_buf = Vec::new();
+            self.out_pos = 0;
+            return;
+        }
+        if self.out_buf.len() + bytes.len() > MAX_UAPI_REQUEST {
+            self.compact_out_buf();
+        }
+        self.out_buf.extend_from_slice(bytes);
+    }
+
+    /// Writes as much of `out_buf` as the socket accepts, without blocking.
+    fn flush(&mut self) {
+        if self.closed {
+            self.out_buf = Vec::new();
+            self.out_pos = 0;
+            return;
+        }
+        while self.out_pos < self.out_buf.len() {
+            let remaining = &self.out_buf[self.out_pos..];
+            // SAFETY: `fd` is an open non-blocking stream socket; `remaining` is valid.
+            let n = unsafe {
+                libc::write(
+                    self.fd,
+                    remaining.as_ptr() as *const libc::c_void,
+                    remaining.len(),
+                )
+            };
+            if n > 0 {
+                self.out_pos += n as usize;
+                continue;
+            }
+            if n == 0 {
+                break;
+            }
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EAGAIN) => break,
+                Some(libc::EINTR) => continue,
+                _ => {
+                    self.closed = true;
+                    self.out_buf = Vec::new();
+                    self.out_pos = 0;
+                    return;
+                }
+            }
+        }
+        if self.out_pos >= self.out_buf.len() {
+            // An idle connection holds no buffer, not even after a large `get`.
+            self.out_buf = Vec::new();
+            self.out_pos = 0;
+            if self.close_on_drain || (self.read_closed && !self.has_unparsed_requests()) {
+                self.closed = true;
+            }
+        } else if self.out_pos >= self.out_buf.len() / 2 && self.out_pos > 4096 {
+            self.compact_out_buf();
+        }
+    }
+}
+
+impl Drop for UapiConn {
+    fn drop(&mut self) {
+        // SAFETY: `fd` is owned by this connection.
+        unsafe { libc::close(self.fd) };
+    }
+}
+
+/// One parsed UAPI operation.
+enum UapiRequest {
+    Set(String),
+    Get,
+    /// A `get` followed by this byte instead of its blank line.
+    InvalidGetTrailing(u8),
+    /// An operation line other than `get=1` or `set=1`, without its newline.
+    InvalidOperation(String),
+}
+
+/// The end (exclusive) of the first `"\n\n"` in `buf` at or after `from`, or
+/// `None` if there is none yet.
+fn find_double_newline(buf: &[u8], from: usize) -> Option<usize> {
+    buf.get(from..)?
+        .windows(2)
+        .position(|pair| pair == b"\n\n")
+        .map(|index| from + index + 2)
+}
+
+/// A byte as Go's `%q` prints it (`fmt` hands the byte's code point to
+/// `strconv.QuoteRune`): a single-quoted literal with Go's escapes, such as
+/// `'x'`, `'\n'`, `'\x00'` or `''`.
+fn go_quote_byte(byte: u8) -> String {
+    let escaped = match byte {
+        0x07 => "\\a".to_string(),
+        0x08 => "\\b".to_string(),
+        0x0c => "\\f".to_string(),
+        b'\n' => "\\n".to_string(),
+        b'\r' => "\\r".to_string(),
+        b'\t' => "\\t".to_string(),
+        0x0b => "\\v".to_string(),
+        b'\\' => "\\\\".to_string(),
+        b'\'' => "\\'".to_string(),
+        0x20..=0x7e => char::from(byte).to_string(),
+        0x00..=0x1f | 0x7f => format!("\\x{byte:02x}"),
+        // Go does not count U+0080-U+00A0 or the soft hyphen as printable.
+        0x80..=0xa0 | 0xad => format!("\\u{byte:04x}"),
+        _ => char::from(byte).to_string(),
+    };
+    format!("'{escaped}'")
+}
+
+/// Builds a `sockaddr_un` for `path`.
+fn sockaddr_un(path: &Path) -> libc::sockaddr_un {
+    // SAFETY: a zeroed `sockaddr_un` is a valid all-zero address.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (slot, byte) in addr
+        .sun_path
+        .iter_mut()
+        .zip(path.as_os_str().as_bytes().iter())
+    {
+        *slot = *byte as libc::c_char;
+    }
+    addr
+}
+
+fn bind_unix(fd: RawFd, addr: &libc::sockaddr_un) -> io::Result<()> {
+    // SAFETY: `fd` is an open socket; `addr` is a valid sockaddr_un.
+    let rc = unsafe {
+        libc::bind(
+            fd,
+            addr as *const _ as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn listen_unix(fd: RawFd) -> io::Result<()> {
+    // SAFETY: `fd` is a bound socket.
+    let rc = unsafe { libc::listen(fd, 128) };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Sets `O_NONBLOCK` on `fd` (Go `syscall.SetNonblock`).
+fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    // SAFETY: `fcntl` on an open fd.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if flags & libc::O_NONBLOCK != 0 {
+        return Ok(());
+    }
+    // SAFETY: `fcntl` on an open fd.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Whether an existing socket at `path` accepts connections (i.e. is live).
+fn probe_unix(path: &Path) -> io::Result<()> {
+    let path_bytes = path.as_os_str().as_bytes();
+    if path_bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains NUL byte",
+        ));
+    }
+    if path_bytes.len() >= 108 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "path too long"));
+    }
+    // SAFETY: plain syscall creating a non-blocking close-on-exec Unix stream socket.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let addr = sockaddr_un(path);
+    let result = loop {
+        // SAFETY: `fd` is an open Unix socket; `addr` is a valid `sockaddr_un`.
+        let rc = unsafe {
+            libc::connect(
+                fd,
+                &addr as *const _ as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            )
+        };
+        if rc == 0 {
+            break Ok(());
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EINPROGRESS | libc::EAGAIN) => break Ok(()),
+            _ => break Err(err),
+        }
+    };
+    // SAFETY: `fd` is owned by `probe_unix` and is closed before returning.
+    unsafe { libc::close(fd) };
+    result
+}
+
+impl Device {
+    /// Binds the UAPI UDS for `iface` under `dir` and remembers it for the run
+    /// loop. A previously bound listener is replaced (and unlinked).
+    pub fn bind_uapi(&mut self, iface: &str, dir: &Path) -> io::Result<()> {
+        self.uapi_accept_paused = false;
+        self.uapi_listener = Some(UapiListener::bind(iface, dir)?);
+        Ok(())
+    }
+
+    /// Installs an already-constructed UAPI listener (T1.14): either a freshly
+    /// bound socket or one wrapping `WG_UAPI_FD` ([`UapiListener::from_fd`]).
+    /// The run loop owns and services it; [`Device::close`] releases it.
+    pub fn set_uapi_listener(&mut self, listener: UapiListener) {
+        self.uapi_accept_paused = false;
+        self.uapi_listener = Some(listener);
+    }
+
+    /// Accepts pending UAPI clients (called by the run loop when the listener
+    /// is readable).
+    ///
+    /// The backlog is always drained: connections beyond the listener's client
+    /// limit ([`uapi_client_limit`]) are accepted and immediately closed,
+    /// otherwise a full client table would leave the level-triggered listener
+    /// permanently readable and spin the loop. Work per call is bounded by
+    /// [`MAX_UAPI_ACCEPTS_PER_LOOP`]; the loop re-enters while the listener is
+    /// still readable.
+    pub fn accept_uapi_clients(&mut self) {
+        for _ in 0..MAX_UAPI_ACCEPTS_PER_LOOP {
+            let (result, max_clients, listener_fd) = match self.uapi_listener.as_ref() {
+                Some(listener) => (listener.accept(), listener.max_clients, listener.fd()),
+                None => return,
+            };
+            match result {
+                Ok(conn) => {
+                    if self.uapi_clients.len() >= max_clients {
+                        // Drop (closes the fd) without servicing; `Drop` on
+                        // `UapiConn` reaps it.
+                        drop(conn);
+                    } else {
+                        if self.poll_fd() >= 0 {
+                            crate::device::run::epoll_add_ignore(self.poll_fd(), conn.fd());
+                        }
+                        self.uapi_clients.insert(conn.fd(), conn);
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
+                    self.logger()
+                        .errorf(format_args!("UAPI accept failed: {err}"));
+                    if self.poll_fd() >= 0 && !self.uapi_clients.is_empty() {
+                        // Pause listener EPOLLIN until an active client closes so
+                        // level-triggered epoll does not spin on EMFILE/ENFILE.
+                        self.uapi_accept_paused = true;
+                        crate::device::run::epoll_mod_ignore(self.poll_fd(), listener_fd, 0);
+                    }
+                    return;
+                }
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// Whether the UAPI socket file is gone ([`UapiListener::socket_removed`];
+    /// called by the run loop when the socket watch is readable). Nothing can
+    /// reach the device then, so the loop closes it, as Go ends the daemon
+    /// (`ipc/uapi_linux.go:75-113`, `main.go:238-259`).
+    pub fn uapi_socket_removed(&self) -> bool {
+        self.uapi_listener
+            .as_ref()
+            .is_some_and(UapiListener::socket_removed)
+    }
+
+    /// `IpcHandle`'s answer to a failed operation, which it logs first
+    /// (`uapi.go:776-786`): a `set` is logged a second time here, after
+    /// [`Device::ipc_set`], as Go logs it twice.
+    fn ipc_error_response(&self, err: &IpcError) -> Vec<u8> {
+        self.logger().errorf(format_args!("{err}"));
+        format!("errno={}\n\n", err.code()).into_bytes()
+    }
+
+    /// Reads and services one client connection (called by the run loop when
+    /// the client fd is readable or writable).
+    pub fn service_uapi_client(&mut self, fd: RawFd) {
+        let Some(mut conn) = self.uapi_clients.remove(&fd) else {
+            return;
+        };
+        conn.read_available();
+        if conn.is_closed() {
+            self.reap_uapi_client(fd);
+            return;
+        }
+
+        for request in conn.parse_requests() {
+            let response = match request {
+                UapiRequest::Set(body) => match self.ipc_set(&body) {
+                    Ok(()) => b"errno=0\n\n".to_vec(),
+                    Err(err) => self.ipc_error_response(&err),
+                },
+                UapiRequest::Get => match self.ipc_get() {
+                    Ok(text) => {
+                        let mut response = text.into_bytes();
+                        response.extend_from_slice(b"errno=0\n\n");
+                        response
+                    }
+                    Err(err) => self.ipc_error_response(&err),
+                },
+                UapiRequest::InvalidGetTrailing(byte) => {
+                    let err = IpcError::invalid(format!(
+                        "trailing character in UAPI get: {}",
+                        go_quote_byte(byte)
+                    ));
+                    self.ipc_error_response(&err)
+                }
+                UapiRequest::InvalidOperation(operation) => {
+                    self.logger()
+                        .errorf(format_args!("invalid UAPI operation: {operation}"));
+                    continue;
+                }
+            };
+            conn.push_response(&response);
+            if conn.is_closed() {
+                break;
+            }
+        }
+
+        if !conn.is_closed() {
+            conn.flush();
+        }
+        if conn.is_closed() {
+            self.reap_uapi_client(fd);
+            return;
+        }
+
+        let poll_fd = self.poll_fd();
+        if poll_fd >= 0 {
+            let mut events = if conn.has_pending_output() {
+                libc::EPOLLOUT as u32
+            } else {
+                0
+            };
+            if !conn.read_closed && !conn.close_on_drain {
+                events |= libc::EPOLLIN as u32;
+            }
+            crate::device::run::epoll_mod_ignore(poll_fd, fd, events);
+        }
+        if conn.has_unparsed_requests() && !self.uapi_pending.contains(&fd) {
+            self.uapi_pending.push_back(fd);
+        }
+        self.uapi_clients.insert(fd, conn);
+    }
+
+    /// Services one pending batch for any UAPI clients that stopped at the
+    /// per-wake request cap in a previous iteration.
+    pub(crate) fn service_pending_uapi(&mut self) {
+        let count = self.uapi_pending.len();
+        for _ in 0..count {
+            if self.is_closed() {
+                break;
+            }
+            let Some(fd) = self.uapi_pending.pop_front() else {
+                break;
+            };
+            if self.uapi_clients.contains_key(&fd) {
+                self.service_uapi_client(fd);
+            }
+        }
+    }
+
+    fn reap_uapi_client(&mut self, fd: RawFd) {
+        self.uapi_pending.retain(|&queued| queued != fd);
+        let poll_fd = self.poll_fd();
+        if poll_fd >= 0 {
+            crate::device::run::epoll_del_ignore(poll_fd, fd);
+        }
+        if self.uapi_accept_paused {
+            self.uapi_accept_paused = false;
+            if poll_fd >= 0 {
+                if let Some(listener) = self.uapi_listener.as_ref() {
+                    crate::device::run::epoll_mod_ignore(
+                        poll_fd,
+                        listener.fd(),
+                        libc::EPOLLIN as u32,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Releases the UAPI listener and every client connection. Called from
+    /// [`Device::close`].
+    pub(crate) fn close_uapi(&mut self) {
+        let poll_fd = self.poll_fd();
+        if poll_fd >= 0 {
+            if let Some(listener) = self.uapi_listener.as_ref() {
+                crate::device::run::epoll_del_ignore(poll_fd, listener.fd());
+                if let Some(watch_fd) = listener.watch_fd() {
+                    crate::device::run::epoll_del_ignore(poll_fd, watch_fd);
+                }
+            }
+            for conn in self.uapi_clients.values() {
+                crate::device::run::epoll_del_ignore(poll_fd, conn.fd());
+            }
+        }
+        self.uapi_pending.clear();
+        self.uapi_accept_paused = false;
+        self.uapi_clients.clear();
+        self.uapi_listener = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::device::device::{log_capture, LogLevel, Logger};
+    use crate::device::peer::PeerName;
+    use crate::device::queue::{Event, EventSender};
+
+    const PRIVATE_HEX: &str = "a0b1c2d3e4f5061728394a5b6c7d8e9f00112233445566778899aabbccddee5f";
+    const PUBLIC_HEX: &str = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
+    const PSK_HEX: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+    const HEADER_KEY_HEX: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    fn device() -> Device {
+        Device::new(None, None, Logger::new())
+    }
+
+    /// A UAPI `set` body: `key=value` lines followed by the terminating blank
+    /// line (the `set=1` header is added by the socket client).
+    fn body(lines: &[&str]) -> String {
+        let mut text = String::new();
+        for line in lines {
+            text.push_str(line);
+            text.push('\n');
+        }
+        text.push('\n');
+        text
+    }
+
+    fn config(lines: &[&str]) -> String {
+        let mut text = String::from("set=1\n");
+        text.push_str(&body(lines));
+        text
+    }
+
+    fn public_key(byte: u8) -> PublicKey {
+        PublicKey::from_bytes([byte; 32])
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("awg-ipc-{}-{}-{}", tag, std::process::id(), unique))
+    }
+
+    #[test]
+    fn fresh_device_get_matches_go() {
+        let expected = "h1=1\nh2=2\nh3=3\nh4=4\nrandom_trailers=0\ndisable_cookies=0\n";
+        assert_eq!(device().ipc_get().unwrap(), expected);
+    }
+
+    #[test]
+    fn golden_full_config_set_then_get() {
+        let mut device = device();
+
+        let lines = [
+            &format!("private_key={PRIVATE_HEX}"),
+            "listen_port=51820",
+            "fwmark=1234",
+            "replace_peers=true",
+            "jc=5",
+            "jmin=500",
+            "jmax=1000",
+            "s1=15",
+            "s2=18",
+            "s3=20",
+            "s4=25",
+            "h1=123456-123500",
+            "h2=67543-67550",
+            "h3=123123-123200",
+            "h4=32345-32350",
+            "i1=<b 0xf6ab3267fa><r 10>",
+            "i2=<t>",
+            "i3=<d>",
+            "i4=<ds>",
+            "i5=<b 0x0102><dz 2>",
+            &format!("header_protection_key={HEADER_KEY_HEX}"),
+            "content_padding_addition=10-20",
+            "rekey_after_time=100-200",
+            "rekey_timeout=5-10",
+            "reject_after_time=180-200",
+            "keepalive_timeout=10-15",
+            "max_handshake_attempts=18",
+            "random_trailers=true",
+            "disable_cookies=true",
+            &format!("public_key={PUBLIC_HEX}"),
+            &format!("preshared_key={PSK_HEX}"),
+            "endpoint=192.0.2.1:51820",
+            "persistent_keepalive_interval=25",
+            "allowed_ip=10.11.0.0/16",
+            "allowed_ip=10.11.12.0/24",
+        ];
+        let lines: Vec<&str> = lines.to_vec();
+        device.ipc_set(&body(&lines)).unwrap();
+
+        let expected = format!(
+            "private_key={PRIVATE_HEX}\n\
+             listen_port=51820\n\
+             fwmark=1234\n\
+             jc=5\n\
+             jmin=500\n\
+             jmax=1000\n\
+             s1=15\n\
+             s2=18\n\
+             s3=20\n\
+             s4=25\n\
+             h1=123456-123500\n\
+             h2=67543-67550\n\
+             h3=123123-123200\n\
+             h4=32345-32350\n\
+             i1=<b 0xf6ab3267fa><r 10>\n\
+             i2=<t>\n\
+             i3=<d>\n\
+             i4=<ds>\n\
+             i5=<b 0x0102><dz 2>\n\
+             header_protection_key={HEADER_KEY_HEX}\n\
+             content_padding_addition=10-20\n\
+             rekey_after_time=100-200\n\
+             rekey_timeout=5-10\n\
+             reject_after_time=180-200\n\
+             keepalive_timeout=10-15\n\
+             max_handshake_attempts=18\n\
+             random_trailers=1\n\
+             disable_cookies=1\n\
+             public_key={PUBLIC_HEX}\n\
+             preshared_key={PSK_HEX}\n\
+             protocol_version=1\n\
+             endpoint=192.0.2.1:51820\n\
+             last_handshake_time_sec=0\n\
+             last_handshake_time_nsec=0\n\
+             tx_bytes=0\n\
+             rx_bytes=0\n\
+             persistent_keepalive_interval=25\n\
+             allowed_ip=10.11.0.0/16\n\
+             allowed_ip=10.11.12.0/24\n"
+        );
+        assert_eq!(device.ipc_get().unwrap(), expected);
+    }
+
+    #[test]
+    fn rejects_bad_private_key_hex() {
+        let mut device = device();
+        let err = device.ipc_set(&body(&["private_key=not-hex"])).unwrap_err();
+        assert_eq!(err.code(), IpcError::INVALID);
+    }
+
+    #[test]
+    fn rejects_bad_listen_port_and_fwmark() {
+        let mut device = device();
+        assert_eq!(
+            device
+                .ipc_set(&body(&["listen_port=70000"]))
+                .unwrap_err()
+                .code(),
+            IpcError::INVALID
+        );
+        assert_eq!(
+            device
+                .ipc_set(&body(&["listen_port=abc"]))
+                .unwrap_err()
+                .code(),
+            IpcError::INVALID
+        );
+        assert_eq!(
+            device
+                .ipc_set(&body(&["fwmark=4294967296"]))
+                .unwrap_err()
+                .code(),
+            IpcError::INVALID
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_device_key() {
+        let mut device = device();
+        assert_eq!(
+            device.ipc_set(&body(&["bogus=1"])).unwrap_err().code(),
+            IpcError::INVALID
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_peer_key() {
+        let mut device = device();
+        let err = device
+            .ipc_set(&body(&[&format!("public_key={PUBLIC_HEX}"), "bogus=1"]))
+            .unwrap_err();
+        assert_eq!(err.code(), IpcError::INVALID);
+    }
+
+    #[test]
+    fn rejects_boolean_and_protocol_values_other_than_expected() {
+        let mut device = device();
+        for line in [
+            "replace_peers=false",
+            "update_only=false",
+            "remove=false",
+            "replace_allowed_ips=false",
+            "protocol_version=2",
+            "random_trailers=maybe",
+            "disable_cookies=maybe",
+        ] {
+            // Skip peer-only keys unless we open a peer block first.
+            let text = if matches!(
+                line,
+                "update_only=false"
+                    | "remove=false"
+                    | "replace_allowed_ips=false"
+                    | "protocol_version=2"
+            ) {
+                body(&[&format!("public_key={PUBLIC_HEX}"), line])
+            } else {
+                body(&[line])
+            };
+            assert_eq!(
+                device.ipc_set(&text).unwrap_err().code(),
+                IpcError::INVALID,
+                "line {line} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_line_without_equals() {
+        let mut device = device();
+        assert_eq!(
+            device.ipc_set(&body(&["garbage-line"])).unwrap_err().code(),
+            IpcError::PROTOCOL
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_endpoint() {
+        let mut device = device();
+        let err = device
+            .ipc_set(&body(&[
+                &format!("public_key={PUBLIC_HEX}"),
+                "endpoint=not-an-address",
+            ]))
+            .unwrap_err();
+        assert_eq!(err.code(), IpcError::INVALID);
+    }
+
+    #[test]
+    fn allowed_ip_removal_only_removes_exact_prefix() {
+        let mut device = device();
+        device
+            .ipc_set(&body(&[
+                &format!("public_key={PUBLIC_HEX}"),
+                "allowed_ip=10.0.0.0/8",
+                "allowed_ip=10.1.0.0/16",
+            ]))
+            .unwrap();
+        device
+            .ipc_set(&body(&[
+                &format!("public_key={PUBLIC_HEX}"),
+                "allowed_ip=-10.0.0.0/8",
+            ]))
+            .unwrap();
+
+        let text = device.ipc_get().unwrap();
+        assert!(text.contains("allowed_ip=10.1.0.0/16\n"));
+        assert!(!text.contains("allowed_ip=10.0.0.0/8\n"));
+    }
+
+    #[test]
+    fn update_only_on_new_peer_is_a_noop() {
+        let mut device = device();
+        let key = public_key(7);
+        device
+            .ipc_set(&body(&[
+                &format!("public_key={}", key.to_hex()),
+                "update_only=true",
+                "endpoint=1.2.3.4:5",
+            ]))
+            .unwrap();
+        assert!(device.lookup_peer(&key).is_none());
+    }
+
+    #[test]
+    fn remove_removes_existing_peer() {
+        let mut device = device();
+        let key = public_key(7);
+        device.new_peer(key).unwrap();
+        device
+            .ipc_set(&body(&[
+                &format!("public_key={}", key.to_hex()),
+                "remove=true",
+            ]))
+            .unwrap();
+        assert!(device.lookup_peer(&key).is_none());
+    }
+
+    #[test]
+    fn replace_allowed_ips_clears_previous_routes() {
+        let mut device = device();
+        let key = public_key(7);
+        device
+            .ipc_set(&body(&[
+                &format!("public_key={}", key.to_hex()),
+                "allowed_ip=10.0.0.0/8",
+                "allowed_ip=10.1.0.0/16",
+            ]))
+            .unwrap();
+        device
+            .ipc_set(&body(&[
+                &format!("public_key={}", key.to_hex()),
+                "replace_allowed_ips=true",
+                "allowed_ip=10.9.0.0/16",
+            ]))
+            .unwrap();
+
+        let text = device.ipc_get().unwrap();
+        assert!(text.contains("allowed_ip=10.9.0.0/16\n"));
+        assert!(!text.contains("allowed_ip=10.0.0.0/8\n"));
+        assert!(!text.contains("allowed_ip=10.1.0.0/16\n"));
+    }
+
+    #[test]
+    fn header_overlap_is_rejected() {
+        let mut device = device();
+        assert_eq!(
+            device
+                .ipc_set(&body(&["h1=100-200", "h2=150-250"]))
+                .unwrap_err()
+                .code(),
+            IpcError::INVALID
+        );
+        // A non-overlapping pair is accepted.
+        assert!(device.ipc_set(&body(&["h1=100-200", "h2=250-300"])).is_ok());
+    }
+
+    #[test]
+    fn header_protection_requires_s_at_least_12() {
+        let mut device = device();
+        assert_eq!(
+            device
+                .ipc_set(&body(&[
+                    &format!("header_protection_key={HEADER_KEY_HEX}"),
+                    "s1=5",
+                ]))
+                .unwrap_err()
+                .code(),
+            IpcError::INVALID
+        );
+        assert!(device
+            .ipc_set(&body(&[
+                &format!("header_protection_key={HEADER_KEY_HEX}"),
+                "s1=12",
+                "s2=12",
+                "s3=12",
+                "s4=12",
+            ]))
+            .is_ok());
+    }
+
+    #[test]
+    fn junk_size_order_is_checked_after_the_merge() {
+        // With junk on, `jmin > jmax` used to be accepted and made every
+        // initiation draw a multi-gigabyte junk packet (R1); it is rejected and
+        // nothing applies.
+        let mut device = device();
+        let err = device
+            .ipc_set(&body(&["jc=3", "jmin=200", "jmax=50"]))
+            .unwrap_err();
+        assert_eq!(err.code(), IpcError::INVALID);
+        assert_eq!(
+            (
+                device.params().jc,
+                device.params().jmin,
+                device.params().jmax
+            ),
+            (0, 0, 0)
+        );
+
+        // Checked on the merged values, so `jc`, `jmin` and `jmax` may come in
+        // any order in one request, and both bounds can rise past the stored
+        // `jmax`.
+        for lines in [
+            ["jc=5", "jmin=100", "jmax=200"],
+            ["jmin=100", "jc=5", "jmax=200"],
+            ["jmax=200", "jmin=100", "jc=5"],
+        ] {
+            let mut device = self::device();
+            device.ipc_set(&body(&lines)).unwrap();
+            assert_eq!(
+                (
+                    device.params().jc,
+                    device.params().jmin,
+                    device.params().jmax
+                ),
+                (5, 100, 200)
+            );
+        }
+        device
+            .ipc_set(&body(&["jc=5", "jmin=100", "jmax=200"]))
+            .unwrap();
+        device.ipc_set(&body(&["jmin=500", "jmax=1000"])).unwrap();
+        assert_eq!((device.params().jmin, device.params().jmax), (500, 1000));
+
+        // Raising `jmin` alone past the stored `jmax` is rejected.
+        assert_eq!(
+            device.ipc_set(&body(&["jmin=1001"])).unwrap_err().code(),
+            IpcError::INVALID
+        );
+        assert_eq!((device.params().jmin, device.params().jmax), (500, 1000));
+
+        // `jmin == jmax` stays legal: every junk packet is `jmin` bytes.
+        device.ipc_set(&body(&["jmin=1000"])).unwrap();
+        assert_eq!((device.params().jmin, device.params().jmax), (1000, 1000));
+    }
+
+    #[test]
+    fn junk_sizes_are_free_while_junk_is_off() {
+        // With `jc = 0` no junk is drawn, so `jmax` above `MAX_JUNK_SIZE` is
+        // accepted as long as `jmin <= jmax` (matching upstream `08fe3d33`).
+        let mut device = device();
+        assert_eq!(
+            device
+                .ipc_set(&body(&["jmin=200", "jmax=50"]))
+                .unwrap_err()
+                .code(),
+            IpcError::INVALID
+        );
+        device
+            .ipc_set(&body(&["jmin=60000", "jmax=70000"]))
+            .unwrap();
+        assert_eq!(
+            (
+                device.params().jc,
+                device.params().jmin,
+                device.params().jmax
+            ),
+            (0, 60000, 70000)
+        );
+
+        // Turning junk on over oversized bounds is rejected, and nothing applies...
+        assert_eq!(
+            device.ipc_set(&body(&["jc=3"])).unwrap_err().code(),
+            IpcError::INVALID
+        );
+        assert_eq!(device.params().jc, 0);
+        // ...unless the same request brings them back in range.
+        device
+            .ipc_set(&body(&["jmax=300", "jc=3", "jmin=200"]))
+            .unwrap();
+        assert_eq!(
+            (
+                device.params().jc,
+                device.params().jmin,
+                device.params().jmax
+            ),
+            (3, 200, 300)
+        );
+
+        // Turning it off again still enforces `jmin <= jmax`.
+        assert_eq!(
+            device
+                .ipc_set(&body(&["jc=0", "jmin=400"]))
+                .unwrap_err()
+                .code(),
+            IpcError::INVALID
+        );
+        assert_eq!(
+            (
+                device.params().jc,
+                device.params().jmin,
+                device.params().jmax
+            ),
+            (3, 200, 300)
+        );
+        device
+            .ipc_set(&body(&["jc=0", "jmin=400", "jmax=70000"]))
+            .unwrap();
+        assert_eq!(
+            (
+                device.params().jc,
+                device.params().jmin,
+                device.params().jmax
+            ),
+            (0, 400, 70000)
+        );
+    }
+
+    #[test]
+    fn junk_count_and_size_have_upper_bounds() {
+        let mut device = device();
+        for lines in [
+            &["jc=1", "jmax=70000"][..],
+            &["jmin=65536", "jmax=65536", "jc=1"],
+            &["jc=129"],
+            &["jc=4294967295"],
+        ] {
+            assert_eq!(
+                device.ipc_set(&body(lines)).unwrap_err().code(),
+                IpcError::INVALID,
+                "{lines:?} should be rejected"
+            );
+        }
+        assert_eq!(
+            (
+                device.params().jc,
+                device.params().jmin,
+                device.params().jmax
+            ),
+            (0, 0, 0)
+        );
+
+        device
+            .ipc_set(&body(&["jc=128", "jmin=65535", "jmax=65535"]))
+            .unwrap();
+        assert_eq!(
+            (
+                device.params().jc,
+                device.params().jmin,
+                device.params().jmax
+            ),
+            (128, 65535, 65535)
+        );
+    }
+
+    #[test]
+    fn set_is_atomic_on_error() {
+        let mut device = device();
+        let existing = public_key(1);
+        let staged = public_key(2);
+        device.new_peer(existing).unwrap();
+        let before_public = device.device_public_key();
+
+        let err = device
+            .ipc_set(&body(&[
+                &format!("private_key={PRIVATE_HEX}"),
+                "replace_peers=true",
+                &format!("public_key={}", staged.to_hex()),
+                "bogus=1",
+            ]))
+            .unwrap_err();
+        assert_eq!(err.code(), IpcError::INVALID);
+
+        // Nothing from the failed request was applied.
+        assert_eq!(device.device_public_key(), before_public);
+        assert!(device.lookup_peer(&existing).is_some());
+        assert!(device.lookup_peer(&staged).is_none());
+        assert_eq!(device.peer_count(), 1);
+    }
+
+    #[test]
+    fn failed_validation_leaves_private_key_unchanged() {
+        let mut device = device();
+        let before = device.device_public_key();
+        assert_eq!(
+            device
+                .ipc_set(&body(&[
+                    &format!("private_key={PRIVATE_HEX}"),
+                    "h1=10-20",
+                    "h2=15-25",
+                ]))
+                .unwrap_err()
+                .code(),
+            IpcError::INVALID
+        );
+        assert_eq!(device.device_public_key(), before);
+    }
+
+    #[test]
+    fn uds_end_to_end_set_then_get() {
+        let dir = temp_dir("e2e");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut device = device();
+        device.bind_uapi("awgtest0", &dir).unwrap();
+        let path = dir.join("awgtest0.sock");
+        assert!(path.exists());
+
+        let mut client = UnixStream::connect(&path).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        // Accept the connection into the device's client set, then service it
+        // synchronously (the run loop does the same via epoll).
+        let conn = device.uapi_listener.as_ref().unwrap().accept().unwrap();
+        let fd = conn.fd();
+        device.uapi_clients.insert(fd, conn);
+
+        // set=1 with an AWG key and one peer.
+        let request = config(&[
+            &format!("private_key={PRIVATE_HEX}"),
+            "replace_peers=true",
+            "s1=16",
+            &format!("public_key={PUBLIC_HEX}"),
+            &format!("preshared_key={PSK_HEX}"),
+            "endpoint=192.0.2.9:1234",
+            "persistent_keepalive_interval=25",
+            "allowed_ip=10.0.0.0/8",
+        ]);
+        client.write_all(request.as_bytes()).unwrap();
+        device.service_uapi_client(fd);
+
+        let mut response = [0u8; 32];
+        let n = client.read(&mut response).unwrap();
+        assert_eq!(&response[..n], b"errno=0\n\n");
+
+        // get=1.
+        client.write_all(b"get=1\n\n").unwrap();
+        device.service_uapi_client(fd);
+
+        let mut got = Vec::new();
+        let mut chunk = [0u8; 256];
+        loop {
+            let n = client.read(&mut chunk).unwrap();
+            assert!(n > 0, "server closed before errno terminator");
+            got.extend_from_slice(&chunk[..n]);
+            if got.ends_with(b"errno=0\n\n") {
+                break;
+            }
+        }
+        let text = String::from_utf8(got).unwrap();
+        assert!(text.starts_with("private_key="));
+        assert!(text.contains("s1=16\n"));
+        assert!(text.contains(&format!("public_key={PUBLIC_HEX}\n")));
+        assert!(text.contains(&format!("preshared_key={PSK_HEX}\n")));
+        assert!(text.contains("endpoint=192.0.2.9:1234\n"));
+        assert!(text.contains("allowed_ip=10.0.0.0/8\n"));
+        assert!(text.ends_with("errno=0\n\n"));
+
+        drop(client);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uds_rejects_bad_set_with_errno() {
+        let dir = temp_dir("e2e-bad");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut device = device();
+        device.bind_uapi("awgbad", &dir).unwrap();
+        let path = dir.join("awgbad.sock");
+
+        let mut client = UnixStream::connect(&path).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let conn = device.uapi_listener.as_ref().unwrap().accept().unwrap();
+        let fd = conn.fd();
+        device.uapi_clients.insert(fd, conn);
+
+        client
+            .write_all(config(&["private_key=not-hex"]).as_bytes())
+            .unwrap();
+        device.service_uapi_client(fd);
+
+        let mut response = [0u8; 32];
+        let n = client.read(&mut response).unwrap();
+        assert_eq!(&response[..n], b"errno=-22\n\n");
+
+        drop(client);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Go's `%q` for a byte (`strconv.QuoteRune`): a printable character as
+    /// it is, Go's named escapes, `\x` for the other ASCII controls, `\u` for
+    /// the Latin-1 controls and the non-printing no-break space and soft
+    /// hyphen.
+    #[test]
+    fn a_byte_is_quoted_as_gos_q_quotes_it() {
+        let cases = [
+            (b'x', "'x'"),
+            (b' ', "' '"),
+            (b'"', "'\"'"),
+            (b'\'', "'\\''"),
+            (b'\\', "'\\\\'"),
+            (b'\n', "'\\n'"),
+            (b'\t', "'\\t'"),
+            (0x07, "'\\a'"),
+            (0x0b, "'\\v'"),
+            (0x00, "'\\x00'"),
+            (0x1b, "'\\x1b'"),
+            (0x7f, "'\\x7f'"),
+            (0x85, "'\\u0085'"),
+            (0xa0, "'\\u00a0'"),
+            (0xad, "'\\u00ad'"),
+            (0xe9, "'é'"),
+            (0xff, "'ÿ'"),
+        ];
+        for (byte, quoted) in cases {
+            assert_eq!(go_quote_byte(byte), quoted, "byte {byte:#04x}");
+        }
+    }
+
+    /// The messages of what was logged, for comparing in order.
+    fn messages(lines: &[(LogLevel, String)]) -> Vec<&str> {
+        lines.iter().map(|(_, message)| message.as_str()).collect()
+    }
+
+    /// A rejected `set` is logged at the error level, the default one, as
+    /// `IpcSetOperation` logs it (`uapi.go:238-242`): `IPC error <errno>:
+    /// <reason>`, and nothing else.
+    #[test]
+    fn a_rejected_set_is_logged_at_error() {
+        let logger = Logger::with_level(LogLevel::Error, "(awg0) ");
+        let mut device = Device::new(None, None, logger);
+        let mut result = None;
+        let lines = log_capture::capture(|| {
+            result = Some(device.ipc_set(&body(&["jc=5", "private_key=not-hex"])));
+        });
+        let err = result.unwrap().unwrap_err();
+        assert_eq!(lines, [(LogLevel::Error, err.to_string())]);
+        let expected = "IPC error -22: failed to set private_key: ";
+        assert!(lines[0].1.starts_with(expected), "{lines:?}");
+    }
+
+    /// A rejected `set` changes nothing here (parity audit row 24), so none of
+    /// Go's `UAPI: Updating ...` lines are logged for it, only the error.
+    #[test]
+    fn a_rejected_set_logs_only_its_error() {
+        let mut device = Device::new(None, None, Logger::verbose());
+        let lines = log_capture::capture(|| {
+            let private_key = format!("private_key={PRIVATE_HEX}");
+            let _ = device.ipc_set(&body(&[&private_key, "jc=5", "h1=5", "h2=5"]));
+        });
+        let error = "IPC error -22: failed to merge with device: headers must not overlap";
+        assert_eq!(lines, [(LogLevel::Error, error.to_string())]);
+    }
+
+    /// Over the socket a rejected `set` is logged twice, as Go logs it in
+    /// `IpcSetOperation` and again in `IpcHandle` (`uapi.go:238-242`, `:782`);
+    /// a `get` with a trailing byte once, the byte as Go's `%q` prints it; an
+    /// unknown operation as `invalid UAPI operation` (`uapi.go:771`).
+    #[test]
+    fn failed_operations_over_the_socket_are_logged_like_go() {
+        let dir = temp_dir("e2e-log");
+        let _ = std::fs::remove_dir_all(&dir);
+        let logger = Logger::with_level(LogLevel::Error, "(awg0) ");
+        let mut device = Device::new(None, None, logger);
+        device.bind_uapi("awglog", &dir).unwrap();
+        let mut client = UnixStream::connect(dir.join("awglog.sock")).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let conn = device.uapi_listener.as_ref().unwrap().accept().unwrap();
+        let fd = conn.fd();
+        device.uapi_clients.insert(fd, conn);
+
+        let mut response = [0u8; 32];
+        let lines = log_capture::capture(|| {
+            client
+                .write_all(config(&["private_key=not-hex"]).as_bytes())
+                .unwrap();
+            device.service_uapi_client(fd);
+            let n = client.read(&mut response).unwrap();
+            assert_eq!(&response[..n], b"errno=-22\n\n");
+
+            client.write_all(b"get=1\nx").unwrap();
+            device.service_uapi_client(fd);
+            let n = client.read(&mut response).unwrap();
+            assert_eq!(&response[..n], b"errno=-22\n\n");
+
+            client.write_all(b"foo=1\n").unwrap();
+            device.service_uapi_client(fd);
+            let n = client.read(&mut response).unwrap();
+            assert_eq!(n, 0, "an unknown operation is closed without a reply");
+        });
+
+        let set_error = lines
+            .first()
+            .map(|(_, line)| line.clone())
+            .unwrap_or_default();
+        let expected = "IPC error -22: failed to set private_key: ";
+        assert!(set_error.starts_with(expected), "{lines:?}");
+        let trailing = "IPC error -22: trailing character in UAPI get: 'x'";
+        let expected = [
+            (LogLevel::Error, set_error.clone()),
+            (LogLevel::Error, set_error),
+            (LogLevel::Error, trailing.to_string()),
+            (LogLevel::Error, "invalid UAPI operation: foo=1".to_string()),
+        ];
+        assert_eq!(lines, expected);
+
+        drop(client);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Go's verbose lines for a `set` (`uapi.go:305-722`, `:840-874`) in Go's
+    /// words and, for a request in the order `awg` sends one, in Go's order
+    /// except for the private key, which is committed after the socket and
+    /// the peer removal here: the device keys, the peer's lines under Go's
+    /// name for it, the merge, then the new peer's start, its first keepalive
+    /// and the handshake that keepalive needs.
+    #[test]
+    fn a_set_logs_gos_verbose_lines() {
+        let (bind, _) = crate::conn::UdpBind::open(0).unwrap();
+        let mut device = Device::new(None, Some(bind), Logger::verbose());
+        device.up().unwrap();
+        let peer = PeerName(&PublicKey::from_hex(PUBLIC_HEX).unwrap()).to_string();
+        let lines = log_capture::capture(|| {
+            let request = body(&[
+                &format!("private_key={PRIVATE_HEX}"),
+                "listen_port=0",
+                "replace_peers=true",
+                "jc=0",
+                "s1=16",
+                &format!("public_key={PUBLIC_HEX}"),
+                "endpoint=127.0.0.1:9",
+                "persistent_keepalive_interval=25",
+                "replace_allowed_ips=true",
+                "allowed_ip=10.0.0.0/8",
+                "allowed_ip=-10.0.0.0/8",
+            ]);
+            device.ipc_set(&request).unwrap();
+        });
+
+        let mut expected: Vec<String> = [
+            "UAPI: Updating listen port",
+            "UDP bind has been updated",
+            "UAPI: Removing all peers",
+            "UAPI: Updating private key",
+            "UAPI: Updating junk count",
+        ]
+        .map(String::from)
+        .to_vec();
+        for line in [
+            "UAPI: Created",
+            "UAPI: Updating endpoint",
+            "UAPI: Updating persistent keepalive interval",
+            "UAPI: Removing all allowedips",
+            "UAPI: Adding allowedip",
+            "UAPI: Removing allowedip",
+        ] {
+            expected.push(format!("{peer} - {line}"));
+        }
+        for field in ["h1", "h2", "h3", "h4", "s1", "s2", "s3", "s4"] {
+            expected.push(format!("UAPI: Updating {field} padding"));
+        }
+        expected.push("UAPI: Updating header protection key".to_string());
+        for line in [
+            "Starting",
+            "Sending keepalive packet",
+            "Sending handshake initiation",
+        ] {
+            expected.push(format!("{peer} - {line}"));
+        }
+        assert_eq!(messages(&lines), expected);
+        let levels = lines.iter().all(|(level, _)| *level == LogLevel::Verbose);
+        assert!(levels, "{lines:?}");
+    }
+
+    /// The lines of a block Go drops carry Go's placeholder name, the all-zero
+    /// key: a block for the device's own key, and what follows `remove=true`.
+    /// Removing a running peer stops it (`peer.go:271`) before the next line.
+    #[test]
+    fn dropped_peer_blocks_log_under_gos_placeholder_name() {
+        let mut device = Device::new(None, None, Logger::verbose());
+        let private_key = format!("private_key={PRIVATE_HEX}");
+        let public_key = format!("public_key={PUBLIC_HEX}");
+        device.ipc_set(&body(&[&private_key, &public_key])).unwrap();
+        device.up().unwrap();
+        let own = PrivateKey::from_maybe_zero_hex(PRIVATE_HEX)
+            .unwrap()
+            .public_key();
+        let peer = PeerName(&PublicKey::from_hex(PUBLIC_HEX).unwrap()).to_string();
+        let placeholder = PeerName(&PublicKey::from_bytes([0u8; 32])).to_string();
+        let lines = log_capture::capture(|| {
+            let request = body(&[
+                &format!("public_key={}", own.to_hex()),
+                "endpoint=192.0.2.1:1",
+                &public_key,
+                "remove=true",
+                "allowed_ip=10.0.0.0/8",
+            ]);
+            device.ipc_set(&request).unwrap();
+        });
+
+        let mut expected = vec![
+            format!("{placeholder} - UAPI: Updating endpoint"),
+            format!("{peer} - UAPI: Removing"),
+            format!("{peer} - Stopping"),
+            format!("{placeholder} - UAPI: Adding allowedip"),
+        ];
+        for field in ["h1", "h2", "h3", "h4", "s1", "s2", "s3", "s4"] {
+            expected.push(format!("UAPI: Updating {field} padding"));
+        }
+        expected.push("UAPI: Updating header protection key".to_string());
+        assert_eq!(messages(&lines), expected);
+        assert!(device
+            .lookup_peer(&PublicKey::from_hex(PUBLIC_HEX).unwrap())
+            .is_none());
+    }
+
+    /// H4.4: the split between a removed peer's own-name lines and what
+    /// follows under Go's placeholder name comes from where `remove=true`
+    /// was actually staged (`StagedPeer::removed_at`), not from searching
+    /// `notes` for its text. A note that happens to read exactly like Go's
+    /// removing line, staged *before* the real one, must not move the split
+    /// to right after itself: with a text search, the running peer's
+    /// `Stopping` (logged when `remove_peer` runs, between the two halves)
+    /// would land between the lookalike and the real removing line instead
+    /// of after both.
+    #[test]
+    fn removing_splits_at_the_staged_position_not_a_lookalike_note() {
+        let mut device = Device::new(None, None, Logger::verbose());
+        let key = PublicKey::from_hex(PUBLIC_HEX).unwrap();
+        device.up().unwrap();
+        device.new_peer(key).unwrap();
+        device.start_peer(&key);
+        let mut peer = StagedPeer {
+            public_key: key,
+            exists: true,
+            verbose: true,
+            ..StagedPeer::default()
+        };
+        // A lookalike note staged before the real "remove" line: splitting at
+        // the first text match would cut right after this one instead.
+        peer.notes.push((false, REMOVING_NOTE));
+        stage_peer_line(&mut peer, "remove", "true").unwrap();
+        stage_peer_line(&mut peer, "endpoint", "192.0.2.9:51820").unwrap();
+
+        let lines = log_capture::capture(|| {
+            apply_peer(&mut device, peer).unwrap();
+        });
+        let peer_name = PeerName(&key).to_string();
+        let placeholder = PeerName(&PublicKey::from_bytes([0u8; 32])).to_string();
+        let expected = vec![
+            format!("{peer_name} - {REMOVING_NOTE}"),
+            format!("{peer_name} - {REMOVING_NOTE}"),
+            format!("{peer_name} - Stopping"),
+            format!("{placeholder} - UAPI: Updating endpoint"),
+        ];
+        assert_eq!(messages(&lines), expected);
+    }
+
+    /// A connection over one end of a socket pair; tests feed it through
+    /// `in_buf` directly.
+    fn test_conn() -> UapiConn {
+        use std::os::fd::IntoRawFd;
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        UapiConn::new(ours.into_raw_fd())
+    }
+
+    /// What `parse_requests` returned, in a comparable form.
+    fn describe(requests: &[UapiRequest]) -> Vec<String> {
+        requests
+            .iter()
+            .map(|request| match request {
+                UapiRequest::Set(body) => format!("set {body:?}"),
+                UapiRequest::Get => "get".to_string(),
+                UapiRequest::InvalidGetTrailing(_) => "get with a trailing byte".to_string(),
+                UapiRequest::InvalidOperation(operation) => format!("invalid {operation:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn requests_split_across_reads_parse_as_whole() {
+        let stream = b"get=1\n\nset=1\na=b\nc=d\n\nget=1\nxset=1\n\nget=1\n\n";
+        let mut whole = test_conn();
+        whole.in_buf.extend_from_slice(stream);
+        let expected = describe(&whole.parse_requests());
+        assert_eq!(expected.len(), 5, "{expected:?}");
+
+        // Byte by byte, so every search stops and resumes mid-line.
+        let mut split = test_conn();
+        let mut got = Vec::new();
+        for &byte in stream.iter() {
+            split.in_buf.push(byte);
+            got.extend(describe(&split.parse_requests()));
+        }
+        assert_eq!(got, expected);
+        assert!(split.in_buf.is_empty());
+    }
+
+    #[test]
+    fn request_searches_look_at_each_byte_once() {
+        // A first line or a `set` body that arrives over many reads is
+        // searched from where the last read stopped. Searching the first line
+        // from the start of the buffer on every read made the work quadratic,
+        // up to the 64 MiB request cap.
+        const READS: usize = 256;
+        const CHUNK: usize = 4096;
+
+        // A first line that never ends.
+        let mut conn = test_conn();
+        for _ in 0..READS {
+            conn.in_buf.extend_from_slice(&[b'a'; CHUNK]);
+            assert!(conn.parse_requests().is_empty());
+        }
+        let received = conn.in_buf.len();
+        assert!(
+            conn.examined <= 2 * received,
+            "{} bytes examined for {received} received",
+            conn.examined
+        );
+
+        // A `set` body that never ends.
+        let mut conn = test_conn();
+        conn.in_buf.extend_from_slice(b"set=1\n");
+        for _ in 0..READS {
+            conn.in_buf
+                .extend_from_slice(&b"key=value\n".repeat(CHUNK / 10));
+            assert!(conn.parse_requests().is_empty());
+        }
+        let received = conn.in_buf.len();
+        assert!(
+            conn.examined <= 2 * received,
+            "{} bytes examined for {received} received",
+            conn.examined
+        );
+    }
+
+    #[test]
+    fn uapi_listener_from_fd_sets_nonblocking() {
+        use std::os::fd::IntoRawFd;
+
+        // A listener bound by `std` is blocking, exactly like a `WG_UAPI_FD`
+        // handed in by a supervisor. Go's `net.FileListener` flips it to
+        // non-blocking; `accept_uapi_clients` relies on `EAGAIN` to stop
+        // draining, so `from_fd` must do the same or the loop hangs.
+        let dir = temp_dir("from-fd");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("iffd.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let fd = listener.into_raw_fd();
+        let uapi = UapiListener::from_fd(fd, path.clone()).unwrap();
+
+        // SAFETY: `uapi.fd()` is an open socket.
+        let flags = unsafe { libc::fcntl(uapi.fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_ne!(
+            flags & libc::O_NONBLOCK,
+            0,
+            "a WG_UAPI_FD listener must be switched to non-blocking"
+        );
+
+        drop(uapi);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_registers_and_closes_uapi_listener() {
+        let dir = temp_dir("run");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut device = device();
+        device.bind_uapi("ifrun", &dir).unwrap();
+        let path = dir.join("ifrun.sock");
+        assert!(path.exists());
+
+        device.event_sender().send(Event::Close).unwrap();
+        device.run().unwrap();
+
+        assert!(device.is_closed());
+        assert!(
+            !path.exists(),
+            "listener socket should be unlinked on close"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Closes the device when dropped, even when a client thread panics, so a
+    /// failing test ends instead of hanging in `run`: queues [`Event::Close`]
+    /// and wakes the loop through `conn`, a connection the loop services.
+    struct CloseGuard {
+        events: EventSender,
+        conn: UnixStream,
+    }
+
+    impl Drop for CloseGuard {
+        fn drop(&mut self) {
+            let _ = self.events.send(Event::Close);
+            let _ = self.conn.write_all(b"get=1\n\n");
+        }
+    }
+
+    /// Runs `device` on this thread while `client` talks to the socket at
+    /// `path` from another, then closes it. Returns what `client` returned.
+    fn run_with_client<T: Send + 'static>(
+        device: &mut Device,
+        path: &Path,
+        client: impl FnOnce(&Path) -> T + Send + 'static,
+    ) -> T {
+        let guard = CloseGuard {
+            events: device.event_sender(),
+            conn: UnixStream::connect(path).unwrap(),
+        };
+        let path = path.to_path_buf();
+        let handle = thread::spawn(move || {
+            let _guard = guard;
+            client(&path)
+        });
+        device.run().unwrap();
+        handle.join().unwrap()
+    }
+
+    /// Reads one reply through the blank line that ends it (no other line of
+    /// a reply is empty), or up to EOF or the read timeout.
+    fn read_reply(client: &mut UnixStream) -> String {
+        let mut reply = Vec::new();
+        let mut chunk = [0u8; 65536];
+        while !reply.ends_with(b"\n\n") {
+            match client.read(&mut chunk) {
+                Ok(n) if n > 0 => reply.extend_from_slice(&chunk[..n]),
+                _ => break,
+            }
+        }
+        String::from_utf8_lossy(&reply).into_owned()
+    }
+
+    #[test]
+    fn uds_applies_a_set_far_over_one_mebibyte() {
+        // The 6000-peer `set` of `bigset.py` (1.75 MB) hit the old 1 MiB
+        // request cap: the connection closed and nothing was applied. Go reads
+        // line by line with no cap (`uapi.go:249`). The same size here comes
+        // from fewer peers with many allowed IPs, since every new peer costs a
+        // Curve25519 operation that is slow in a debug build.
+        const PEERS: usize = 256;
+        const ALLOWED_IPS: usize = 300;
+        let dir = temp_dir("big");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut device = device();
+        device.bind_uapi("big0", &dir).unwrap();
+
+        let mut request = String::from("set=1\nreplace_peers=true\n");
+        for i in 0..PEERS {
+            request.push_str(&format!(
+                "public_key={:064x}\npreshared_key={:064x}\n\
+                 endpoint=198.51.100.{}:51820\n\
+                 persistent_keepalive_interval=25\nreplace_allowed_ips=true\n",
+                i + 1,
+                i + 7,
+                i & 255,
+            ));
+            for j in 0..ALLOWED_IPS {
+                request.push_str(&format!("allowed_ip=10.{i}.{}.{}/32\n", j >> 8, j & 255));
+            }
+        }
+        request.push('\n');
+        assert!(request.len() > 3 << 19, "{} bytes", request.len());
+
+        let (set_reply, get_reply) =
+            run_with_client(&mut device, &dir.join("big0.sock"), move |path| {
+                let mut client = UnixStream::connect(path).unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(60)))
+                    .unwrap();
+                if let Err(err) = client.write_all(request.as_bytes()) {
+                    return (format!("write failed: {err}"), String::new());
+                }
+                let set_reply = read_reply(&mut client);
+                if client.write_all(b"get=1\n\n").is_err() {
+                    return (set_reply, String::new());
+                }
+                (set_reply, read_reply(&mut client))
+            });
+        assert_eq!(set_reply, "errno=0\n\n");
+        assert_eq!(get_reply.matches("public_key=").count(), PEERS);
+        assert_eq!(
+            get_reply.matches("allowed_ip=").count(),
+            PEERS * ALLOWED_IPS
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uds_serves_well_over_64_clients_at_once() {
+        // Go serves every connection. The old cap of 64 accepted and closed
+        // the rest: of `bigset.py`'s 80 clients, 16 got EPIPE.
+        const CLIENTS: usize = 1100;
+        // Descriptors kept for the tests running beside this one.
+        const HEADROOM: u64 = 256;
+        // Both ends of every connection live in this process, so 1100 clients
+        // need an open-file limit of about 2500. Under a lower hard limit the
+        // test takes as many as fit, while that is still well over the old
+        // cap, and is skipped below that.
+        raise_open_file_limit();
+        let limit = open_file_limit().map_or(0, |limit| limit.rlim_cur);
+        let fit = usize::try_from(limit.saturating_sub(HEADROOM) / 2).unwrap_or(usize::MAX);
+        let clients = CLIENTS.min(fit);
+        if clients < 2 * MIN_UAPI_CLIENTS {
+            eprintln!("skipped: an open-file limit of {limit} leaves room for {clients} clients");
+            return;
+        }
+        let dir = temp_dir("many");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut device = device();
+        device.bind_uapi("many0", &dir).unwrap();
+
+        let answered = run_with_client(&mut device, &dir.join("many0.sock"), move |path| {
+            // Every client connects before any of them sends a request.
+            let mut clients: Vec<UnixStream> = (0..clients)
+                .map(|_| UnixStream::connect(path).unwrap())
+                .collect();
+            clients
+                .iter_mut()
+                .map(|client| {
+                    client
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    client.write_all(b"get=1\n\n").is_ok()
+                        && read_reply(client).ends_with("errno=0\n\n")
+                })
+                .filter(|&answered| answered)
+                .count()
+        });
+        assert_eq!(answered, clients);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn socket_watch_tells_deletion_from_attribute_changes() {
+        let dir = temp_dir("watch");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut listener = UapiListener::bind("watch0", &dir).unwrap();
+        listener.watch_socket().unwrap();
+        assert!(listener.watch_fd().is_some());
+        let path = dir.join("watch0.sock");
+        assert!(!listener.socket_removed(), "nothing happened yet");
+
+        // An attribute change (`IN_ATTRIB`) leaves the socket where it was.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!listener.socket_removed(), "chmod is not a deletion");
+
+        // Deleted: gone.
+        std::fs::remove_file(&path).unwrap();
+        assert!(listener.socket_removed(), "the socket was deleted");
+        drop(listener);
+
+        // Deleted and replaced by another file: not ours any more, so it is
+        // gone for us, and closing the listener must leave the new file alone.
+        let mut listener = UapiListener::bind("watch0", &dir).unwrap();
+        listener.watch_socket().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"").unwrap();
+        assert!(listener.socket_removed(), "another file at the path");
+        drop(listener);
+        assert!(
+            path.exists(),
+            "closing unlinked a file that was not its socket"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_closes_the_device_when_the_uapi_socket_is_deleted() {
+        // Go watches the socket path and shuts the device down once it is
+        // deleted (`ipc/uapi_linux.go:75-113`). Ours kept running with no way
+        // to reach it (row 5).
+        let dir = temp_dir("deleted");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut listener = UapiListener::bind("del0", &dir).unwrap();
+        listener.watch_socket().unwrap();
+        let path = dir.join("del0.sock");
+        let mut device = device();
+        device.set_uapi_listener(listener);
+
+        let (alive, closed) = run_with_client(&mut device, &path, |path| {
+            let mut client = UnixStream::connect(path).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            // An attribute change alone keeps the device running.
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            thread::sleep(Duration::from_millis(50));
+            client.write_all(b"get=1\n\n").unwrap();
+            let alive = read_reply(&mut client).ends_with("errno=0\n\n");
+
+            // Deleting the socket closes the device, and with it every
+            // connection. If it does not, the read times out and the guard
+            // closes the device instead.
+            std::fs::remove_file(path).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let closed = matches!(client.read(&mut [0u8; 1]), Ok(0));
+            (alive, closed)
+        });
+        assert!(alive, "an attribute change closed the device");
+        assert!(closed, "deleting the socket did not close the device");
+        assert!(device.is_closed());
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn obf_chain_rejects_bad_builder_arguments() {
+        let mut device = device();
+        // Values that Go's `newObfChain` builders reject (`obf_*.go`):
+        // `<b zz>`/`<b 0xzz>` bad hex, `<b>`/`<r>`/`<dz>` empty arg,
+        // `<b abc>` odd hex, `<r abc>`/`<rc abc>`/`<rd abc>`/`<dz abc>`
+        // non-numeric, `<x 1>` unknown tag, `<missing` unterminated, `<>` empty.
+        // Beyond Go (R2): a negative or oversized length, which Go accepts and
+        // then crashes on (or allocates for) at the first initiation.
+        for spec in [
+            "<b zz>",
+            "<b 0xzz>",
+            "<b 0Xab>",
+            "<b>",
+            "<b abc>",
+            "<r>",
+            "<r abc>",
+            "<rc abc>",
+            "<rd abc>",
+            "<dz abc>",
+            "<r 99999999999999999999>",
+            "<x 1>",
+            "<missing",
+            "<>",
+            "<r -5>",
+            "<rc -1>",
+            "<rd -1>",
+            "<dz -1>",
+            "<r -5><r 10>",
+            "<r 65536>",
+            "<r 1000000000>",
+            "<r 40000><r 40000>",
+        ] {
+            let err = device.ipc_set(&body(&[&format!("i1={spec}")])).unwrap_err();
+            assert_eq!(
+                err.code(),
+                IpcError::INVALID,
+                "spec {spec:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn obf_chain_accepts_valid_builder_arguments() {
+        let mut device = device();
+        // Valid per tag: `b` even hex (with/without 0x), `r`/`rc`/`rd`/`dz`
+        // a decimal length in Go's `Atoi` grammar within 0..=65535, `t`/`d`/`ds`
+        // ignore the argument. An empty spec means "no chain" (Go `nil`).
+        for spec in [
+            "<b 0xab>",
+            "<b ab>",
+            "<b aa bb>",
+            "<t>",
+            "<t 1>",
+            "<r 10>",
+            "<r 0>",
+            "<r +5>",
+            "<r 65535>",
+            "<rc 4>",
+            "<rd 4>",
+            "<d>",
+            "<ds>",
+            "<dz 2>",
+            "",
+        ] {
+            device
+                .ipc_set(&body(&[&format!("i1={spec}")]))
+                .unwrap_or_else(|err| panic!("spec {spec:?} should be accepted: {err}"));
+        }
+        // The stored spec round-trips through `get`.
+        device.ipc_set(&body(&["i1=<b 0xab><r 10>"])).unwrap();
+        assert!(device.ipc_get().unwrap().contains("i1=<b 0xab><r 10>\n"));
+    }
+
+    #[test]
+    fn allowed_ip_line_order_is_preserved() {
+        let mut device = device();
+        let key = public_key(7);
+        let peer = format!("public_key={}", key.to_hex());
+
+        // remove-then-add: the remove is a no-op (absent), then the add lands.
+        device
+            .ipc_set(&body(&[
+                &peer,
+                "allowed_ip=-10.0.0.0/8",
+                "allowed_ip=10.0.0.0/8",
+            ]))
+            .unwrap();
+        assert!(device
+            .ipc_get()
+            .unwrap()
+            .contains("allowed_ip=10.0.0.0/8\n"));
+
+        // add-then-replace: the replace clears the earlier add.
+        device
+            .ipc_set(&body(&[
+                &peer,
+                "allowed_ip=198.51.100.0/24",
+                "replace_allowed_ips=true",
+            ]))
+            .unwrap();
+        assert!(!device
+            .ipc_get()
+            .unwrap()
+            .contains("allowed_ip=198.51.100.0/24\n"));
+
+        // replace-then-add: the add lands after the clear.
+        device
+            .ipc_set(&body(&[
+                &peer,
+                "replace_allowed_ips=true",
+                "allowed_ip=10.0.0.0/8",
+            ]))
+            .unwrap();
+        assert!(device
+            .ipc_get()
+            .unwrap()
+            .contains("allowed_ip=10.0.0.0/8\n"));
+    }
+
+    #[test]
+    fn update_only_sees_peer_created_earlier_in_same_request() {
+        let mut device = device();
+        let key = public_key(7);
+        let peer = format!("public_key={}", key.to_hex());
+        device
+            .ipc_set(&body(&[
+                "replace_peers=true",
+                &peer,
+                "endpoint=1.2.3.4:5",
+                &peer,
+                "update_only=true",
+                "endpoint=5.6.7.8:9",
+                "persistent_keepalive_interval=25",
+            ]))
+            .unwrap();
+
+        let entry = device
+            .lookup_peer(&key)
+            .expect("peer created earlier must be seen by the update_only block");
+        assert_eq!(
+            entry.endpoint().unwrap().to_socket_addr().to_string(),
+            "5.6.7.8:9"
+        );
+        assert_eq!(
+            entry.persistent_keepalive_interval(),
+            UintRange::from_u32(25, 25)
+        );
+    }
+
+    #[test]
+    fn dummy_peer_check_uses_private_key_applied_in_same_request() {
+        let mut device = device();
+        let private = PrivateKey::from_bytes([9u8; 32]);
+        let public = private.public_key();
+        device
+            .ipc_set(&body(&[
+                &format!("private_key={}", private.to_hex()),
+                &format!("public_key={}", public.to_hex()),
+                "endpoint=1.2.3.4:5",
+            ]))
+            .unwrap();
+
+        // The block matches the device's own (new) public key, so Go treats it
+        // as a dummy and adds no peer.
+        assert!(device.lookup_peer(&public).is_none());
+        assert_eq!(device.device_public_key(), public);
+    }
+
+    #[test]
+    fn accept_cap_drains_backlog_and_closes_excess() {
+        let dir = temp_dir("cap");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut device = device();
+        device.bind_uapi("cap0", &dir).unwrap();
+        let path = dir.join("cap0.sock");
+        // A small limit stands in for the real one of thousands.
+        const LIMIT: usize = 8;
+        device.uapi_listener.as_mut().unwrap().max_clients = LIMIT;
+
+        let mut clients = Vec::new();
+        for _ in 0..(LIMIT + 5) {
+            clients.push(UnixStream::connect(&path).unwrap());
+        }
+        device.accept_uapi_clients();
+        assert_eq!(device.uapi_clients.len(), LIMIT);
+
+        // The backlog is fully drained (no permanently-readable listener).
+        match device.uapi_listener.as_ref().unwrap().accept() {
+            Err(err) => assert_eq!(err.kind(), io::ErrorKind::WouldBlock),
+            Ok(_) => panic!("backlog not drained"),
+        }
+
+        // Excess connections were closed server-side: their reads return EOF,
+        // while the kept clients simply have nothing to read.
+        let mut eofs = 0;
+        for client in clients.iter_mut() {
+            client.set_nonblocking(true).unwrap();
+            let mut byte = [0u8; 1];
+            match client.read(&mut byte) {
+                Ok(0) => eofs += 1,
+                Ok(_) => {}
+                Err(err) => {
+                    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+                }
+            }
+        }
+        assert_eq!(eofs, 5, "excess connections should be closed");
+
+        drop(clients);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The full limit is well over 1024, checked when the tests compile.
+    const _: () = assert!(MAX_UAPI_CLIENTS >= 1024);
+
+    #[test]
+    fn client_limit_follows_the_open_file_limit() {
+        // With descriptors to spare, the full limit.
+        assert_eq!(uapi_client_limit(u64::MAX), MAX_UAPI_CLIENTS);
+        assert_eq!(uapi_client_limit(1 << 20), MAX_UAPI_CLIENTS);
+        // A soft limit of 1024 that cannot be raised leaves room for the rest
+        // of the process.
+        assert_eq!(uapi_client_limit(1024), 1024 - RESERVED_FDS as usize);
+        // Low RLIMIT_NOFILE subtracts RESERVED_FDS and floors at 1 (does not exceed soft_limit).
+        assert_eq!(uapi_client_limit(100), 100 - RESERVED_FDS as usize);
+        assert_eq!(uapi_client_limit(RESERVED_FDS), 1);
+        assert_eq!(uapi_client_limit(0), 1);
+    }
+
+    #[test]
+    fn uapi_rejects_jmin_greater_than_jmax_and_preserves_state() {
+        let mut device = device();
+
+        // Even with jc=0 (default), jmin > jmax must be rejected and leave state untouched.
+        let err = device.ipc_set(&body(&["jmin=100", "jmax=50"])).unwrap_err();
+        assert_eq!(err.code(), IpcError::INVALID);
+        assert_eq!(
+            (
+                device.params().jc,
+                device.params().jmin,
+                device.params().jmax
+            ),
+            (0, 0, 0)
+        );
+
+        // Configure valid baseline jc=2 jmin=10 jmax=100.
+        device
+            .ipc_set(&body(&["jc=2", "jmin=10", "jmax=100"]))
+            .unwrap();
+        assert_eq!(
+            (
+                device.params().jc,
+                device.params().jmin,
+                device.params().jmax
+            ),
+            (2, 10, 100)
+        );
+
+        // Raising jmin alone above stored jmax fails and preserves prior jc/jmin/jmax.
+        let err = device.ipc_set(&body(&["jmin=150"])).unwrap_err();
+        assert_eq!(err.code(), IpcError::INVALID);
+        assert_eq!(
+            (
+                device.params().jc,
+                device.params().jmin,
+                device.params().jmax
+            ),
+            (2, 10, 100)
+        );
+
+        // Invalid pair (with jc unchanged) fails and preserves prior jc/jmin/jmax.
+        let err = device
+            .ipc_set(&body(&["jc=4", "jmin=100", "jmax=50"]))
+            .unwrap_err();
+        assert_eq!(err.code(), IpcError::INVALID);
+        assert_eq!(
+            (
+                device.params().jc,
+                device.params().jmin,
+                device.params().jmax
+            ),
+            (2, 10, 100)
+        );
+
+        // Raising both bounds at once above stored jmax=100 succeeds.
+        device.ipc_set(&body(&["jmin=500", "jmax=1000"])).unwrap();
+        assert_eq!(
+            (
+                device.params().jc,
+                device.params().jmin,
+                device.params().jmax
+            ),
+            (2, 500, 1000)
+        );
+
+        // jmin == jmax stays legal.
+        device.ipc_set(&body(&["jmin=1000"])).unwrap();
+        assert_eq!(
+            (
+                device.params().jc,
+                device.params().jmin,
+                device.params().jmax
+            ),
+            (2, 1000, 1000)
+        );
+
+        // Disabling jc=0 with jmin > jmax is also rejected and preserves state.
+        let err = device
+            .ipc_set(&body(&["jc=0", "jmin=200", "jmax=100"]))
+            .unwrap_err();
+        assert_eq!(err.code(), IpcError::INVALID);
+        assert_eq!(
+            (
+                device.params().jc,
+                device.params().jmin,
+                device.params().jmax
+            ),
+            (2, 1000, 1000)
+        );
+
+        // Disabling jc=0 with jmin == jmax succeeds.
+        device
+            .ipc_set(&body(&["jc=0", "jmin=200", "jmax=200"]))
+            .unwrap();
+        assert_eq!(
+            (
+                device.params().jc,
+                device.params().jmin,
+                device.params().jmax
+            ),
+            (0, 200, 200)
+        );
+    }
+
+    #[test]
+    fn uapi_header_protection_padding_error_names_exact_s_param() {
+        let mut device = device();
+        let err = device
+            .ipc_set(&body(&[
+                &format!("header_protection_key={HEADER_KEY_HEX}"),
+                "s1=24",
+                "s2=24",
+                "s3=4",
+                "s4=24",
+            ]))
+            .unwrap_err();
+        assert_eq!(err.code(), IpcError::INVALID);
+        let msg = err.to_string();
+        assert!(msg.contains("S3"), "expected S3 in error, got: {msg}");
+        assert!(
+            msg.contains("at least 12"),
+            "expected 'at least 12' in error, got: {msg}"
+        );
+        assert!(
+            msg.contains("got 4"),
+            "expected 'got 4' in error, got: {msg}"
+        );
+
+        for (idx, lines) in [
+            ("S1", ["s1=1", "s2=24", "s3=24", "s4=24"]),
+            ("S2", ["s1=24", "s2=2", "s3=24", "s4=24"]),
+            ("S3", ["s1=24", "s2=24", "s3=3", "s4=24"]),
+            ("S4", ["s1=24", "s2=24", "s3=24", "s4=11"]),
+        ] {
+            let mut d = self::device();
+            let key_line = format!("header_protection_key={HEADER_KEY_HEX}");
+            let req = body(&[&key_line, lines[0], lines[1], lines[2], lines[3]]);
+            let msg = d.ipc_set(&req).unwrap_err().to_string();
+            assert!(msg.contains(idx), "expected {idx} in error, got: {msg}");
+        }
+    }
+
+    #[test]
+    fn uapi_listener_bind_rejects_interior_nul() {
+        let dir = temp_dir("nul-iface");
+        let _ = std::fs::remove_dir_all(&dir);
+        let err = match UapiListener::bind("awg\0bad", &dir) {
+            Err(err) => err,
+            Ok(_) => panic!("expected invalid interface error for NUL byte"),
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uapi_conn_does_not_read_or_parse_after_closed_or_close_on_drain() {
+        use std::io::Write;
+        let dir = temp_dir("close-drain");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut device = device();
+        device.bind_uapi("awgdrain", &dir).unwrap();
+        let mut client = UnixStream::connect(dir.join("awgdrain.sock")).unwrap();
+        let conn = device.uapi_listener.as_ref().unwrap().accept().unwrap();
+        let fd = conn.fd();
+        device.uapi_clients.insert(fd, conn);
+
+        // 1. Send an invalid op followed by a valid get=1, then send another get=1.
+        client.write_all(b"bogus=1\nget=1\n\n").unwrap();
+        device.service_uapi_client(fd);
+        let _ = client.write_all(b"get=1\n\n");
+        if device.uapi_clients.contains_key(&fd) {
+            device.service_uapi_client(fd);
+        }
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut buf = [0u8; 64];
+        // Must have closed without executing the subsequent get=1.
+        let n = client.read(&mut buf).unwrap_or(0);
+        assert_eq!(n, 0, "got unexpected reply: {:?}", &buf[..n]);
+        assert!(!device.uapi_clients.contains_key(&fd));
+
+        // 2. Directly verify read_available + parse_requests ignore data once closed.
+        let mut conn = test_conn();
+        conn.closed = true;
+        conn.in_buf.extend_from_slice(b"get=1\n\n");
+        assert!(conn.parse_requests().is_empty());
+
+        let mut conn2 = test_conn();
+        conn2.close_on_drain = true;
+        conn2.in_buf.extend_from_slice(b"get=1\n\n");
+        assert!(conn2.parse_requests().is_empty());
+
+        drop(client);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uapi_conn_caps_out_buf_at_max_uapi_request() {
+        let mut conn = test_conn();
+        let big = vec![b'a'; (MAX_UAPI_REQUEST / 2) + 16];
+        conn.push_response(&big);
+        assert!(!conn.is_closed());
+        conn.push_response(&big);
+        assert!(
+            conn.is_closed(),
+            "out_buf must be capped at MAX_UAPI_REQUEST"
+        );
+    }
+
+    #[test]
+    fn uapi_conn_processes_over_64_pipelined_requests_without_stalling() {
+        const TOTAL: usize = MAX_UAPI_REQUESTS_PER_WAKE * 2 + 17;
+        let dir = temp_dir("pipelined-cap");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut device = device();
+        device.bind_uapi("pipe0", &dir).unwrap();
+        let path = dir.join("pipe0.sock");
+
+        let count = run_with_client(&mut device, &path, |path| {
+            let mut client = UnixStream::connect(path).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let batch = b"get=1\n\n".repeat(TOTAL);
+            client.write_all(&batch).unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+
+            let mut all = String::new();
+            client.read_to_string(&mut all).unwrap();
+            all.matches("errno=0\n\n").count()
+        });
+        assert_eq!(count, TOTAL);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_unix_distinguishes_live_unaccepted_listener_from_stale_socket() {
+        let dir = temp_dir("probe");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let live_path = dir.join("live.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&live_path).unwrap();
+        assert!(probe_unix(&live_path).is_ok());
+
+        let stale_path = dir.join("stale.sock");
+        let stale = std::os::unix::net::UnixListener::bind(&stale_path).unwrap();
+        drop(stale);
+        assert!(probe_unix(&stale_path).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

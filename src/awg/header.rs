@@ -1,0 +1,509 @@
+//! AmneziaWG header layer: H1-H4 message-type randomization + S1-S4 padding.
+//!
+//! Ported from the Go reference `device/send.go` and `device/receive.go`:
+//!
+//! * send initiation — `send.go:149-176`
+//! * send response — `send.go:200-231`
+//! * send cookie reply — `send.go:258-280`
+//! * send transport — `send.go:604-620`
+//! * `randomTrailer` — `send.go:548-575`
+//! * padding recovery on receive — `receive.go:600-660`
+//!
+//! The wire layout of every AWG message is `[S pad][message][random trailer]`.
+//! `S1`-`S4` are **fixed configured byte counts** (`device.paddings.*`), not
+//! random ranges; the message `Type` field is randomized from the `h{1..4}`
+//! [`UintRange`]. No I/O or crypto lives here.
+
+use crate::device::device::AwgParams;
+use crate::util::{Rng, UintRange};
+
+/// `DefaultUdpWindow` (`constants.go:27`): the trailer window used by the
+/// device-level `randomTrailer` (cookie replies), and the initial per-peer
+/// `udpWindow`. Re-exported from the peer layer so there is a single source of
+/// truth.
+pub use crate::device::peer::DEFAULT_UDP_WINDOW;
+
+/// The four WireGuard/AWG message kinds, in the UAPI `h1`-`h4` / `s1`-`s4`
+/// order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageKind {
+    /// Handshake initiation (`h1`/`s1`, 148-byte message).
+    Initiation,
+    /// Handshake response (`h2`/`s2`, 92-byte message).
+    Response,
+    /// Cookie reply (`h3`/`s3`, 64-byte message).
+    Cookie,
+    /// Transport data / keepalive (`h4`/`s4`).
+    Transport,
+}
+
+impl MessageKind {
+    /// The standard WireGuard `Message*Type` value for this kind. With the
+    /// default `h1=1 h2=2 h3=3 h4=4` ranges, [`HeaderConfig::pick_type`]
+    /// reproduces exactly these.
+    pub const fn standard_type(self) -> u32 {
+        match self {
+            MessageKind::Initiation => 1,
+            MessageKind::Response => 2,
+            MessageKind::Cookie => 3,
+            MessageKind::Transport => 4,
+        }
+    }
+}
+
+/// Byte windows of a single on-wire AWG packet `[S pad][message][trailer]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WireLayout {
+    /// `S{kind}`: random pad prepended to the message.
+    pub pad_len: usize,
+    /// Length of the packed message (fixed size, or header+content+tag for
+    /// transport).
+    pub message_len: usize,
+    /// Random trailing bytes (`randomTrailer`), zero when disabled.
+    pub trailer_len: usize,
+}
+
+impl WireLayout {
+    /// Total wire length: `S + message + trailer`.
+    pub const fn total_len(&self) -> usize {
+        self.pad_len
+            .saturating_add(self.message_len)
+            .saturating_add(self.trailer_len)
+    }
+
+    /// Offset at which the packed message begins (`S`).
+    pub const fn message_offset(&self) -> usize {
+        self.pad_len
+    }
+
+    /// Offset at which the random trailer begins (`S + message`).
+    pub const fn trailer_offset(&self) -> usize {
+        self.pad_len.saturating_add(self.message_len)
+    }
+}
+
+/// Header/padding/trailer configuration over the persistent [`AwgParams`].
+///
+/// The only non-persistent input is `udp_window`, the current per-peer
+/// `peer.udpWindow` (`peer.go:83`, grown on receive, `receive.go:518-520`); it
+/// defaults to [`DEFAULT_UDP_WINDOW`] and is only consulted for the initiation,
+/// response and transport trailer computations. Cookie replies always use
+/// [`DEFAULT_UDP_WINDOW`], exactly like Go's device-level `randomTrailer`.
+pub struct HeaderConfig<'a> {
+    params: &'a AwgParams,
+    udp_window: u32,
+}
+
+impl<'a> HeaderConfig<'a> {
+    /// A config for a fresh peer (`udp_window = DefaultUdpWindow`).
+    pub fn new(params: &'a AwgParams) -> Self {
+        HeaderConfig {
+            params,
+            udp_window: DEFAULT_UDP_WINDOW,
+        }
+    }
+
+    /// A config for a peer whose `udpWindow` has been observed/grown.
+    pub fn with_udp_window(params: &'a AwgParams, udp_window: u32) -> Self {
+        HeaderConfig { params, udp_window }
+    }
+
+    /// The underlying persistent parameters.
+    pub fn params(&self) -> &AwgParams {
+        self.params
+    }
+
+    /// The current per-peer UDP window.
+    pub fn udp_window(&self) -> u32 {
+        self.udp_window
+    }
+
+    /// Updates the per-peer UDP window (`peer.grow_udp_window` seam).
+    pub fn set_udp_window(&mut self, udp_window: u32) {
+        self.udp_window = udp_window;
+    }
+
+    /// The `H1`-`H4` range for `kind`.
+    pub fn header_range(&self, kind: MessageKind) -> UintRange {
+        match kind {
+            MessageKind::Initiation => self.params.h1,
+            MessageKind::Response => self.params.h2,
+            MessageKind::Cookie => self.params.h3,
+            MessageKind::Transport => self.params.h4,
+        }
+    }
+
+    /// `device.headers.{kind}.PickOne(rng)`: the randomized message `Type`.
+    pub fn pick_type(&self, kind: MessageKind, rng: &mut Rng) -> u32 {
+        self.header_range(kind).pick_one(rng)
+    }
+
+    /// Production convenience: grab the thread-local OS-seeded generator.
+    pub fn pick_type_random(&self, kind: MessageKind) -> u32 {
+        self.header_range(kind).pick_one_random()
+    }
+
+    /// `S{kind}`: the fixed number of pad bytes prepended to a message.
+    pub fn padding_len(&self, kind: MessageKind) -> usize {
+        match kind {
+            MessageKind::Initiation => self.params.s1 as usize,
+            MessageKind::Response => self.params.s2 as usize,
+            MessageKind::Cookie => self.params.s3 as usize,
+            MessageKind::Transport => self.params.s4 as usize,
+        }
+    }
+
+    /// Raw `randomTrailer(packetSize)` (`send.go:548-575`).
+    ///
+    /// `message_len` is the message size used at the call site: the fixed
+    /// 148/92/64 bytes for initiation/response/cookie, or
+    /// `MESSAGE_TRANSPORT_SIZE + content_len` for transport. The Go
+    /// `packetSize` is `S{kind} + message_len`. Returns `-1` when
+    /// `random_trailers` is disabled (Go's sentinel, so the transport path can
+    /// fall back to `calculatePaddingSize`), `0` when `window < packetSize`,
+    /// otherwise a uniform count in `0..window - packetSize`.
+    pub fn random_trailer(&self, kind: MessageKind, message_len: usize, rng: &mut Rng) -> i64 {
+        match self.trailer_bound(kind, message_len) {
+            None => -1,
+            Some(bound) => rng.fastrandn(bound) as i64,
+        }
+    }
+
+    /// Production variant of [`Self::random_trailer`] using the thread-local
+    /// OS-seeded generator.
+    pub fn random_trailer_random(&self, kind: MessageKind, message_len: usize) -> i64 {
+        match self.trailer_bound(kind, message_len) {
+            None => -1,
+            Some(bound) => crate::util::fastrandn(bound) as i64,
+        }
+    }
+
+    /// `max(randomTrailer(...), 0)`: the actual trailer length placed on the
+    /// wire for handshake and cookie messages (`send.go:150,200,259`).
+    pub fn trailer_len(&self, kind: MessageKind, message_len: usize, rng: &mut Rng) -> usize {
+        self.random_trailer(kind, message_len, rng).max(0) as usize
+    }
+
+    /// Production variant of [`Self::trailer_len`].
+    pub fn trailer_len_random(&self, kind: MessageKind, message_len: usize) -> usize {
+        self.random_trailer_random(kind, message_len).max(0) as usize
+    }
+
+    /// The exclusive upper bound for a random trailer, or `None` when
+    /// `random_trailers` is disabled. `Some(0)` means "window exhausted".
+    fn trailer_bound(&self, kind: MessageKind, message_len: usize) -> Option<u32> {
+        if !self.params.random_trailers {
+            return None;
+        }
+        let packet_size = (self.padding_len(kind) as u64).saturating_add(message_len as u64);
+        let window = self.window_for(kind) as u64;
+        if window < packet_size {
+            Some(0)
+        } else {
+            Some((window - packet_size) as u32)
+        }
+    }
+
+    /// The trailer window for `kind`: cookie replies use the device-level
+    /// `DefaultUdpWindow` (`send.go:548-556`); initiation, response and
+    /// transport use the peer's `udpWindow` (`send.go:559-570`).
+    fn window_for(&self, kind: MessageKind) -> u32 {
+        match kind {
+            MessageKind::Cookie => DEFAULT_UDP_WINDOW,
+            _ => self.udp_window,
+        }
+    }
+
+    /// The full byte layout for a message.
+    pub fn layout(&self, kind: MessageKind, message_len: usize, trailer_len: usize) -> WireLayout {
+        WireLayout {
+            pad_len: self.padding_len(kind),
+            message_len,
+            trailer_len,
+        }
+    }
+
+    /// `S + message + trailer`.
+    pub fn wire_len(&self, kind: MessageKind, message_len: usize, trailer_len: usize) -> usize {
+        self.layout(kind, message_len, trailer_len).total_len()
+    }
+
+    /// `(message_offset, trailer_offset)`: message starts at `S`, trailer at
+    /// `S + message`.
+    pub fn file_offsets(&self, kind: MessageKind, message_len: usize) -> (usize, usize) {
+        let pad = self.padding_len(kind);
+        (pad, pad.saturating_add(message_len))
+    }
+}
+
+/// Validates the persistent header configuration.
+///
+/// Thin re-export of the T1.13 [`AwgParams::validate`] rules enforced at set
+/// time by `ipcSetDevice.mergeWithDevice` (`uapi.go:824-859`): `H1`-`H4` must
+/// not overlap, and every `S1`-`S4` must be at least
+/// `HEADER_CIPHER_NONCE_SIZE` when a header-protection key is configured.
+pub fn validate_header_config(params: &AwgParams) -> Result<(), String> {
+    params.validate()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::HeaderCipherKey;
+    use crate::device::device::HEADER_CIPHER_NONCE_SIZE;
+    use crate::device::noise::{
+        MESSAGE_COOKIE_REPLY_SIZE, MESSAGE_INITIATION_SIZE, MESSAGE_INITIATION_TYPE,
+        MESSAGE_RESPONSE_SIZE, MESSAGE_RESPONSE_TYPE, MESSAGE_TRANSPORT_SIZE,
+        MESSAGE_TRANSPORT_TYPE,
+    };
+
+    const KINDS: [MessageKind; 4] = [
+        MessageKind::Initiation,
+        MessageKind::Response,
+        MessageKind::Cookie,
+        MessageKind::Transport,
+    ];
+
+    fn awg_params() -> AwgParams {
+        AwgParams {
+            h1: UintRange::from_u32(100, 200),
+            h2: UintRange::from_u32(300, 400),
+            h3: UintRange::from_u32(500, 600),
+            h4: UintRange::from_u32(700, 800),
+            s1: 32,
+            s2: 48,
+            s3: 16,
+            s4: 64,
+            random_trailers: true,
+            ..AwgParams::default()
+        }
+    }
+
+    fn fixed_message_len(kind: MessageKind) -> usize {
+        match kind {
+            MessageKind::Initiation => MESSAGE_INITIATION_SIZE,
+            MessageKind::Response => MESSAGE_RESPONSE_SIZE,
+            MessageKind::Cookie => MESSAGE_COOKIE_REPLY_SIZE,
+            MessageKind::Transport => MESSAGE_TRANSPORT_SIZE,
+        }
+    }
+
+    fn expected_window(kind: MessageKind, cfg: &HeaderConfig<'_>) -> u32 {
+        match kind {
+            MessageKind::Cookie => DEFAULT_UDP_WINDOW,
+            _ => cfg.udp_window(),
+        }
+    }
+
+    /// The Go `randomTrailer` body, re-derived independently from the config
+    /// under test.
+    fn go_random_trailer(window: u32, packet_size: usize, rng: &mut Rng) -> i64 {
+        if (window as usize) < packet_size {
+            0
+        } else {
+            rng.fastrandn(window - packet_size as u32) as i64
+        }
+    }
+
+    #[test]
+    fn padding_len_per_kind() {
+        let p = awg_params();
+        let cfg = HeaderConfig::new(&p);
+        assert_eq!(cfg.padding_len(MessageKind::Initiation), 32);
+        assert_eq!(cfg.padding_len(MessageKind::Response), 48);
+        assert_eq!(cfg.padding_len(MessageKind::Cookie), 16);
+        assert_eq!(cfg.padding_len(MessageKind::Transport), 64);
+    }
+
+    #[test]
+    fn pick_type_single_value_is_constant() {
+        let p = AwgParams::default();
+        let cfg = HeaderConfig::new(&p);
+        let mut rng = Rng::from_seed(1);
+        assert_eq!(cfg.pick_type(MessageKind::Initiation, &mut rng), 1);
+        assert_eq!(cfg.pick_type(MessageKind::Response, &mut rng), 2);
+        assert_eq!(cfg.pick_type(MessageKind::Cookie, &mut rng), 3);
+        assert_eq!(cfg.pick_type(MessageKind::Transport, &mut rng), 4);
+    }
+
+    #[test]
+    fn pick_type_within_range_and_matches_uintrange() {
+        let p = awg_params();
+        let cfg = HeaderConfig::new(&p);
+        let mut got_rng = Rng::from_seed(42);
+        let mut want_rng = Rng::from_seed(42);
+        for kind in KINDS {
+            for _ in 0..64 {
+                let got = cfg.pick_type(kind, &mut got_rng);
+                let want = cfg.header_range(kind).pick_one(&mut want_rng);
+                assert_eq!(got, want);
+                assert!(cfg.header_range(kind).contains(got));
+            }
+        }
+    }
+
+    #[test]
+    fn wire_len_and_file_offsets() {
+        let p = awg_params();
+        let cfg = HeaderConfig::new(&p);
+        let msg = MESSAGE_INITIATION_SIZE;
+        assert_eq!(
+            cfg.file_offsets(MessageKind::Initiation, msg),
+            (32, 32 + msg)
+        );
+        assert_eq!(
+            cfg.wire_len(MessageKind::Initiation, msg, 10),
+            32 + msg + 10
+        );
+
+        let layout = cfg.layout(MessageKind::Cookie, MESSAGE_COOKIE_REPLY_SIZE, 7);
+        assert_eq!(layout.message_offset(), 16);
+        assert_eq!(layout.trailer_offset(), 16 + MESSAGE_COOKIE_REPLY_SIZE);
+        assert_eq!(layout.total_len(), 16 + MESSAGE_COOKIE_REPLY_SIZE + 7);
+    }
+
+    #[test]
+    fn trailer_len_disabled_is_zero_and_raw_is_negative_one() {
+        let p = AwgParams::default();
+        assert!(!p.random_trailers);
+        let cfg = HeaderConfig::new(&p);
+        let mut rng = Rng::from_seed(7);
+        for kind in KINDS {
+            let len = fixed_message_len(kind);
+            assert_eq!(cfg.random_trailer(kind, len, &mut rng), -1);
+            assert_eq!(cfg.trailer_len(kind, len, &mut rng), 0);
+        }
+    }
+
+    #[test]
+    fn trailer_len_matches_go_formula_when_enabled() {
+        let p = awg_params();
+        let cfg = HeaderConfig::new(&p);
+        let mut got_rng = Rng::from_seed(99);
+        let mut want_rng = Rng::from_seed(99);
+        for kind in KINDS {
+            let msg = fixed_message_len(kind);
+            let packet_size = cfg.padding_len(kind) + msg;
+            let window = expected_window(kind, &cfg);
+            let got = cfg.random_trailer(kind, msg, &mut got_rng);
+            let want = go_random_trailer(window, packet_size, &mut want_rng);
+            assert_eq!(got, want, "kind {kind:?}");
+            assert!(got >= 0, "kind {kind:?}");
+            assert!(got < (window as i64 - packet_size as i64), "kind {kind:?}");
+        }
+    }
+
+    #[test]
+    fn trailer_len_zero_when_packet_exceeds_window() {
+        // Peer window pinned below `S4 + transport size`, but cookie replies
+        // still use `DefaultUdpWindow`.
+        let p = awg_params();
+        let cfg = HeaderConfig::with_udp_window(&p, 10);
+        let mut rng = Rng::from_seed(5);
+        assert_eq!(
+            cfg.random_trailer(MessageKind::Transport, MESSAGE_TRANSPORT_SIZE, &mut rng),
+            0
+        );
+
+        let mut got_rng = Rng::from_seed(5);
+        let mut want_rng = Rng::from_seed(5);
+        let cookie_packet = cfg.padding_len(MessageKind::Cookie) + MESSAGE_COOKIE_REPLY_SIZE;
+        assert_eq!(
+            cfg.random_trailer(MessageKind::Cookie, MESSAGE_COOKIE_REPLY_SIZE, &mut got_rng),
+            go_random_trailer(DEFAULT_UDP_WINDOW, cookie_packet, &mut want_rng)
+        );
+    }
+
+    #[test]
+    fn set_udp_window_changes_peer_kinds_only() {
+        let p = awg_params();
+        let mut cfg = HeaderConfig::new(&p);
+        assert_eq!(cfg.udp_window(), DEFAULT_UDP_WINDOW);
+        cfg.set_udp_window(1000);
+        assert_eq!(cfg.udp_window(), 1000);
+        assert_eq!(
+            expected_window(MessageKind::Cookie, &cfg),
+            DEFAULT_UDP_WINDOW
+        );
+        assert_eq!(expected_window(MessageKind::Transport, &cfg), 1000);
+    }
+
+    #[test]
+    fn full_wire_layout_places_message_at_s() {
+        let p = AwgParams {
+            s1: 16,
+            ..AwgParams::default()
+        };
+        let cfg = HeaderConfig::new(&p);
+
+        let pad = [0xEEu8; 16];
+        let message = [0xABu8; MESSAGE_INITIATION_SIZE];
+        let trailer = [0xCDu8; 4];
+        let mut buf =
+            vec![0u8; cfg.wire_len(MessageKind::Initiation, message.len(), trailer.len())];
+        let (m_off, t_off) = cfg.file_offsets(MessageKind::Initiation, message.len());
+        buf[..m_off].copy_from_slice(&pad);
+        buf[m_off..m_off + message.len()].copy_from_slice(&message);
+        buf[t_off..].copy_from_slice(&trailer);
+
+        assert_eq!(m_off, 16);
+        assert_eq!(t_off, 16 + MESSAGE_INITIATION_SIZE);
+        assert_eq!(&buf[..m_off], &pad[..]);
+        assert_eq!(&buf[m_off..t_off], &message[..]);
+        assert_eq!(&buf[t_off..], &trailer[..]);
+    }
+
+    #[test]
+    fn standard_config_is_plain_wireguard_layout() {
+        let p = AwgParams::default();
+        let cfg = HeaderConfig::new(&p);
+        let mut rng = Rng::from_seed(3);
+        let kinds_types = [
+            (MessageKind::Initiation, MESSAGE_INITIATION_TYPE),
+            (MessageKind::Response, MESSAGE_RESPONSE_TYPE),
+            (MessageKind::Cookie, 3),
+            (MessageKind::Transport, MESSAGE_TRANSPORT_TYPE),
+        ];
+        for (kind, expected_type) in kinds_types {
+            assert_eq!(cfg.padding_len(kind), 0);
+            assert_eq!(cfg.pick_type(kind, &mut rng), expected_type);
+            assert_eq!(cfg.trailer_len(kind, fixed_message_len(kind), &mut rng), 0);
+            assert_eq!(
+                cfg.wire_len(kind, fixed_message_len(kind), 0),
+                fixed_message_len(kind)
+            );
+            assert_eq!(
+                cfg.file_offsets(kind, fixed_message_len(kind)),
+                (0, fixed_message_len(kind))
+            );
+        }
+    }
+
+    #[test]
+    fn validate_header_config_rules() {
+        assert!(validate_header_config(&AwgParams::default()).is_ok());
+
+        let overlap = AwgParams {
+            h2: UintRange::from_u32(1, 1),
+            ..AwgParams::default()
+        };
+        assert!(validate_header_config(&overlap).is_err());
+
+        let mut hp = AwgParams {
+            s1: HEADER_CIPHER_NONCE_SIZE,
+            ..AwgParams::default()
+        };
+        assert!(
+            validate_header_config(&hp).is_ok(),
+            "S1=12 with no HP key is fine"
+        );
+        hp.header_protection_key = HeaderCipherKey::from_bytes([1u8; 32]);
+        hp.s1 = HEADER_CIPHER_NONCE_SIZE - 1;
+        assert!(validate_header_config(&hp).is_err());
+        hp.s1 = HEADER_CIPHER_NONCE_SIZE;
+        hp.s2 = HEADER_CIPHER_NONCE_SIZE;
+        hp.s3 = HEADER_CIPHER_NONCE_SIZE;
+        hp.s4 = HEADER_CIPHER_NONCE_SIZE;
+        assert!(validate_header_config(&hp).is_ok());
+    }
+}

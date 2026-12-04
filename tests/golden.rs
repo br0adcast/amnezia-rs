@@ -1,0 +1,513 @@
+//! Byte-level golden-vector tests.
+//!
+//! The vectors in `tests/golden/vectors/` are produced by the Go reference
+//! generator in `tools/golden` (`go run . -out ../../tests/golden/vectors`).
+//! Every random field (ephemeral keys, indices, timestamp, cookie) is recorded
+//! in the sibling `.json`, so these tests recompute the actual cryptography
+//! rather than comparing random packet bytes blindly.
+//!
+//! Set `GOLDEN_VECTORS` to load a different directory (e.g. a scratch
+//! regeneration in `/tmp`).
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use amnezia_rs::awg::{HeaderProtectionCipher, ObfChain};
+use amnezia_rs::crypto::{
+    blake2s128, blake2s256_concat, ChaCha20Poly1305Cipher, HeaderCipherKey, PresharedKey,
+    PrivateKey, PublicKey, XChaCha20Poly1305Cipher,
+};
+use amnezia_rs::device::noise::{
+    initial_chain_key, initial_hash, kdf1, kdf2, kdf3, mix_hash, Handshake, MessageCookieReply,
+    MessageInitiation, MessageResponse, MessageTransport, MESSAGE_TRANSPORT_HEADER_SIZE,
+    WG_LABEL_COOKIE, WG_LABEL_MAC1, ZERO_NONCE,
+};
+use amnezia_rs::util::{hex_decode, hex_decode_exact, hex_encode};
+use serde_json::Value;
+
+fn vectors_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("GOLDEN_VECTORS") {
+        return PathBuf::from(dir);
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden/vectors")
+}
+
+struct Vector {
+    json: Value,
+    bin: Vec<u8>,
+}
+
+fn load(name: &str) -> Vector {
+    let dir = vectors_dir();
+    let json_path = dir.join(format!("{name}.json"));
+    let bin_path = dir.join(format!("{name}.bin"));
+    let json: Value = serde_json::from_str(
+        &std::fs::read_to_string(&json_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", json_path.display())),
+    )
+    .unwrap_or_else(|e| panic!("parse {}: {e}", json_path.display()));
+    let bin =
+        std::fs::read(&bin_path).unwrap_or_else(|e| panic!("read {}: {e}", bin_path.display()));
+    Vector { json, bin }
+}
+
+fn field<'a>(v: &'a Vector, key: &str) -> &'a Value {
+    v.json
+        .get(key)
+        .unwrap_or_else(|| panic!("vector {} missing field {key}", v.json["kind"]))
+}
+
+fn hex_field(v: &Vector, key: &str) -> Vec<u8> {
+    hex_decode(field(v, key).as_str().unwrap()).unwrap()
+}
+
+fn hex_opt(v: &Vector, key: &str) -> Option<Vec<u8>> {
+    v.json
+        .get(key)
+        .and_then(|x| x.as_str())
+        .map(|s| hex_decode(s).unwrap())
+}
+
+fn hex32(hex_str: &str) -> [u8; 32] {
+    hex_decode_exact::<32>(hex_str).unwrap()
+}
+
+fn pubkey(v: &Vector, key: &str) -> PublicKey {
+    PublicKey::from_hex(field(v, key).as_str().unwrap()).unwrap()
+}
+
+fn privkey(v: &Vector, key: &str) -> PrivateKey {
+    PrivateKey::from_hex(field(v, key).as_str().unwrap()).unwrap()
+}
+
+fn psk(v: &Vector) -> PresharedKey {
+    PresharedKey::from_hex(field(v, "preshared_key").as_str().unwrap()).unwrap()
+}
+
+fn u32_field(v: &Vector, key: &str) -> u32 {
+    field(v, key).as_u64().unwrap() as u32
+}
+
+/// Recomputes MAC1 for a message whose last 32 bytes are `mac1 || mac2`.
+fn recompute_mac1(recipient: &PublicKey, packet: &[u8]) -> [u8; 16] {
+    let key = blake2s256_concat(WG_LABEL_MAC1.as_bytes(), recipient.as_bytes());
+    let smac1 = packet.len() - 32;
+    blake2s128(&key, &packet[..smac1])
+}
+
+/// Recomputes MAC2 (keyed by the 16-byte cookie) over `packet[..len-16]`.
+fn recompute_mac2(cookie: &[u8], packet: &[u8]) -> [u8; 16] {
+    let smac2 = packet.len() - 16;
+    blake2s128(cookie, &packet[..smac2])
+}
+
+/// Replays the initiator side of the handshake from the recorded ephemerals and
+/// returns the derived send key. Verifies the static, timestamp and empty AEADs
+/// along the way.
+fn derive_initiator_send_key(
+    init: &Vector,
+    resp: &Vector,
+    msg_i: &MessageInitiation,
+    msg_r: &MessageResponse,
+) -> [u8; 32] {
+    let init_priv = privkey(init, "initiator_static_private");
+    let resp_pub = pubkey(init, "responder_static_public");
+    let pre_shared = psk(init);
+
+    let a_eph = privkey(init, "ephemeral_private");
+    let a_eph_pub = pubkey(init, "ephemeral_public");
+    let b_eph_pub = pubkey(resp, "ephemeral_public");
+    assert_eq!(a_eph.public_key(), a_eph_pub, "recorded ephemeral mismatch");
+
+    let mut hash = initial_hash();
+    let mut ck = initial_chain_key();
+
+    hash = mix_hash(&hash, resp_pub.as_bytes());
+    hash = mix_hash(&hash, a_eph_pub.as_bytes());
+    ck = kdf1(&ck, a_eph_pub.as_bytes());
+
+    // Encrypted static key.
+    let mut ss = a_eph.shared_secret(&resp_pub).unwrap();
+    let (next_ck, mut key) = kdf2(&ck, &ss);
+    ck = next_ck;
+    ss.fill(0);
+    let mut static_pt = [0u8; 32];
+    ChaCha20Poly1305Cipher::new(&key)
+        .open(&mut static_pt, &ZERO_NONCE, &hash, &msg_i.static_)
+        .expect("initiation static must decrypt");
+    key.fill(0);
+    assert_eq!(
+        static_pt,
+        *init_priv.public_key().as_bytes(),
+        "static plaintext"
+    );
+    hash = mix_hash(&hash, &msg_i.static_);
+
+    // Encrypted timestamp.
+    let mut ss = init_priv.shared_secret(&resp_pub).unwrap();
+    let (next_ck, mut key) = kdf2(&ck, &ss);
+    ck = next_ck;
+    ss.fill(0);
+    let mut timestamp = [0u8; 12];
+    ChaCha20Poly1305Cipher::new(&key)
+        .open(&mut timestamp, &ZERO_NONCE, &hash, &msg_i.timestamp)
+        .expect("initiation timestamp must decrypt");
+    key.fill(0);
+    assert_eq!(
+        timestamp.to_vec(),
+        hex_field(init, "timestamp"),
+        "timestamp plaintext"
+    );
+    hash = mix_hash(&hash, &msg_i.timestamp);
+
+    // Response: finish the 3-way DH and authenticate the empty payload.
+    hash = mix_hash(&hash, b_eph_pub.as_bytes());
+    ck = kdf1(&ck, b_eph_pub.as_bytes());
+    let mut ss = a_eph.shared_secret(&b_eph_pub).unwrap();
+    ck = kdf1(&ck, &ss);
+    ss.fill(0);
+    let mut ss = init_priv.shared_secret(&b_eph_pub).unwrap();
+    ck = kdf1(&ck, &ss);
+    ss.fill(0);
+    let (next_ck, tau, mut key) = kdf3(&ck, pre_shared.as_bytes());
+    ck = next_ck;
+    hash = mix_hash(&hash, &tau);
+    let mut empty: [u8; 0] = [];
+    ChaCha20Poly1305Cipher::new(&key)
+        .open(&mut empty, &ZERO_NONCE, &hash, &msg_r.empty)
+        .expect("response empty payload must authenticate");
+    key.fill(0);
+
+    let (send_key, _recv_key) = kdf2(&ck, &[]);
+    send_key
+}
+
+#[test]
+fn initiation_macs_and_full_handshake_decrypt() {
+    let init = load("initiation");
+    let msg = MessageInitiation::from_bytes(&init.bin).unwrap();
+
+    // MAC1 must recompute against the responder's public key.
+    let expected = recompute_mac1(&pubkey(&init, "recipient_public"), &init.bin);
+    assert_eq!(expected, msg.mac1, "initiation mac1");
+    assert_eq!(msg.mac2, [0u8; 16], "initiation mac2 (no cookie yet)");
+
+    // MAC1 must actually cover the packet: flipping a covered byte breaks it.
+    let mut tampered = init.bin.clone();
+    tampered[20] ^= 0x40;
+    assert_ne!(
+        recompute_mac1(&pubkey(&init, "recipient_public"), &tampered),
+        msg.mac1
+    );
+
+    // Full responder-side consume: decrypts static + timestamp and checks
+    // replay/flood state.
+    let init_pub = pubkey(&init, "initiator_static_public");
+    let resp_priv = privkey(&init, "responder_static_private");
+    let ss = resp_priv.shared_secret(&init_pub).unwrap();
+    let mut hs = Handshake::new(psk(&init), init_pub, ss);
+    let consumed = hs
+        .consume_initiation(&resp_priv, &msg, Instant::now())
+        .expect("responder must consume initiation");
+    assert_eq!(consumed.peer_static, init_pub);
+    assert_eq!(consumed.sender, u32_field(&init, "sender"));
+    assert_eq!(
+        consumed.timestamp.to_bytes().to_vec(),
+        hex_field(&init, "timestamp")
+    );
+
+    // A tampered static field must be rejected.
+    let mut bad = msg;
+    bad.static_[0] ^= 0x01;
+    let mut hs2 = Handshake::new(psk(&init), init_pub, ss);
+    assert!(hs2
+        .consume_initiation(&resp_priv, &bad, Instant::now())
+        .is_err());
+}
+
+#[test]
+fn response_macs_and_full_initiator_transcript() {
+    let init = load("initiation");
+    let resp = load("response");
+    let msg_i = MessageInitiation::from_bytes(&init.bin).unwrap();
+    let msg_r = MessageResponse::from_bytes(&resp.bin).unwrap();
+
+    let expected = recompute_mac1(&pubkey(&resp, "recipient_public"), &resp.bin);
+    assert_eq!(expected, msg_r.mac1, "response mac1");
+    assert_eq!(msg_r.mac2, [0u8; 16], "response mac2 (no cookie yet)");
+
+    // Replay the whole initiator transcript and derive the transport key.
+    let derived = derive_initiator_send_key(&init, &resp, &msg_i, &msg_r);
+
+    // Cross-check against the key the Go device actually used.
+    let t0 = load("transport_0");
+    assert_eq!(derived.to_vec(), hex_field(&t0, "key"), "derived send key");
+}
+
+#[test]
+fn cookie_reply_decrypts_and_retry_adds_valid_mac2() {
+    let cookie_vec = load("cookie_reply");
+    let reply = MessageCookieReply::from_bytes(&cookie_vec.bin).unwrap();
+
+    let b_pub = pubkey(&cookie_vec, "recipient_public");
+    let enc_key = blake2s256_concat(WG_LABEL_COOKIE.as_bytes(), b_pub.as_bytes());
+    let aad = hex_field(&cookie_vec, "cookie_aad");
+    let mut cookie = [0u8; 16];
+    XChaCha20Poly1305Cipher::new(&enc_key)
+        .open(&mut cookie, &reply.nonce, &aad, &reply.cookie)
+        .expect("cookie reply must decrypt");
+    assert_eq!(
+        cookie.to_vec(),
+        hex_field(&cookie_vec, "cookie"),
+        "cookie plaintext"
+    );
+
+    // Wrong AAD must fail.
+    let mut bad_aad = aad.clone();
+    bad_aad[0] ^= 1;
+    assert!(XChaCha20Poly1305Cipher::new(&enc_key)
+        .open(&mut cookie, &reply.nonce, &bad_aad, &reply.cookie)
+        .is_err());
+
+    // The retry initiation carries MAC2 keyed by the recovered cookie.
+    let retry = load("initiation_retry");
+    let msg = MessageInitiation::from_bytes(&retry.bin).unwrap();
+    assert_eq!(
+        recompute_mac1(&pubkey(&retry, "recipient_public"), &retry.bin),
+        msg.mac1,
+        "retry mac1"
+    );
+    assert_eq!(recompute_mac2(&cookie, &retry.bin), msg.mac2, "retry mac2");
+    assert_ne!(msg.mac2, [0u8; 16]);
+}
+
+#[test]
+fn transport_vectors_decrypt_and_reject_tampering() {
+    let init = load("initiation");
+    let resp = load("response");
+    let msg_i = MessageInitiation::from_bytes(&init.bin).unwrap();
+    let msg_r = MessageResponse::from_bytes(&resp.bin).unwrap();
+    let derived = derive_initiator_send_key(&init, &resp, &msg_i, &msg_r);
+
+    for counter in 0u64..3 {
+        let tv = load(&format!("transport_{counter}"));
+        let msg = MessageTransport::from_bytes(&tv.bin).unwrap();
+        assert_eq!(msg.counter, counter, "transport counter");
+        assert_eq!(
+            msg.receiver,
+            u32_field(&tv, "receiver"),
+            "transport receiver"
+        );
+
+        let key = hex32(tv.json["key"].as_str().unwrap());
+        assert_eq!(
+            key, derived,
+            "transport key matches full-handshake derivation"
+        );
+
+        let expected_plaintext = hex_opt(&tv, "plaintext").unwrap_or_default();
+        let mut plaintext = vec![0u8; msg.content.len() - 16];
+        ChaCha20Poly1305Cipher::new(&key)
+            .open(&mut plaintext, &counter_nonce(counter), &[], &msg.content)
+            .unwrap_or_else(|e| panic!("transport_{counter} decrypt: {e:?}"));
+        assert_eq!(
+            plaintext, expected_plaintext,
+            "transport_{counter} plaintext"
+        );
+
+        // Tampering with the ciphertext or tag must be rejected.
+        let mut bad = msg.content.clone();
+        bad[0] ^= 0x01;
+        assert!(ChaCha20Poly1305Cipher::new(&key)
+            .open(&mut plaintext, &counter_nonce(counter), &[], &bad)
+            .is_err());
+        let mut bad_tag = msg.content.clone();
+        let last = bad_tag.len() - 1;
+        bad_tag[last] ^= 0x01;
+        assert!(ChaCha20Poly1305Cipher::new(&key)
+            .open(&mut plaintext, &counter_nonce(counter), &[], &bad_tag)
+            .is_err());
+    }
+}
+
+fn counter_nonce(counter: u64) -> [u8; 12] {
+    let mut nonce = [0u8; 12];
+    nonce[4..].copy_from_slice(&counter.to_le_bytes());
+    nonce
+}
+
+/// Cross-checks the Rust obf chain against the Go reference vectors emitted by
+/// `tools/golden` (`gen_obf.go` -> `obf.json`).
+///
+/// Deterministic tags (`b`/`d`/`ds`/`dz`/`t`) must reproduce byte-for-byte,
+/// including the injected timestamp. Random tags (`r`/`rc`/`rd`) are checked for
+/// the recorded length plus the charset/digit post-processing only, since Go
+/// reads `crypto/rand`.
+#[test]
+fn obf_vectors_match_go_reference() {
+    let dir = vectors_dir();
+    let path = dir.join("obf.json");
+    let json: Value = serde_json::from_str(
+        &std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display())),
+    )
+    .unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+    let entries = json["entries"].as_array().expect("entries array");
+    assert!(!entries.is_empty(), "no obf entries");
+
+    for entry in entries {
+        let tag = entry["tag"].as_str().unwrap();
+        let arg = entry["arg"].as_str().unwrap();
+        let src = hex_decode(entry["src"].as_str().unwrap()).unwrap();
+        assert_eq!(src.len(), entry["src_len"].as_u64().unwrap() as usize);
+        let spec = if arg.is_empty() {
+            format!("<{tag}>")
+        } else {
+            format!("<{tag} {arg}>")
+        };
+        let now = entry
+            .get("now")
+            .and_then(Value::as_u64)
+            .map(|v| v as u32)
+            .unwrap_or(0);
+
+        let mut chain = ObfChain::parse_seeded(&spec, 0, now)
+            .unwrap_or_else(|e| panic!("parse {spec}: {e}"))
+            .unwrap_or_else(|| panic!("{spec} produced no chain"));
+
+        let obf_len = entry["obf_len"].as_u64().unwrap() as usize;
+        assert_eq!(chain.obfuscated_len(src.len()), obf_len, "spec {spec}");
+
+        let mut dst = vec![0u8; obf_len];
+        chain.obfuscate(&mut dst, &src);
+        assert_eq!(
+            chain.deobfuscated_len(dst.len()),
+            entry["deobf_len"].as_u64().unwrap() as usize,
+            "spec {spec}"
+        );
+
+        let mut back = vec![0u8; chain.deobfuscated_len(dst.len())];
+        assert!(
+            chain.deobfuscate(&mut back, &dst),
+            "spec {spec} deobfuscate"
+        );
+
+        if entry["random"].as_bool().unwrap() {
+            match tag {
+                "rc" => assert!(
+                    dst.iter().all(|b| b.is_ascii_alphabetic()),
+                    "spec {spec} charset"
+                ),
+                "rd" => assert!(dst.iter().all(|b| b.is_ascii_digit()), "spec {spec} digits"),
+                _ => {}
+            }
+        } else {
+            let out = entry["out"].as_str().unwrap_or("");
+            assert_eq!(hex_encode(&dst), out, "spec {spec} byte mismatch");
+            match tag {
+                "d" | "ds" => assert_eq!(back, src, "spec {spec} roundtrip"),
+                _ => assert!(back.is_empty(), "spec {spec} dynamic payload"),
+            }
+        }
+    }
+}
+
+#[test]
+fn hdrprot_vectors_match_go_reference() {
+    let dir = vectors_dir();
+    let path = dir.join("hdrprot.json");
+    let json: Value = serde_json::from_str(
+        &std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display())),
+    )
+    .unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+
+    let key = HeaderCipherKey::from_bytes(hex32(json["key"].as_str().unwrap()));
+    assert!(!key.is_zero());
+    let entries = json["entries"].as_array().expect("entries array");
+    assert_eq!(entries.len(), 4, "one entry per message kind");
+
+    for entry in entries {
+        let kind = entry["kind"].as_str().unwrap();
+        let pad = hex_decode(entry["pad"].as_str().unwrap()).unwrap();
+        let message = hex_decode(entry["message"].as_str().unwrap()).unwrap();
+        let protected = hex_decode(entry["protected"].as_str().unwrap()).unwrap();
+        let trailer = hex_decode(entry["trailer"].as_str().unwrap()).unwrap();
+        assert!(
+            pad.len() >= 12,
+            "kind {kind}: S-pad must supply a 12-byte nonce"
+        );
+
+        // The XOR slice depends on the kind: initiation/response/cookie protect
+        // the whole packed message; transport protects only the 16-byte
+        // Type/Receiver/Counter header (`send.go:170,227,275,594,640`).
+        match kind {
+            "transport" => {
+                assert_eq!(
+                    message.len(),
+                    MESSAGE_TRANSPORT_HEADER_SIZE,
+                    "transport HP covers exactly the 16-byte header"
+                );
+                assert!(
+                    !trailer.is_empty(),
+                    "transport must carry an untouched sealed body"
+                );
+            }
+            "initiation" | "response" | "cookie" => {
+                assert!(
+                    !message.is_empty(),
+                    "kind {kind}: whole-message protection expected"
+                );
+            }
+            other => panic!("unexpected kind {other}"),
+        }
+
+        // The nonce is the first 12 bytes of the S-pad, per
+        // `send.go:165,222,270,632`.
+        let salt: [u8; 12] = pad[..12].try_into().unwrap();
+        let cip = HeaderProtectionCipher::new(&key, &salt).expect("key set");
+        assert!(
+            HeaderProtectionCipher::from_pad(&key, &pad).is_some(),
+            "kind {kind}: from_pad"
+        );
+
+        let mut buf = Vec::with_capacity(pad.len() + message.len() + trailer.len());
+        buf.extend_from_slice(&pad);
+        buf.extend_from_slice(&message);
+        buf.extend_from_slice(&trailer);
+        let (m_off, t_off) = (pad.len(), pad.len() + message.len());
+
+        cip.apply(&mut buf[m_off..t_off]);
+        assert_eq!(
+            hex_encode(&buf[m_off..t_off]),
+            hex_encode(&protected),
+            "kind {kind}: protected bytes mismatch"
+        );
+        assert_eq!(&buf[..m_off], &pad[..], "kind {kind}: pad touched");
+        assert_eq!(&buf[t_off..], &trailer[..], "kind {kind}: trailer touched");
+
+        cip.apply(&mut buf[m_off..t_off]);
+        assert_eq!(&buf[m_off..t_off], &message[..], "kind {kind}: roundtrip");
+    }
+}
+
+#[test]
+fn vector_inventory_is_complete() {
+    for name in [
+        "initiation",
+        "response",
+        "cookie_reply",
+        "initiation_retry",
+        "transport_0",
+        "transport_1",
+        "transport_2",
+    ] {
+        let v = load(name);
+        assert!(!v.bin.is_empty(), "{name} bin empty");
+        assert!(!v.json["kind"].as_str().unwrap().is_empty());
+        assert_eq!(v.json["file"].as_str().unwrap(), format!("{name}.bin"));
+        // A couple of sanity checks on the committed static labels.
+        assert!(v.json["initiator_static_public"].as_str().is_some());
+        assert!(v.json["responder_static_public"].as_str().is_some());
+    }
+    // Keep the hex helper exercised.
+    assert_eq!(hex_encode(&[0x00, 0xff]), "00ff");
+}

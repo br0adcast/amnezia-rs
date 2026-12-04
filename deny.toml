@@ -1,0 +1,24 @@
+# Dependency policy for amnezia-rs (pure-Rust dependency baseline).
+[graph]
+all-features = true
+exclude-dev = false
+exclude-unpublished = false
+
+[licenses]
+include-dev = true
+include-build = true
+confidence-threshold = 0.8
+allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib"]
+
+[licenses.private]
+ignore = false
+
+[bans]
+multiple-versions = "warn"
+multiple-versions-include-dev = true
+wildcards = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

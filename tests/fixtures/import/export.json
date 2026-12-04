@@ -1,0 +1,39 @@
+{
+    "containers": [
+        {
+            "container": "amnezia-awg",
+            "AmneziaWG": {
+                "port": "51820",
+                "transport_proto": "udp",
+                "protocol_version": "3.1",
+                "Jc": "4",
+                "Jmin": "10",
+                "Jmax": "50",
+                "S1": "56",
+                "S2": "85",
+                "S3": "61",
+                "S4": "12",
+                "H1": "1",
+                "H2": "2",
+                "H3": "3",
+                "H4": "4",
+                "I1": "<b 0xf6ab3267fa>",
+                "HeaderProtectionKey": "YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn8=",
+                "ContentPaddingAddition": "10-100",
+                "RekeyAfterTime": "100-120",
+                "RekeyTimeout": "3-7",
+                "RejectAfterTime": "150-180",
+                "KeepaliveTimeout": "5-15",
+                "MaxHandshakeAttempts": "15-20",
+                "RandomTrailers": "on",
+                "DisableCookies": "on",
+                "last_config": "{\n    \"hostName\": \"192.0.2.1\",\n    \"port\": 51820,\n    \"client_ip\": \"10.8.1.2\",\n    \"client_priv_key\": \"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\",\n    \"server_pub_key\": \"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=\",\n    \"psk_key\": \"QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8=\",\n    \"allowed_ips\": [\n        \"0.0.0.0/0\",\n        \"::/0\"\n    ],\n    \"persistent_keep_alive\": \"25-35\",\n    \"config\": \"[Interface]\\nAddress = 10.8.1.2/32\\nDNS = 1.1.1.1, 1.0.0.1\\nPrivateKey = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\\nJc = 4\\nJmin = 10\\nJmax = 50\\nS1 = 56\\nS2 = 85\\nS3 = 61\\nS4 = 12\\nH1 = 1\\nH2 = 2\\nH3 = 3\\nH4 = 4\\nI1 = <b 0xf6ab3267fa>\\nI2 = \\nI3 = \\nI4 = \\nI5 = \\nHeaderProtectionKey = YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn8=\\nContentPaddingAddition = 10-100\\nRekeyAfterTime = 100-120\\nRekeyTimeout = 3-7\\nRejectAfterTime = 150-180\\nKeepaliveTimeout = 5-15\\nMaxHandshakeAttempts = 15-20\\nRandomTrailers = on\\nDisableCookies = on\\n\\n[Peer]\\nPublicKey = ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=\\nPresharedKey = QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8=\\nAllowedIPs = 0.0.0.0/0, ::/0\\nEndpoint = 192.0.2.1:51820\\nPersistentKeepalive = 25-35\\n\"\n}"
+            }
+        }
+    ],
+    "defaultContainer": "amnezia-awg",
+    "description": "Test server",
+    "dns1": "1.1.1.1",
+    "dns2": "1.0.0.1",
+    "hostName": "192.0.2.1"
+}

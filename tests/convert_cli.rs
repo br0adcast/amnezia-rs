@@ -1,0 +1,303 @@
+//! `amnezia-rs convert` as the container's entrypoint runs it: the files it
+//! writes, their mode, and the notes on standard error.
+
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+const BIN: &str = env!("CARGO_BIN_EXE_amnezia-rs");
+
+/// Builds a 32-byte deterministic base64 test key from `[start..start+32]`.
+fn seq_b64(start: u8) -> String {
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes: [u8; 32] = std::array::from_fn(|i| start.wrapping_add(i as u8));
+    let mut out = String::with_capacity(44);
+    for chunk in bytes.chunks(3) {
+        let (b0, b1) = (chunk[0] as usize, chunk[1] as usize);
+        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64[(n >> 18) & 0x3f] as char);
+        out.push(B64[(n >> 12) & 0x3f] as char);
+        out.push(B64[(n >> 6) & 0x3f] as char);
+        out.push(if chunk.len() == 3 {
+            B64[n & 0x3f] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// A bare client config without a tunnel address (synthetic test keys).
+fn no_address_json() -> String {
+    let priv_key = "11".repeat(32);
+    let pub_key = "22".repeat(32);
+    format!(
+        r#"{{"client_priv_key":"{priv_key}","server_pub_key":"{pub_key}","endpoint":"192.0.2.9:1234"}}"#
+    )
+}
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join(name)
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("awg-convert-cli-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn run(args: &[&str], stdin: Option<&str>) -> Output {
+    let mut child = Command::new(BIN)
+        .arg("convert")
+        .args(args)
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if let Some(text) = stdin {
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+    }
+    child.wait_with_output().unwrap()
+}
+
+fn mode(path: &Path) -> u32 {
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn writes_the_profile_and_the_addresses_with_mode_0600() {
+    let dir = scratch("files");
+    let (out, addr) = (dir.join("awg0.conf"), dir.join("awg0.addr"));
+    std::fs::write(&out, "old").unwrap();
+    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let input = fixture("amnezia_awg_client.json");
+    let output = run(
+        &[
+            input.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--address-out",
+            addr.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(std::fs::read_to_string(&out)
+        .unwrap()
+        .starts_with("mtu=1280\nprivate_key="));
+    assert_eq!(std::fs::read_to_string(&addr).unwrap(), "10.8.1.2/32\n");
+    assert_eq!((mode(&out), mode(&addr)), (0o600, 0o600));
+    assert_eq!(stderr(&output), "note: input: Amnezia JSON export\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn no_mtu_leaves_the_line_out_and_says_so() {
+    let dir = scratch("no-mtu");
+    let out = dir.join("awg0.conf");
+    let input = fixture("amnezia_awg_client.json");
+    let output = run(
+        &[
+            input.to_str().unwrap(),
+            "--no-mtu",
+            "--out",
+            out.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert!(
+        text.starts_with("private_key=") && !text.contains("mtu="),
+        "{text}"
+    );
+    assert_eq!(
+        stderr(&output),
+        "note: input: Amnezia JSON export\nnote: mtu 1280 from the profile left out\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reads_standard_input_for_a_dash() {
+    let text = std::fs::read_to_string(fixture("amnezia_awg_client.json")).unwrap();
+    let output = run(&["-"], Some(&text));
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(String::from_utf8_lossy(&output.stdout).starts_with("mtu=1280\nprivate_key="));
+}
+
+#[test]
+fn a_bad_input_fails_and_writes_nothing() {
+    let dir = scratch("bad");
+    let out = dir.join("awg0.conf");
+    let output = run(&["-", "--out", out.to_str().unwrap()], Some("{not json"));
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).starts_with("amnezia-rs convert: "),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!out.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn address_out_without_an_address_fails_and_writes_nothing() {
+    let dir = scratch("no-address");
+    let (out, addr) = (dir.join("awg0.conf"), dir.join("awg0.addr"));
+    let output = run(
+        &[
+            "-",
+            "--out",
+            out.to_str().unwrap(),
+            "--address-out",
+            addr.to_str().unwrap(),
+        ],
+        Some(&no_address_json()),
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("no tunnel address"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!out.exists() && !addr.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn convert_server_conf_multi_peer_without_endpoints() {
+    let dir = scratch("server-multi");
+    let (input, out, addr) = (
+        dir.join("server.conf"),
+        dir.join("awg0.conf"),
+        dir.join("awg0.addr"),
+    );
+    let priv_b64 = seq_b64(0x00);
+    let peer1_pub = seq_b64(0x20);
+    let peer1_psk = seq_b64(0x40);
+    let peer2_pub = "d0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeef";
+    let peer2_psk = "3333333333333333333333333333333333333333333333333333333333333333";
+    std::fs::write(
+        &input,
+        format!(
+            "[Interface]\n\
+             PrivateKey = {priv_b64}\n\
+             Address = 10.8.0.1/24\n\
+             ListenPort = 51820\n\
+             Jc = 4\n\
+             S1 = 56\n\
+             S2 = 85\n\
+             S3 = 61\n\
+             S4 = 12\n\
+             H1 = 1\n\
+             H2 = 2\n\
+             H3 = 3\n\
+             H4 = 4\n\
+             \n\
+             [Peer]\n\
+             PublicKey = {peer1_pub}\n\
+             PresharedKey = {peer1_psk}\n\
+             AllowedIPs = 10.8.0.2/32\n\
+             \n\
+             [Peer]\n\
+             PublicKey = {peer2_pub}\n\
+             PresharedKey = {peer2_psk}\n\
+             AllowedIPs = 10.8.0.3/32\n"
+        ),
+    )
+    .unwrap();
+    let output = run(
+        &[
+            input.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--address-out",
+            addr.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let body = std::fs::read_to_string(&out).unwrap();
+    assert!(body.contains("listen_port=51820\n"), "{body}");
+    assert!(!body.contains("endpoint="), "{body}");
+    assert!(body.contains("allowed_ip=10.8.0.2/32\n"), "{body}");
+    assert!(body.contains("allowed_ip=10.8.0.3/32\n"), "{body}");
+    assert_eq!(std::fs::read_to_string(&addr).unwrap(), "10.8.0.1/24\n");
+    assert_eq!((mode(&out), mode(&addr)), (0o600, 0o600));
+    assert_eq!(stderr(&output), "note: input: .conf file\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn convert_server_conf_zero_peers() {
+    let dir = scratch("server-zero");
+    let (out, addr) = (dir.join("awg0.conf"), dir.join("awg0.addr"));
+    let priv_b64 = seq_b64(0x00);
+    let conf = format!(
+        "[Interface]\n\
+         PrivateKey = {priv_b64}\n\
+         Address = 10.8.0.1/24\n\
+         ListenPort = 51820\n"
+    );
+    let output = run(
+        &[
+            "-",
+            "--out",
+            out.to_str().unwrap(),
+            "--address-out",
+            addr.to_str().unwrap(),
+        ],
+        Some(&conf),
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let body = std::fs::read_to_string(&out).unwrap();
+    assert!(body.contains("listen_port=51820\n"), "{body}");
+    assert!(!body.contains("public_key="), "{body}");
+    assert_eq!(std::fs::read_to_string(&addr).unwrap(), "10.8.0.1/24\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn convert_server_conf_invalid_listen_port_rejected() {
+    let dir = scratch("server-bad-port");
+    let out = dir.join("awg0.conf");
+    let priv_b64 = seq_b64(0x00);
+    for port in ["99999", "abc"] {
+        let conf = format!(
+            "[Interface]\n\
+             PrivateKey = {priv_b64}\n\
+             Address = 10.8.0.1/24\n\
+             ListenPort = {port}\n"
+        );
+        let output = run(&["-", "--out", out.to_str().unwrap()], Some(&conf));
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            stderr(&output).contains("listen_port"),
+            "{}",
+            stderr(&output)
+        );
+        assert!(!out.exists());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

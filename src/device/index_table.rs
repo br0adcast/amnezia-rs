@@ -1,0 +1,200 @@
+//! Index table, ported from `third_party/amneziawg-go/device/indextable.go`.
+//!
+//! Maps random 32-bit indices to per-session entries (handshakes and keypairs).
+//! The entry value is generic so later tasks can store `Peer`/`Handshake`/
+//! `Keypair` structs (or a composed entry) without changing this module.
+
+use std::collections::HashMap;
+use std::fmt;
+
+/// Failure modes of [`IndexTable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexTableError {
+    /// The operating system random source could not be read.
+    Randomness,
+}
+
+impl fmt::Display for IndexTableError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            IndexTableError::Randomness => f.write_str("failed to gather randomness"),
+        }
+    }
+}
+
+impl std::error::Error for IndexTableError {}
+
+/// A random 32-bit index (`randUint32`). Endianness is arbitrary; the Go
+/// reference reads little-endian.
+fn rand_u32() -> Result<u32, IndexTableError> {
+    let mut bytes = [0u8; 4];
+    getrandom::fill(&mut bytes).map_err(|_| IndexTableError::Randomness)?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+/// A map from random indices to session entries (`IndexTable`).
+#[derive(Clone)]
+pub struct IndexTable<T> {
+    table: HashMap<u32, T>,
+    /// Bumped by every mutation that changes the contents, so a snapshot built
+    /// from an older value is known to be stale without comparing the data.
+    generation: u64,
+}
+
+impl<T> IndexTable<T> {
+    /// Creates an empty table (`Init`).
+    pub fn new() -> Self {
+        Self {
+            table: HashMap::new(),
+            generation: 0,
+        }
+    }
+
+    /// See the `generation` field.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Inserts `entry` under a freshly generated, unused random index and
+    /// returns that index (`NewIndexForHandshake`).
+    ///
+    /// Retries on collision or `0` (index `0` is reserved as the unset
+    /// sentinel).
+    pub fn new_index_for_handshake(&mut self, entry: T) -> Result<u32, IndexTableError> {
+        self.new_index_for_handshake_with(entry, rand_u32)
+    }
+
+    fn new_index_for_handshake_with(
+        &mut self,
+        entry: T,
+        mut next_rand: impl FnMut() -> Result<u32, IndexTableError>,
+    ) -> Result<u32, IndexTableError> {
+        loop {
+            let index = next_rand()?;
+            if index == 0 {
+                continue;
+            }
+            if let std::collections::hash_map::Entry::Vacant(slot) = self.table.entry(index) {
+                slot.insert(entry);
+                self.generation = self.generation.wrapping_add(1);
+                return Ok(index);
+            }
+        }
+    }
+
+    /// Looks up the entry stored under `index`, if any (`Lookup`).
+    pub fn lookup(&self, index: u32) -> Option<&T> {
+        self.table.get(&index)
+    }
+
+    /// Removes and returns the entry stored under `index`, if any (`Delete`).
+    pub fn delete(&mut self, index: u32) -> Option<T> {
+        let removed = self.table.remove(&index);
+        if removed.is_some() {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        removed
+    }
+
+    /// Replaces the entry at `index` with `new_entry`, returning the previous
+    /// entry (`SwapIndexForKeypair`).
+    ///
+    /// A missing index is a no-op that returns `None` — unlike
+    /// [`HashMap::insert`], it does **not** create the entry. The Go version
+    /// additionally rebuilds the entry shape (clearing `handshake`, keeping
+    /// `peer`); that is left to the caller since the entry type is generic.
+    pub fn swap_index_for_keypair(&mut self, index: u32, new_entry: T) -> Option<T> {
+        match self.table.get_mut(&index) {
+            Some(slot) => {
+                self.generation = self.generation.wrapping_add(1);
+                Some(std::mem::replace(slot, new_entry))
+            }
+            None => None,
+        }
+    }
+}
+
+impl<T> Default for IndexTable<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn insert_returns_lookupable_index() {
+        let mut table = IndexTable::new();
+        let index = table.new_index_for_handshake(10u32).unwrap();
+        assert_eq!(table.lookup(index), Some(&10));
+    }
+
+    #[test]
+    fn distinct_indices_for_many_entries() {
+        let mut table = IndexTable::new();
+        let mut seen = HashSet::new();
+        for value in 0..4096u32 {
+            let index = table.new_index_for_handshake(value).unwrap();
+            assert!(seen.insert(index), "duplicate index {index}");
+            assert_eq!(table.lookup(index), Some(&value));
+        }
+        assert_eq!(seen.len(), 4096);
+    }
+
+    #[test]
+    fn delete_removes_entry() {
+        let mut table = IndexTable::new();
+        let index = table.new_index_for_handshake("peer".to_string()).unwrap();
+        assert_eq!(table.lookup(index), Some(&"peer".to_string()));
+        assert_eq!(table.delete(index), Some("peer".to_string()));
+        assert_eq!(table.lookup(index), None);
+        assert_eq!(table.delete(index), None);
+    }
+
+    #[test]
+    fn lookup_missing_is_none() {
+        let table: IndexTable<u32> = IndexTable::new();
+        assert_eq!(table.lookup(0), None);
+        assert_eq!(table.lookup(u32::MAX), None);
+    }
+
+    #[test]
+    fn swap_on_missing_index_is_noop() {
+        let mut table: IndexTable<u32> = IndexTable::new();
+        assert_eq!(table.swap_index_for_keypair(123, 9), None);
+        assert_eq!(table.lookup(123), None);
+    }
+
+    #[test]
+    fn swap_on_present_index_replaces_and_returns_old() {
+        let mut table = IndexTable::new();
+        let index = table.new_index_for_handshake(1u32).unwrap();
+        assert_eq!(table.swap_index_for_keypair(index, 2), Some(1));
+        assert_eq!(table.lookup(index), Some(&2));
+    }
+
+    #[test]
+    fn non_copy_entry_values_work() {
+        let mut table = IndexTable::new();
+        let index = table.new_index_for_handshake(vec![1u8, 2, 3]).unwrap();
+        assert_eq!(table.lookup(index), Some(&vec![1u8, 2, 3]));
+        assert_eq!(table.delete(index), Some(vec![1u8, 2, 3]));
+        assert!(table.lookup(index).is_none());
+    }
+
+    #[test]
+    fn new_index_for_handshake_reserves_zero() {
+        let mut table = IndexTable::new();
+        let mut seq = [0u32, 0, 42].into_iter();
+        let index = table
+            .new_index_for_handshake_with(99u32, || Ok(seq.next().unwrap()))
+            .unwrap();
+        assert_eq!(index, 42);
+        assert_eq!(table.lookup(0), None);
+        assert_eq!(table.lookup(42), Some(&99));
+    }
+}

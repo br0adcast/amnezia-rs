@@ -1,0 +1,2465 @@
+//! Device core: static identity, peer table, state machine.
+//!
+//! Architecture ruling (T1.10): the v1 core is **single-threaded**. `Device` is
+//! owned by the epoll loop thread (T1.12) and every mutating method takes
+//! `&mut self`; there are no internal `Mutex`es for device state. Cross-thread
+//! control (UAPI/IPC, T1.13) enters through the [`super::queue`] event channel.
+//!
+//! This file currently holds the shared AWG parameter placeholder and the
+//! logging seam; the [`Device`] type is added below.
+
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::io;
+use std::net::IpAddr;
+use std::os::fd::RawFd;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::awg::ObfChain;
+use crate::conn::UdpBind;
+use crate::crypto::{HeaderCipherKey, PrivateKey, PublicKey, KEY_SIZE};
+use crate::tun::Tun;
+use crate::util::UintRange;
+
+use super::allowedips::{AllowedIPs, IpPrefix};
+use super::cookie::CookieChecker;
+use super::index_table::{IndexTable, IndexTableError};
+use super::peer::{
+    ClearSrcReason, Peer, PeerName, KEEPALIVE_TIMEOUT_SECS, MAX_TIMER_HANDSHAKES,
+    REJECT_AFTER_TIME_SECS, REKEY_AFTER_TIME_SECS, REKEY_TIMEOUT_SECS,
+};
+use super::queue::{event_channel, Event, EventQueue, EventSender};
+use super::ratelimiter::RateLimiter;
+use super::timers::Timers;
+
+/// The live AmneziaWG obfuscation parameters (`device.go:93-131`).
+///
+/// T1.13 owns the validated struct and the UAPI parsing that populates it; the
+/// single-threaded data path reads this as the source of truth (T2.5). All-zero
+/// means "disabled", exactly like the Go reference before any `awg` keys are
+/// set. Field names mirror `uapi.go`/`device.go`.
+#[derive(Debug, Clone)]
+pub struct AwgParams {
+    /// `H1`-`H4`: randomized message type ranges (`device.headers.*`).
+    pub h1: UintRange,
+    pub h2: UintRange,
+    pub h3: UintRange,
+    pub h4: UintRange,
+    /// `S1`-`S4`: junk padding sizes (`device.paddings.*`).
+    pub s1: u32,
+    pub s2: u32,
+    pub s3: u32,
+    pub s4: u32,
+    /// `Jc`/`Jmin`/`Jmax`: junk packet count and size range.
+    pub jc: u32,
+    pub jmin: u32,
+    pub jmax: u32,
+    /// `I1`-`I5`: special packet chain definitions (`device.ipackets`).
+    ///
+    /// A parsed [`ObfChain`] keeps both the original UAPI spec string (Go's
+    /// `obfChain.Spec`, read back by `ipc_get`) and the executable transforms
+    /// the initiation path applies. `None` means "no chain" (Go's `nil`).
+    pub ipackets: [Option<ObfChain>; 5],
+    /// `HeaderProtectionKey`.
+    pub header_protection_key: HeaderCipherKey,
+    /// `ContentPaddingAddition`.
+    pub content_padding_addition: UintRange,
+    /// Randomized timing ranges (`device.timings.*`); zero = defaults.
+    pub rekey_after_time: UintRange,
+    pub rekey_timeout: UintRange,
+    pub reject_after_time: UintRange,
+    pub keepalive_timeout: UintRange,
+    pub max_handshake_attempts: UintRange,
+    /// `RandomTrailers` / `DisableCookies`.
+    pub random_trailers: bool,
+    pub disable_cookies: bool,
+}
+
+impl Default for AwgParams {
+    fn default() -> Self {
+        AwgParams {
+            // Go `NewDevice` seeds the standard WireGuard message types
+            // (`device.go:344-351`), so a fresh device `get` reports
+            // h1=1 h2=2 h3=3 h4=4, and the UAPI H-overlap check passes before
+            // any `awg` keys are set.
+            h1: UintRange::from_u32(1, 1),
+            h2: UintRange::from_u32(2, 2),
+            h3: UintRange::from_u32(3, 3),
+            h4: UintRange::from_u32(4, 4),
+            s1: 0,
+            s2: 0,
+            s3: 0,
+            s4: 0,
+            jc: 0,
+            jmin: 0,
+            jmax: 0,
+            ipackets: std::array::from_fn(|_| None),
+            header_protection_key: HeaderCipherKey::from_bytes([0u8; 32]),
+            content_padding_addition: UintRange::from_u32(0, 0),
+            rekey_after_time: UintRange::from_u32(0, 0),
+            rekey_timeout: UintRange::from_u32(0, 0),
+            reject_after_time: UintRange::from_u32(0, 0),
+            keepalive_timeout: UintRange::from_u32(0, 0),
+            max_handshake_attempts: UintRange::from_u32(0, 0),
+            random_trailers: false,
+            disable_cookies: false,
+        }
+    }
+}
+
+/// `HeaderCipherNonceSize` (`noise-types.go:23`): minimum `S1`-`S4` when a
+/// header-protection key is configured.
+pub const HEADER_CIPHER_NONCE_SIZE: u32 = 12;
+
+impl AwgParams {
+    /// Validates the cross-field constraints enforced by
+    /// `ipcSetDevice.mergeWithDevice` (`uapi.go:824-859`):
+    ///
+    /// * `H1`-`H4` must not overlap;
+    /// * when a header-protection key is set, every `S1`-`S4` must be at least
+    ///   [`HEADER_CIPHER_NONCE_SIZE`];
+    /// * `jmin <= jmax` always (matching upstream `08fe3d33`).
+    ///
+    /// It also bounds the junk parameters, which Go does not (R1, a deliberate
+    /// deviation): always `jc <=` [`MAX_JUNK_COUNT`], and while junk is on
+    /// (`jc > 0`) `jmax <=` [`MAX_JUNK_SIZE`]. With junk off nothing is drawn,
+    /// so oversized `jmax` values are accepted (provided `jmin <= jmax`), and
+    /// turning junk on over an oversized stored bound is rejected unless brought
+    /// back in range in the same request.
+    ///
+    /// [`MAX_JUNK_SIZE`]: crate::awg::junk::MAX_JUNK_SIZE
+    /// [`MAX_JUNK_COUNT`]: crate::awg::junk::MAX_JUNK_COUNT
+    pub fn validate(&self) -> Result<(), String> {
+        use crate::awg::junk::{MAX_JUNK_COUNT, MAX_JUNK_SIZE};
+
+        let headers = [self.h1, self.h2, self.h3, self.h4];
+        for i in 0..headers.len() {
+            for j in (i + 1)..headers.len() {
+                if headers[i].overlap(headers[j]) {
+                    return Err("headers must not overlap".to_string());
+                }
+            }
+        }
+
+        if !self.header_protection_key.is_zero() {
+            let paddings = [self.s1, self.s2, self.s3, self.s4];
+            for (i, padding) in paddings.iter().enumerate() {
+                if *padding < HEADER_CIPHER_NONCE_SIZE {
+                    return Err(format!(
+                        "S{} must be at least {} to use header protection, got {}",
+                        i + 1,
+                        HEADER_CIPHER_NONCE_SIZE,
+                        padding
+                    ));
+                }
+            }
+        }
+
+        if self.jc > MAX_JUNK_COUNT {
+            return Err(format!("jc must not exceed {MAX_JUNK_COUNT}"));
+        }
+        if self.jmin > self.jmax {
+            return Err(format!(
+                "jmin ({}) must not be greater than jmax ({})",
+                self.jmin, self.jmax
+            ));
+        }
+        // The upper bound matters only while junk is drawn.
+        if self.jc > 0 && self.jmax > MAX_JUNK_SIZE {
+            return Err(format!("jmax must not exceed {MAX_JUNK_SIZE}"));
+        }
+
+        Ok(())
+    }
+
+    /// `maxHandshakeAttemps` (`timers.go:310`): configured value or the
+    /// protocol default when disabled.
+    pub fn max_handshake_attempts(&self) -> u32 {
+        if self.max_handshake_attempts.is_zero() {
+            MAX_TIMER_HANDSHAKES
+        } else {
+            self.max_handshake_attempts.pick_one_random()
+        }
+    }
+
+    /// `rekeyMinTimeout` (`timers.go:300`): low end of the rekey timeout.
+    pub fn rekey_min_timeout(&self) -> Duration {
+        let secs = if self.rekey_timeout.is_zero() {
+            REKEY_TIMEOUT_SECS
+        } else {
+            self.rekey_timeout.lo() as u64
+        };
+        Duration::from_secs(secs)
+    }
+
+    /// `keychainExpireTime` (`timers.go:290`): high end of reject-after-time.
+    pub fn keychain_expire_time(&self) -> Duration {
+        let secs = if self.reject_after_time.is_zero() {
+            REJECT_AFTER_TIME_SECS
+        } else {
+            self.reject_after_time.hi() as u64
+        };
+        Duration::from_secs(secs)
+    }
+
+    /// `keyRefreshTimeoutSending` (`timers.go:262`).
+    pub fn key_refresh_timeout_sending(&self) -> Duration {
+        let secs = if self.rekey_after_time.is_zero() {
+            REKEY_AFTER_TIME_SECS
+        } else {
+            self.rekey_after_time.pick_one_random() as u64
+        };
+        Duration::from_secs(secs)
+    }
+
+    /// `keyRefreshTimeoutReceiving` (`timers.go:272`).
+    pub fn key_refresh_timeout_receiving(&self) -> Duration {
+        let reject = if self.reject_after_time.is_zero() {
+            REJECT_AFTER_TIME_SECS
+        } else {
+            self.reject_after_time.pick_one_random() as u64
+        };
+        let keepalive = if self.keepalive_timeout.is_zero() {
+            KEEPALIVE_TIMEOUT_SECS
+        } else {
+            self.keepalive_timeout.lo() as u64
+        };
+        let rekey = if self.rekey_timeout.is_zero() {
+            REKEY_TIMEOUT_SECS
+        } else {
+            self.rekey_timeout.lo() as u64
+        };
+        Duration::from_secs(reject.saturating_sub(keepalive).saturating_sub(rekey))
+    }
+}
+
+/// Log severity (T1.14). Ordered least- to most-severe: a message at severity
+/// `S` is emitted when `S <= logger.level`, exactly like Go's
+/// `NewLogger(level, ...)` (`logger.go:41-46`) where a higher number is more
+/// verbose.
+///
+/// The Go reference only exposes `Silent`/`Error`/`Verbose`; the extra levels
+/// are accepted by the CLI logger, but the device core only ever calls
+/// [`Logger::verbosef`] and [`Logger::errorf`] (tagged `DEBUG` and `ERROR`,
+/// matching Go's `logf("DEBUG")`/`logf("ERROR")`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LogLevel {
+    Silent = 0,
+    Error = 1,
+    Info = 2,
+    Debug = 3,
+    Verbose = 4,
+    Trace = 5,
+}
+
+impl LogLevel {
+    /// Parses the `LOG_LEVEL` environment value, matching `main.go:100-110`:
+    /// `verbose`/`debug` → verbose, `error` → error, `silent` → silent, and
+    /// anything else (including unset) → error.
+    pub fn from_env(value: Option<&str>) -> LogLevel {
+        match value {
+            Some("verbose") | Some("debug") => LogLevel::Verbose,
+            Some("error") => LogLevel::Error,
+            Some("silent") => LogLevel::Silent,
+            _ => LogLevel::Error,
+        }
+    }
+
+    /// The level tag printed before the message.
+    const fn tag(self) -> &'static str {
+        match self {
+            LogLevel::Trace => "TRACE",
+            LogLevel::Verbose => "DEBUG",
+            LogLevel::Debug => "DEBUG",
+            LogLevel::Info => "INFO",
+            LogLevel::Error => "ERROR",
+            LogLevel::Silent => "",
+        }
+    }
+}
+
+/// Minimal hand-rolled logger (no external dependency, keeps the static musl
+/// binary small).
+///
+/// Format: `LEVEL: (iface) YYYY/MM/DD HH:MM:SS message`, exactly as Go's
+/// `log.New(os.Stdout, "DEBUG: "+prepend, log.Ldate|log.Ltime)` writes it
+/// (`logger.go:39`): the prefix comes before the local date and time. Output
+/// goes to **stdout** like Go. It is `Copy` so it can live inside [`Device`]
+/// without a lifetime or allocation. A line the level hides costs one
+/// comparison and formats nothing.
+#[derive(Debug, Clone, Copy)]
+pub struct Logger {
+    level: LogLevel,
+    prefix: &'static str,
+}
+
+impl Default for Logger {
+    fn default() -> Self {
+        Logger::new()
+    }
+}
+
+impl Logger {
+    /// A logger that discards everything (used by unit tests).
+    pub const fn new() -> Self {
+        Logger {
+            level: LogLevel::Silent,
+            prefix: "",
+        }
+    }
+
+    /// A logger at `level` with the given prepended `prefix` (e.g. `"(awg0) "`).
+    pub const fn with_level(level: LogLevel, prefix: &'static str) -> Self {
+        Logger { level, prefix }
+    }
+
+    /// A verbose logger that discards the interface prefix (test seam).
+    pub const fn verbose() -> Self {
+        Logger {
+            level: LogLevel::Verbose,
+            prefix: "",
+        }
+    }
+
+    /// The configured threshold.
+    pub const fn level(&self) -> LogLevel {
+        self.level
+    }
+
+    /// Whether verbose logging is enabled.
+    pub const fn is_verbose(&self) -> bool {
+        matches!(self.level, LogLevel::Verbose | LogLevel::Trace)
+    }
+
+    /// `device.log.Verbosef` (`logger.go:42`).
+    #[inline]
+    pub fn verbosef(&self, msg: fmt::Arguments<'_>) {
+        self.log(LogLevel::Verbose, msg);
+    }
+
+    /// `device.log.Errorf` (`logger.go:45`).
+    #[inline]
+    pub fn errorf(&self, msg: fmt::Arguments<'_>) {
+        self.log(LogLevel::Error, msg);
+    }
+
+    /// Extra level below `verbosef` (accepted but unused by the core today).
+    #[inline]
+    pub fn tracef(&self, msg: fmt::Arguments<'_>) {
+        self.log(LogLevel::Trace, msg);
+    }
+
+    /// Extra level above `verbosef` (accepted but unused by the core today).
+    #[inline]
+    pub fn debugf(&self, msg: fmt::Arguments<'_>) {
+        self.log(LogLevel::Debug, msg);
+    }
+
+    /// Extra level for informational lines (accepted but unused by the core).
+    #[inline]
+    pub fn infof(&self, msg: fmt::Arguments<'_>) {
+        self.log(LogLevel::Info, msg);
+    }
+
+    /// The level check, inlined where a line is logged; everything that
+    /// formats sits behind it, out of line.
+    #[inline]
+    fn log(&self, level: LogLevel, msg: fmt::Arguments<'_>) {
+        if level <= self.level {
+            self.write(level, msg);
+        }
+    }
+
+    /// Formats one line and writes it in one piece, so lines from several
+    /// threads never interleave.
+    #[cold]
+    #[inline(never)]
+    fn write(&self, level: LogLevel, msg: fmt::Arguments<'_>) {
+        #[cfg(test)]
+        if log_capture::keep(self, level, &msg) {
+            return;
+        }
+        let line = self.line(level, msg);
+        let _ = std::io::Write::write_all(&mut std::io::stdout().lock(), line.as_bytes());
+    }
+
+    /// One line as it is written, newline included: Go's logger writes its
+    /// prefix, `LEVEL: ` and the interface, before the `Ldate|Ltime` stamp
+    /// (`logger.go:39`).
+    fn line(&self, level: LogLevel, msg: fmt::Arguments<'_>) -> String {
+        format!(
+            "{}: {}{} {}\n",
+            level.tag(),
+            self.prefix,
+            format_timestamp(),
+            msg
+        )
+    }
+}
+
+/// Go's lines for one of the device's threads, logged as each goroutine logs
+/// its own (`Routine: TUN reader - started`, then `- stopped` as it ends, e.g.
+/// `send.go:297-304`): the start line at once, the stop line when this is
+/// dropped, so every way out of the thread logs it.
+pub(super) struct Routine {
+    logger: Logger,
+    name: &'static str,
+    number: Option<usize>,
+}
+
+impl Routine {
+    /// Logs the start of routine `name`, numbered as Go numbers its workers
+    /// when `number` is given.
+    pub(super) fn start(logger: Logger, name: &'static str, number: Option<usize>) -> Routine {
+        let routine = Routine {
+            logger,
+            name,
+            number,
+        };
+        logger.verbosef(format_args!("Routine: {routine} - started"));
+        routine
+    }
+}
+
+impl fmt::Display for Routine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.number {
+            Some(number) => write!(f, "{} {number}", self.name),
+            None => f.write_str(self.name),
+        }
+    }
+}
+
+impl Drop for Routine {
+    fn drop(&mut self) {
+        self.logger
+            .verbosef(format_args!("Routine: {self} - stopped"));
+    }
+}
+
+/// Test seam: collects what is logged instead of printing it, so a test can
+/// see which lines went out and at which level.
+#[cfg(test)]
+pub(crate) mod log_capture {
+    use std::cell::RefCell;
+    use std::fmt;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    use super::{LogLevel, Logger};
+
+    /// What a capture on this thread keeps of each line.
+    enum Kept {
+        Messages(Vec<(LogLevel, String)>),
+        Lines(Vec<String>),
+    }
+
+    thread_local! {
+        static KEPT: RefCell<Option<Kept>> = const { RefCell::new(None) };
+    }
+
+    /// The lines kept for each logger prefix being captured.
+    type ByPrefix = Vec<(&'static str, Vec<(LogLevel, String)>)>;
+
+    /// Captures by logger prefix, from any thread (see [`capture_prefix`]).
+    static BY_PREFIX: Mutex<ByPrefix> = Mutex::new(Vec::new());
+
+    fn by_prefix() -> MutexGuard<'static, ByPrefix> {
+        BY_PREFIX.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs `f` and returns what it logged on this thread, each message with
+    /// its level. Only lines the logger's own level lets through are
+    /// collected.
+    pub(crate) fn capture(f: impl FnOnce()) -> Vec<(LogLevel, String)> {
+        KEPT.with(|kept| *kept.borrow_mut() = Some(Kept::Messages(Vec::new())));
+        f();
+        match KEPT.with(|kept| kept.borrow_mut().take()) {
+            Some(Kept::Messages(messages)) => messages,
+            _ => Vec::new(),
+        }
+    }
+
+    /// Runs `f` and returns the whole lines it logged on this thread, exactly
+    /// as they would have been written, newline included.
+    pub(crate) fn capture_lines(f: impl FnOnce()) -> Vec<String> {
+        KEPT.with(|kept| *kept.borrow_mut() = Some(Kept::Lines(Vec::new())));
+        f();
+        match KEPT.with(|kept| kept.borrow_mut().take()) {
+            Some(Kept::Lines(lines)) => lines,
+            _ => Vec::new(),
+        }
+    }
+
+    /// Releases a [`capture_prefix`] registration when dropped, panic or not
+    /// (H4.5): without this, a test that panics while its prefix is
+    /// registered leaves it in [`BY_PREFIX`] for the rest of the process,
+    /// silently swallowing every later line with that prefix.
+    struct PrefixGuard(&'static str);
+
+    impl Drop for PrefixGuard {
+        fn drop(&mut self) {
+            let mut all = by_prefix();
+            if let Some(at) = all.iter().position(|(kept, _)| *kept == self.0) {
+                all.remove(at);
+            }
+        }
+    }
+
+    /// Runs `f` and returns what loggers with `prefix` logged meanwhile, on
+    /// any thread: the lines a device's own threads write. The prefix must be
+    /// one no other test uses.
+    pub(crate) fn capture_prefix(
+        prefix: &'static str,
+        f: impl FnOnce(),
+    ) -> Vec<(LogLevel, String)> {
+        by_prefix().push((prefix, Vec::new()));
+        let _guard = PrefixGuard(prefix);
+        f();
+        let mut all = by_prefix();
+        let at = all
+            .iter()
+            .position(|(kept, _)| *kept == prefix)
+            .expect("registered above");
+        all.remove(at).1
+    }
+
+    /// Keeps a line if something is collecting it; returns whether it did.
+    pub(super) fn keep(logger: &Logger, level: LogLevel, msg: &fmt::Arguments<'_>) -> bool {
+        let kept = KEPT.with(|kept| match kept.borrow_mut().as_mut() {
+            Some(Kept::Messages(messages)) => {
+                messages.push((level, msg.to_string()));
+                true
+            }
+            Some(Kept::Lines(lines)) => {
+                lines.push(logger.line(level, *msg));
+                true
+            }
+            None => false,
+        });
+        if kept || logger.prefix.is_empty() {
+            return kept;
+        }
+        match by_prefix()
+            .iter_mut()
+            .find(|(kept, _)| *kept == logger.prefix)
+        {
+            Some((_, messages)) => {
+                messages.push((level, msg.to_string()));
+                true
+            }
+            None => false,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Whether `prefix` is still registered in [`BY_PREFIX`].
+        fn is_registered(prefix: &str) -> bool {
+            by_prefix().iter().any(|(kept, _)| *kept == prefix)
+        }
+
+        /// H4.5: a panic inside `f` must release `prefix`'s registration all
+        /// the same, or it swallows every later line with that prefix for the
+        /// rest of the test process (`Drop` runs on unwind, not only on a
+        /// normal return).
+        #[test]
+        fn capture_prefix_releases_its_registration_when_f_panics() {
+            let prefix = "(capture-prefix-panic-test) ";
+            let result = std::panic::catch_unwind(|| {
+                capture_prefix(prefix, || panic!("boom"));
+            });
+            assert!(result.is_err(), "the panic should still propagate");
+            assert!(!is_registered(prefix), "left registered after a panic");
+        }
+    }
+}
+
+/// `YYYY/MM/DD HH:MM:SS` in local time (`log.Ldate|log.Ltime` in Go).
+fn format_timestamp() -> String {
+    // SAFETY: `localtime_r` writes into a zero-initialised `tm`; the timestamp
+    // is always a valid `time_t`.
+    unsafe {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as libc::c_long)
+            .unwrap_or(0);
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            return String::from("1970/01/01 00:00:00");
+        }
+        format!(
+            "{:04}/{:02}/{:02} {:02}:{:02}:{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec
+        )
+    }
+}
+
+/// Maximum number of configured peers (`MaxPeers`).
+pub const MAX_PEERS: usize = 1 << 16;
+
+/// Default TUN MTU.
+///
+/// Go's `device/tun.go` uses 1420 and relies on the platform (`wg-quick`) to set
+/// the real MTU. Our daemon has no `wg-quick`, and AWG 3.1's `RandomTrailers` /
+/// `ContentPaddingAddition` pad every packet up to the observed maximum — so a
+/// 1420 TUN overflows the underlay path and bulk TCP collapses (measured:
+/// 1420 → ~0.4 Mbit/s, 1280 → ~90 Mbit/s against a real server). Amnezia's own
+/// clients use 1280 (Android `GoBackend.java:409`
+/// `builder.setMtu(config...getMtu().orElse(1280))`), so we match that. The
+/// daemon takes, first found, the `WG_MTU` environment variable, the `mtu=`
+/// first line of the `--config` file, then this (`resolve_mtu` in `main.rs`).
+pub const DEFAULT_MTU: u32 = 1280;
+
+/// Handshake queue capacity (`QueueHandshakeSize`); the under-load threshold is
+/// capacity/8 (`device.go:261`).
+pub const QUEUE_HANDSHAKE_SIZE: usize = 1024;
+
+/// How long the device stays under load after a full handshake queue
+/// (`UnderLoadAfterTime`).
+pub const UNDER_LOAD_AFTER_TIME: Duration = Duration::from_secs(1);
+
+/// Which session kind a device index table entry refers to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexKind {
+    /// A handshake currently being negotiated.
+    Handshake,
+    /// A derived symmetric keypair.
+    Keypair,
+}
+
+/// An index table entry: the owning peer key and the session kind.
+///
+/// Go stores a `*Peer` plus optional handshake/keypair pointers; the
+/// single-threaded port stores the peer **key** so there are no back-pointers
+/// and the entry is `Copy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexEntry {
+    /// Owning peer's static public key.
+    pub peer: PublicKey,
+    /// Session kind occupying this index.
+    pub kind: IndexKind,
+}
+
+/// Peer-table errors (`errors.New` sites in `device.go`/`peer.go`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceError {
+    /// The device is closed (or closing).
+    Closed,
+    /// [`MAX_PEERS`] peers are already configured.
+    TooManyPeers,
+    /// A peer with that public key already exists.
+    DuplicatePeer,
+}
+
+impl fmt::Display for DeviceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DeviceError::Closed => f.write_str("device closed"),
+            DeviceError::TooManyPeers => f.write_str("too many peers"),
+            DeviceError::DuplicatePeer => f.write_str("adding existing peer"),
+        }
+    }
+}
+
+impl std::error::Error for DeviceError {}
+
+/// Device lifecycle state (`deviceState`). Transitions: `down <-> up`,
+/// `up -> closed`, and once closed always closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceState {
+    Down,
+    Up,
+    Closed,
+}
+
+/// The state's name as Go's log prints it (`devicestate_string.go`).
+impl fmt::Display for DeviceState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            DeviceState::Down => "Down",
+            DeviceState::Up => "Up",
+            DeviceState::Closed => "Closed",
+        })
+    }
+}
+
+/// The WireGuard/AmneziaWG device core.
+///
+/// Owned by the epoll loop thread (T1.12); every mutating method takes
+/// `&mut self`. There are deliberately no internal locks. [`Device::new`]
+/// accepts optional TUN/bind handles so the state machine and peer table are
+/// unit-testable without `CAP_NET_ADMIN`; `None` means "no I/O wired yet".
+///
+/// Fields are `pub(super)` so the sibling data-path modules (`device::send`,
+/// `device::receive`, `device::run`) can access them directly. Direct field
+/// access (rather than accessor methods) also lets the borrow checker see
+/// disjoint borrows of e.g. `self.private_key` while a peer is borrowed
+/// mutably.
+pub struct Device {
+    pub(super) state: DeviceState,
+    /// Shared so the per-packet path can hold the TUN while the device acts as
+    /// its control plane, and so worker threads can share it.
+    pub(super) tun: Option<Arc<Tun>>,
+    /// Shared for the same reason as `tun`.
+    pub(super) bind: Option<Arc<UdpBind>>,
+    /// Whether a bind was configured at construction (controls reopen-on-up).
+    has_bind: bool,
+    /// Port used when (re)opening the bind.
+    listen_port: u16,
+    /// `SO_MARK` value reported by UAPI `get` (`device.net.fwmark`).
+    fwmark: u32,
+    /// UAPI UNIX-domain listener (T1.13); `None` until bound by the CLI/loop.
+    pub(crate) uapi_listener: Option<crate::ipc::UapiListener>,
+    /// Accepted UAPI client connections serviced by the epoll loop (T1.13),
+    /// by descriptor.
+    pub(crate) uapi_clients: HashMap<RawFd, crate::ipc::UapiConn>,
+    /// Client descriptors that hit the per-wake request cap and still have
+    /// complete/buffered input waiting for the next loop turn.
+    pub(crate) uapi_pending: VecDeque<RawFd>,
+    /// Whether `EPOLLIN` on the UAPI listener is temporarily paused after
+    /// `EMFILE`/`ENFILE` until an active client closes.
+    pub(crate) uapi_accept_paused: bool,
+    pub(super) private_key: PrivateKey,
+    pub(super) public_key: PublicKey,
+    /// Shared handles: a data thread takes an `Arc` and lets go of the table,
+    /// so the table's own lock never spans packet processing.
+    pub(super) peers: HashMap<PublicKey, Arc<Peer>>,
+    /// Configured peer limit; always [`MAX_PEERS`] outside tests.
+    max_peers: usize,
+    pub(super) allowed_ips: AllowedIPs<PublicKey>,
+    pub(super) index_table: IndexTable<IndexEntry>,
+    pub(super) cookie_checker: CookieChecker,
+    pub(super) ratelimiter: RateLimiter,
+    pub(super) params: AwgParams,
+    under_load_until: Option<Instant>,
+    event_tx: EventSender,
+    pub(super) queue: EventQueue,
+    pub(super) logger: Logger,
+    /// Per-peer timer deadlines (T1.11). Single-threaded; see `timers.rs`.
+    pub(crate) timers: Timers,
+    /// `epoll` fd owned by the run loop (T1.12); `-1` when not running.
+    pub(super) poll_fd: RawFd,
+    /// `eventfd` used to wake the loop when events are queued (T1.12); `-1`
+    /// when not running. T1.13 writes it after pushing an [`Event`].
+    pub(super) wake_fd: RawFd,
+    /// Route socket the run loop watches for changes to the TUN's MTU
+    /// (`link.rs`); `None` when not running, or when the watch did not start.
+    pub(super) link_watch: Option<crate::tun::LinkWatch>,
+    /// Route sockets the run loop watches to drop sticky sources that the
+    /// routes no longer lead through (`route.rs`); `None` when not running,
+    /// or when the watch did not start.
+    pub(super) route_watch: Option<super::route::RouteWatch>,
+    /// Pre-built `recvmmsg` state for the UDP receive path. Held here so the
+    /// buffers and headers are built once, not per wake.
+    pub(super) udp_batch: Option<crate::conn::RecvBatch>,
+    /// Receive-side scratch (plaintext buffer and TUN coalescer) for the
+    /// single-threaded loop; worker threads keep their own.
+    pub(super) rx_scratch: super::receive::RxScratch,
+    /// What the data threads share with this one: the published routing view,
+    /// the device state and the segmentation counters. Always present: the
+    /// inline data path keeps its counters there too.
+    pub(super) data: Arc<super::dataplane::DataShared>,
+    /// Data-plane threads; 1 runs the per-packet path inline on this thread.
+    pub(super) workers: usize,
+    /// The view last handed to the data threads.
+    pub(super) published: Option<Arc<super::snapshot::Snapshot>>,
+    /// The running data threads, if any.
+    pub(super) threads: Option<super::dataplane::DataThreads>,
+    /// Handshake messages waiting behind the one being handled, which the load
+    /// check reads as Go reads the length of its handshake queue
+    /// (`device.go:261`). Whoever hands a handshake message to the control
+    /// plane sets it first: the data threads' counted hand-off
+    /// (`apply_data_event`), or the inline drain (`Sink::handshake_message`).
+    pub(super) handshake_backlog: usize,
+    /// Generations for the two sources that have no counter of their own: the
+    /// peer table (changed only by `new_peer`/`remove_peer`) and the parameters
+    /// (changed only through `params_mut`).
+    peers_generation: u64,
+    params_generation: u64,
+    /// The last snapshot handed out; reused while no source has moved.
+    snapshot: Option<Arc<super::snapshot::Snapshot>>,
+    /// Reusable buffer for the TUN read path, same reason.
+    pub(super) tun_buf: Vec<u8>,
+    /// Test-only capture of packets that passed the inbound allowed-IP check
+    /// (lets the loopback test observe the reject branch without a TUN).
+    #[cfg(test)]
+    pub(super) tun_writes: Vec<Vec<u8>>,
+}
+
+impl Device {
+    /// Creates a device (`NewDevice`).
+    ///
+    /// `tun`/`bind` are `None` in unit tests and `Some` once T1.12/T1.14 wire
+    /// real I/O. When a bind is supplied, `up` reopens it on the recorded port
+    /// after a `down`.
+    pub fn new(tun: Option<Tun>, bind: Option<UdpBind>, logger: Logger) -> Device {
+        let (event_tx, event_rx) = event_channel();
+        let private_key = PrivateKey::zero();
+        let public_key = private_key.public_key();
+        let listen_port = bind.as_ref().map(|bind| bind.port()).unwrap_or(0);
+        let has_bind = bind.is_some();
+
+        Device {
+            state: DeviceState::Down,
+            tun: tun.map(Arc::new),
+            bind: bind.map(Arc::new),
+            has_bind,
+            listen_port,
+            fwmark: 0,
+            uapi_listener: None,
+            uapi_clients: HashMap::new(),
+            uapi_pending: VecDeque::new(),
+            uapi_accept_paused: false,
+            private_key,
+            public_key,
+            peers: HashMap::new(),
+            max_peers: MAX_PEERS,
+            allowed_ips: AllowedIPs::new(),
+            index_table: IndexTable::new(),
+            cookie_checker: CookieChecker::new(&public_key),
+            ratelimiter: RateLimiter::new(),
+            params: AwgParams::default(),
+            under_load_until: None,
+            event_tx,
+            queue: EventQueue::new(event_rx),
+            logger,
+            timers: Timers::new(),
+            poll_fd: -1,
+            wake_fd: -1,
+            link_watch: None,
+            route_watch: None,
+            udp_batch: Some(crate::conn::RecvBatch::default()),
+            rx_scratch: super::receive::RxScratch::default(),
+            data: Arc::new(super::dataplane::DataShared::new()),
+            workers: 1,
+            published: None,
+            threads: None,
+            handshake_backlog: 0,
+            peers_generation: 0,
+            params_generation: 0,
+            snapshot: None,
+            tun_buf: vec![0u8; crate::device::send::MAX_MESSAGE_SIZE],
+            #[cfg(test)]
+            tun_writes: Vec::new(),
+        }
+    }
+
+    /// Segmented TUN reads, the segments they carried, and buffers dropped
+    /// for an unusable header.
+    pub fn gso_split_stats(&self) -> (u64, u64, u64) {
+        self.data.split_stats()
+    }
+
+    /// The current lifecycle state.
+    pub fn state(&self) -> DeviceState {
+        self.state
+    }
+
+    /// Whether the device is up (or attempting to come up).
+    pub fn is_up(&self) -> bool {
+        self.state == DeviceState::Up
+    }
+
+    /// Whether the device is down.
+    pub fn is_down(&self) -> bool {
+        self.state == DeviceState::Down
+    }
+
+    /// Whether the device is closed (or closing).
+    pub fn is_closed(&self) -> bool {
+        self.state == DeviceState::Closed
+    }
+
+    /// Every state change goes through here, so the data threads see it too.
+    fn set_state(&mut self, state: DeviceState) {
+        self.state = state;
+        self.data.set_state(state);
+    }
+
+    /// Brings the device up (`Up`). Once closed this is a no-op.
+    pub fn up(&mut self) -> io::Result<()> {
+        self.transition(DeviceState::Up, |device| device.up_locked())
+    }
+
+    /// Brings the device down (`Down`). Once closed this is a no-op.
+    pub fn down(&mut self) -> io::Result<()> {
+        self.transition(DeviceState::Down, |device| device.down_locked())
+    }
+
+    /// Closes the device forever (`Close`): closes TUN/bind, stops and removes
+    /// all peers, and marks the state closed. Idempotent.
+    pub fn close(&mut self) {
+        if self.state == DeviceState::Closed {
+            return;
+        }
+        self.set_state(DeviceState::Closed);
+        self.logger.verbosef(format_args!("Device closing"));
+
+        // The data threads let go of the TUN and the sockets first, so both are
+        // closed here, with their errors reported, rather than whenever the
+        // last thread happens to drop them.
+        self.stop_data_threads();
+
+        if let Some(tun) = self.tun.take() {
+            // If a data thread still holds a handle, the descriptor closes when
+            // the last one lets go and there is no error to report here.
+            if let Ok(tun) = Arc::try_unwrap(tun) {
+                if let Err(err) = tun.close() {
+                    self.logger.errorf(format_args!("TUN close failed: {err}"));
+                }
+            }
+        }
+        if let Err(err) = self.down_locked() {
+            self.logger.errorf(format_args!("Bind close failed: {err}"));
+        }
+        self.remove_all_peers();
+        self.close_uapi();
+        self.private_key.clear();
+        self.params.header_protection_key.clear();
+        self.cookie_checker.clear();
+
+        self.logger.verbosef(format_args!("Device closed"));
+    }
+
+    /// The device's static public key.
+    pub fn device_public_key(&self) -> PublicKey {
+        self.public_key
+    }
+
+    /// The device's logger (the UAPI layer logs through it).
+    pub(crate) fn logger(&self) -> Logger {
+        self.logger
+    }
+
+    /// Access the AWG obfuscation parameters (placeholder until T1.13).
+    pub fn params(&self) -> &AwgParams {
+        &self.params
+    }
+
+    /// Mutable AWG obfuscation parameters.
+    pub fn params_mut(&mut self) -> &mut AwgParams {
+        // Handing out `&mut` counts as a change: whatever the caller does with
+        // it, the next snapshot must not reuse the old parameters.
+        self.params_generation = self.params_generation.wrapping_add(1);
+        &mut self.params
+    }
+
+    /// A read-only view of the routing state for the data path.
+    ///
+    /// Rebuilds only the parts whose source generation moved since the last
+    /// call and reuses the rest, so the steady state is one comparison and an
+    /// `Arc` clone.
+    pub fn snapshot(&mut self) -> Arc<super::snapshot::Snapshot> {
+        use super::snapshot::{Generations, Snapshot};
+
+        let now = Generations {
+            peers: self.peers_generation,
+            index: self.index_table.generation(),
+            allowed: self.allowed_ips.generation(),
+            params: self.params_generation,
+        };
+        let previous = self.snapshot.take();
+        if let Some(current) = previous.as_ref() {
+            if current.generations == now {
+                self.snapshot = previous.clone();
+                return current.clone();
+            }
+        }
+        let old = previous.as_deref();
+        let fresh = Arc::new(Snapshot {
+            peers: match old {
+                Some(p) if p.generations.peers == now.peers => p.peers.clone(),
+                _ => Arc::new(self.peers.clone()),
+            },
+            index_table: match old {
+                Some(p) if p.generations.index == now.index => p.index_table.clone(),
+                _ => Arc::new(self.index_table.clone()),
+            },
+            allowed_ips: match old {
+                Some(p) if p.generations.allowed == now.allowed => p.allowed_ips.clone(),
+                _ => Arc::new(self.allowed_ips.clone()),
+            },
+            params: match old {
+                Some(p) if p.generations.params == now.params => p.params.clone(),
+                _ => Arc::new(self.params.clone()),
+            },
+            generations: now,
+        });
+        self.snapshot = Some(fresh.clone());
+        fresh
+    }
+
+    /// The device static private key (UAPI `get`; crate-internal because it is
+    /// secret material).
+    pub(crate) fn ipc_private_key(&self) -> PrivateKey {
+        self.private_key
+    }
+
+    /// The configured listen port (`device.net.port`).
+    pub(crate) fn ipc_listen_port(&self) -> u16 {
+        self.listen_port
+    }
+
+    /// The configured `SO_MARK` (`device.net.fwmark`).
+    pub(crate) fn ipc_fwmark(&self) -> u32 {
+        self.fwmark
+    }
+
+    /// The run loop's epoll fd (`-1` when not running); used by the inline UAPI
+    /// server to add/modify/remove client fds.
+    pub(crate) fn poll_fd(&self) -> RawFd {
+        self.poll_fd
+    }
+
+    /// Iterates the peer table (UAPI `get`).
+    pub(crate) fn ipc_peers(&self) -> impl Iterator<Item = (&PublicKey, &Peer)> {
+        self.peers.iter().map(|(key, peer)| (key, peer.as_ref()))
+    }
+
+    /// Allowed-IP prefixes owned by `key`, in insertion order
+    /// (`AllowedIPs.EntriesForPeer`).
+    pub(crate) fn ipc_allowed_ips_for(&self, key: &PublicKey) -> Vec<IpPrefix> {
+        let mut out = Vec::new();
+        self.allowed_ips.entries_for_peer(key, |prefix| {
+            out.push(prefix);
+            true
+        });
+        out
+    }
+
+    /// Removes every allowed-IP route owned by `key` (`ReplaceAllowedIPs`).
+    pub(crate) fn ipc_clear_allowed_ips(&mut self, key: &PublicKey) {
+        self.allowed_ips.remove_by_peer(key);
+    }
+
+    /// Applies a UAPI `listen_port` (`device.go:525-548` `BindUpdate`): record
+    /// the requested port, and when the device is up close the existing bind and
+    /// reopen on it, re-registering the fds. A failure is reported as
+    /// [`io::Error`] and mapped to `EADDRINUSE` by the UAPI layer, matching
+    /// Go's `IpcErrorPortInUse`.
+    pub(crate) fn ipc_set_listen_port(&mut self, port: u16) -> io::Result<()> {
+        // Go `net.port` holds the requested port; `Open` writes back the actual
+        // one. A down device only records it (`BindUpdate` returns early).
+        self.listen_port = port;
+        if !self.is_up() || !self.has_bind {
+            return Ok(());
+        }
+        // Data threads hold the old socket: stop them before it is closed. The
+        // registration below starts them again on the new one.
+        self.stop_data_threads();
+        if let Some(bind) = self.bind.take() {
+            if let Ok(bind) = Arc::try_unwrap(bind) {
+                let _ = bind.close();
+            }
+        }
+        let (bind, actual) = match UdpBind::open(port) {
+            Ok(pair) => pair,
+            Err(err) => {
+                // Go `BindUpdate` resets `net.port = 0` when `Open` fails (`device.go:546`).
+                self.listen_port = 0;
+                // Carry on without a socket, as before; with data threads that
+                // means starting the TUN one again.
+                self.register_device_fds();
+                return Err(err);
+            }
+        };
+        self.listen_port = actual;
+        self.bind = Some(Arc::new(bind));
+        self.mark_sources_for_clearing();
+        self.reopen_route_watch();
+        // The mark goes on before anything is sent. Should it fail, the socket
+        // is still taken into use (Go would leave it without its receive side)
+        // and the error goes back to the caller.
+        let marked = self.apply_fwmark();
+        self.register_device_fds();
+        if marked.is_ok() {
+            // `BindUpdate` (`device.go:581`): the new sockets are in use.
+            self.logger
+                .verbosef(format_args!("UDP bind has been updated"));
+        }
+        marked
+    }
+
+    /// Applies a UAPI `fwmark` (`BindSetMark`, `device.go:498-523`): always
+    /// records the mark, applies `SO_MARK` only while up, and clears each
+    /// peer's cached source address. A socket failure is mapped to
+    /// `EADDRINUSE` by the UAPI layer, matching Go's `IpcErrorPortInUse`.
+    pub(crate) fn ipc_set_fwmark(&mut self, mark: u32) -> io::Result<()> {
+        // `BindSetMark` early-returns when unchanged (`device.go:503-505`).
+        if self.fwmark == mark {
+            return Ok(());
+        }
+        if self.is_up() {
+            if let Some(bind) = self.bind.as_ref() {
+                bind.set_mark(mark)?;
+            }
+        }
+        self.fwmark = mark;
+        self.mark_sources_for_clearing();
+        Ok(())
+    }
+
+    /// Marks every peer's cached source for clearing before its next send,
+    /// as `BindSetMark` and `BindUpdate` end (`device.go:516-520`,
+    /// `:566-570`): a source picked before may not suit the new mark or the
+    /// new sockets.
+    fn mark_sources_for_clearing(&self) {
+        for peer in self.peers.values() {
+            peer.mark_endpoint_src_for_clearing(ClearSrcReason::SocketsRebound);
+        }
+    }
+
+    /// Puts the configured mark on a socket that was just (re)opened, as
+    /// `BindUpdate` does right after `Open` (`device.go:557-563`).
+    fn apply_fwmark(&self) -> io::Result<()> {
+        match self.bind.as_ref() {
+            Some(bind) if self.fwmark != 0 => bind.set_mark(self.fwmark),
+            _ => Ok(()),
+        }
+    }
+
+    /// The cookie checker keyed to the device public key (T1.12).
+    pub fn cookie_checker(&self) -> &CookieChecker {
+        &self.cookie_checker
+    }
+
+    /// The per-source handshake rate limiter (`device.rate.limiter`).
+    pub fn ratelimiter(&self) -> &RateLimiter {
+        &self.ratelimiter
+    }
+
+    /// Runs periodic rate-limiter garbage collection if due.
+    pub(super) fn gc_ratelimiter_if_due(&mut self, now: Instant) {
+        self.ratelimiter.gc_if_due(now);
+    }
+
+    /// Next rate-limiter garbage-collection deadline, or `None` when empty.
+    pub(super) fn next_ratelimiter_gc_deadline(&self) -> Option<Instant> {
+        self.ratelimiter.next_gc_deadline()
+    }
+
+    /// The MTU the data path pads to, if a TUN device is attached: the TUN's,
+    /// kept current while the run loop runs (see `link.rs`).
+    pub fn mtu(&self) -> Option<u32> {
+        self.tun.as_ref().map(|tun| tun.mtu())
+    }
+
+    /// Clones the event sender used by external control planes (T1.13).
+    pub fn event_sender(&self) -> EventSender {
+        self.event_tx.clone()
+    }
+
+    /// Drains up to [`super::queue::QUEUE_BATCH_SIZE`] events into the local
+    /// buffer, returning how many were moved.
+    pub fn drain_events(&mut self) -> usize {
+        self.queue.drain_batch()
+    }
+
+    /// Pops the oldest buffered event.
+    pub fn pop_event(&mut self) -> Option<Event> {
+        self.queue.pop()
+    }
+
+    /// Number of buffered events.
+    pub fn buffered_event_count(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Number of configured peers.
+    pub fn peer_count(&self) -> usize {
+        self.peers.len()
+    }
+
+    /// Whether the configured peer limit is already reached.
+    pub(crate) fn peer_limit_reached(&self) -> bool {
+        self.peers.len() >= self.max_peers
+    }
+
+    /// Adds a peer (`NewPeer`).
+    pub fn new_peer(&mut self, public_key: PublicKey) -> Result<&Peer, DeviceError> {
+        if self.state == DeviceState::Closed {
+            return Err(DeviceError::Closed);
+        }
+        if self.peer_limit_reached() {
+            return Err(DeviceError::TooManyPeers);
+        }
+        if self.peers.contains_key(&public_key) {
+            return Err(DeviceError::DuplicatePeer);
+        }
+
+        let precomputed_static_static = self
+            .private_key
+            .shared_secret(&public_key)
+            .unwrap_or([0u8; KEY_SIZE]);
+        let peer = Peer::new(public_key, precomputed_static_static, self.event_tx.clone());
+        self.peers.insert(public_key, Arc::new(peer));
+        self.peers_generation = self.peers_generation.wrapping_add(1);
+        // Go's `NewPeer` does **not** start the peer; `upLocked` and the IPC
+        // `handlePostConfig` do, after configuration. Callers that add a peer
+        // to a running device must `start_peer` once they finish configuring it.
+        Ok(self
+            .peers
+            .get(&public_key)
+            .map(Arc::as_ref)
+            .expect("peer was just inserted"))
+    }
+
+    /// Looks up a peer by static public key (`LookupPeer`).
+    pub fn lookup_peer(&self, public_key: &PublicKey) -> Option<&Peer> {
+        self.peers.get(public_key).map(Arc::as_ref)
+    }
+
+    /// A shared handle to a peer, for a thread that keeps using it without
+    /// holding the table. Removing the peer later does not invalidate a handle
+    /// already taken; the peer is simply stopped.
+    pub fn peer_handle(&self, public_key: &PublicKey) -> Option<Arc<Peer>> {
+        self.peers.get(public_key).cloned()
+    }
+
+    /// Removes a peer (`RemovePeer`): drops its allowed-IP routes, stops it,
+    /// and deletes its index table entries. Returns whether it existed.
+    pub fn remove_peer(&mut self, public_key: &PublicKey) -> bool {
+        match self.peers.remove(public_key) {
+            Some(peer) => {
+                self.peers_generation = self.peers_generation.wrapping_add(1);
+                self.allowed_ips.remove_by_peer(public_key);
+                self.timers_stop(public_key);
+                if peer.is_running() {
+                    self.logger
+                        .verbosef(format_args!("{} - Stopping", PeerName(public_key)));
+                }
+                let removed = peer.stop();
+                for index in removed {
+                    self.index_table.delete(index);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Removes all peers (`RemoveAllPeers`).
+    pub fn remove_all_peers(&mut self) {
+        let keys: Vec<PublicKey> = self.peers.keys().copied().collect();
+        for key in keys {
+            self.remove_peer(&key);
+        }
+    }
+
+    /// Sets the device static private key (`SetPrivateKey`): removes peers whose
+    /// static public key equals the new public key, rebuilds the cookie checker,
+    /// recomputes static-static DH, and expires existing keypairs.
+    pub fn set_private_key(&mut self, private_key: PrivateKey) {
+        if private_key == self.private_key {
+            return;
+        }
+        let public_key = private_key.public_key();
+
+        let matching: Vec<PublicKey> = self
+            .peers
+            .iter()
+            .filter(|(_, peer)| peer.remote_static() == public_key)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in matching {
+            self.remove_peer(&key);
+        }
+
+        self.private_key.clear();
+        self.private_key = private_key;
+        self.public_key = public_key;
+        self.cookie_checker.clear();
+        self.cookie_checker = CookieChecker::new(&public_key);
+
+        let keys: Vec<PublicKey> = self.peers.keys().copied().collect();
+        let params = &self.params;
+        for key in keys {
+            if let Some(peer) = self.peers.get(&key) {
+                peer.recompute_static_static(&private_key);
+                if let Some(index) = peer.expire_current_keypairs(params) {
+                    self.index_table.delete(index);
+                }
+            }
+        }
+    }
+
+    /// Associates an allowed-IP prefix with a peer (`AllowedIPs` insert).
+    pub fn add_allowed_ip(&mut self, public_key: &PublicKey, prefix: IpPrefix) {
+        self.allowed_ips.insert(prefix, *public_key);
+    }
+
+    /// Removes an allowed-IP prefix from a peer (`AllowedIPs` remove).
+    pub fn remove_allowed_ip(&mut self, public_key: &PublicKey, prefix: IpPrefix) {
+        self.allowed_ips.remove(prefix, public_key);
+    }
+
+    /// Routes `ip` to the most-specific allowed-IP peer, if any.
+    pub fn lookup_allowed_ip(&self, ip: IpAddr) -> Option<&PublicKey> {
+        self.allowed_ips.lookup(ip)
+    }
+
+    /// Allocates an index table entry for a peer's handshake (`IndexTable`).
+    pub fn new_handshake_index(&mut self, public_key: PublicKey) -> Result<u32, IndexTableError> {
+        self.index_table.new_index_for_handshake(IndexEntry {
+            peer: public_key,
+            kind: IndexKind::Handshake,
+        })
+    }
+
+    /// Looks up an index table entry.
+    pub fn lookup_index(&self, index: u32) -> Option<IndexEntry> {
+        self.index_table.lookup(index).copied()
+    }
+
+    /// Deletes an index table entry.
+    pub fn delete_index(&mut self, index: u32) -> Option<IndexEntry> {
+        self.index_table.delete(index)
+    }
+
+    /// Allocates a fresh [`IndexKind::Keypair`] index table entry for a peer.
+    ///
+    /// The common Go path reuses the handshake index via
+    /// [`Device::promote_index_to_keypair`]; this is for keypairs that need an
+    /// independent index.
+    pub fn new_keypair_index(&mut self, public_key: PublicKey) -> Result<u32, IndexTableError> {
+        self.index_table.new_index_for_handshake(IndexEntry {
+            peer: public_key,
+            kind: IndexKind::Keypair,
+        })
+    }
+
+    /// Replaces the entry at `index` (`IndexTable::swap_index_for_keypair`),
+    /// returning the previous entry.
+    pub fn swap_index_for_keypair(&mut self, index: u32, entry: IndexEntry) -> Option<IndexEntry> {
+        self.index_table.swap_index_for_keypair(index, entry)
+    }
+
+    /// Promotes a handshake index entry for `public_key` to a keypair entry
+    /// (`BeginSymmetricSession`: `SwapIndexForKeypair(handshake.localIndex,
+    /// keypair)`), preserving the peer key. Returns the replaced entry.
+    pub fn promote_index_to_keypair(
+        &mut self,
+        index: u32,
+        public_key: PublicKey,
+    ) -> Option<IndexEntry> {
+        self.swap_index_for_keypair(
+            index,
+            IndexEntry {
+                peer: public_key,
+                kind: IndexKind::Keypair,
+            },
+        )
+    }
+
+    /// `IsUnderLoad` (`device.go:258-268`): under load while the handshake
+    /// backlog is at least `QueueHandshakeSize / 8`, and for
+    /// `UnderLoadAfterTime` after the last time it was. As in Go, it is asked
+    /// only about an initiation or response whose MAC1 holds, so datagrams
+    /// that fail MAC1 (junk, or transport datagrams taken for handshakes) count
+    /// only through the backlog they build, never by how often they arrive.
+    pub(super) fn is_under_load(&mut self, now: Instant) -> bool {
+        if self.handshake_backlog >= QUEUE_HANDSHAKE_SIZE / 8 {
+            self.under_load_until = Some(now + UNDER_LOAD_AFTER_TIME);
+            return true;
+        }
+        self.is_under_load_at(now)
+    }
+
+    /// Whether the device was last found under load recently enough to still
+    /// be as of `now`.
+    pub fn is_under_load_at(&self, now: Instant) -> bool {
+        matches!(self.under_load_until, Some(until) if now < until)
+    }
+
+    /// Core state transition (`changeState`), logged as Go logs it
+    /// (`device.go:179-207`).
+    fn transition<F>(&mut self, want: DeviceState, up: F) -> io::Result<()>
+    where
+        F: FnOnce(&mut Self) -> io::Result<()>,
+    {
+        let old = self.state;
+        if old == DeviceState::Closed {
+            // once closed, always closed
+            self.logger.verbosef(format_args!(
+                "Interface closed, ignored requested state {want}"
+            ));
+            return Ok(());
+        }
+        if old == want {
+            return Ok(());
+        }
+
+        let result = match want {
+            DeviceState::Up => {
+                self.set_state(DeviceState::Up);
+                let result = up(self);
+                if result.is_err() {
+                    // up failed; bring the device all the way back down
+                    self.set_state(DeviceState::Down);
+                    let _ = self.down_locked();
+                }
+                result
+            }
+            DeviceState::Down => {
+                self.set_state(DeviceState::Down);
+                self.down_locked()
+            }
+            DeviceState::Closed => unreachable!("close is not a transition target"),
+        };
+        self.logger.verbosef(format_args!(
+            "Interface state was {old}, requested {want}, now {}",
+            self.state
+        ));
+        result
+    }
+
+    /// Starts one peer by key: [`Peer::start`], resets its timer flags and
+    /// sends an initial keepalive when a persistent-keepalive interval is
+    /// configured (`upLocked` per-peer body). Used by [`Device::up`] and by the
+    /// T1.13 IPC `set` path for peers created while the device is already up.
+    pub fn start_peer(&mut self, peer_key: &PublicKey) {
+        if !self.is_up() {
+            return;
+        }
+        if let Some(peer) = self.peers.get(peer_key) {
+            // `Peer.Start` logs only a peer it starts (`peer.go:187-192`).
+            if !peer.is_running() {
+                self.logger
+                    .verbosef(format_args!("{} - Starting", PeerName(peer_key)));
+            }
+            peer.start(&self.params);
+        }
+        self.timers_start(peer_key);
+        let keepalive = self
+            .peers
+            .get(peer_key)
+            .map(|peer| peer.persistent_keepalive_interval())
+            .unwrap_or_else(|| UintRange::from_u32(0, 0));
+        if !keepalive.is_zero() {
+            self.send_keepalive(peer_key);
+        }
+    }
+
+    /// Brings the device up (`upLocked`): reopens the bind and starts peers.
+    fn up_locked(&mut self) -> io::Result<()> {
+        if let Err(err) = self.open_bind() {
+            self.logger
+                .errorf(format_args!("Unable to update bind: {err}"));
+            return Err(err);
+        }
+        self.register_device_fds();
+        if self.bind.is_some() {
+            // `BindUpdate` (`device.go:581`): the sockets are in use.
+            self.logger
+                .verbosef(format_args!("UDP bind has been updated"));
+        }
+
+        let keys: Vec<PublicKey> = self.peers.keys().copied().collect();
+        for key in keys {
+            self.start_peer(&key);
+        }
+        Ok(())
+    }
+
+    /// Brings the device down (`downLocked`): closes the bind and stops peers.
+    fn down_locked(&mut self) -> io::Result<()> {
+        self.deregister_device_fds();
+        let mut result = Ok(());
+        if self.has_bind {
+            if let Some(bind) = self.bind.take() {
+                if let Ok(bind) = Arc::try_unwrap(bind) {
+                    result = bind.close();
+                }
+            }
+        }
+
+        let keys: Vec<PublicKey> = self.peers.keys().copied().collect();
+        for key in keys {
+            if let Some(peer) = self.peers.get(&key) {
+                // `Peer.Stop` logs only a peer it stops (`peer.go:264-271`).
+                if peer.is_running() {
+                    self.logger
+                        .verbosef(format_args!("{} - Stopping", PeerName(&key)));
+                }
+                let removed = peer.stop();
+                for index in removed {
+                    self.index_table.delete(index);
+                }
+            }
+            self.timers_stop(&key);
+        }
+        result
+    }
+
+    /// Reopens the bind after a `down` if one was configured.
+    fn open_bind(&mut self) -> io::Result<()> {
+        if !self.has_bind || self.bind.is_some() {
+            return Ok(());
+        }
+        let (bind, port) = UdpBind::open(self.listen_port)?;
+        self.listen_port = port;
+        self.bind = Some(Arc::new(bind));
+        self.mark_sources_for_clearing();
+        self.reopen_route_watch();
+        self.apply_fwmark()
+    }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        self.close();
+        self.private_key.clear();
+        self.params.header_protection_key.clear();
+        self.cookie_checker.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::UdpSocket;
+
+    use crate::conn::{Endpoint, IpFamily};
+    use crate::device::cookie::CookieGenerator;
+    use crate::device::noise::{MESSAGE_INITIATION_SIZE, MESSAGE_INITIATION_TYPE};
+    use crate::device::queue::DataEvent;
+    use crate::test_util::loopback_index;
+
+    fn device() -> Device {
+        Device::new(None, None, Logger::new())
+    }
+
+    /// A socket opened after the mark was set (a new listen port, or `up` after
+    /// `down`) must carry the mark too, or the tunnel's own packets escape the
+    /// routing rule that matches it.
+    #[test]
+    #[ignore = "requires CAP_NET_ADMIN (run under: unshare -Urn --map-root-user)"]
+    fn the_mark_follows_the_socket() {
+        let (bind, _port) = UdpBind::open(0).unwrap();
+        let mut device = Device::new(None, Some(bind), Logger::new());
+        device.up().unwrap();
+        device.ipc_set_fwmark(0x55).unwrap();
+        let mark =
+            |device: &Device| crate::conn::get_mark(device.bind.as_ref().unwrap().fd4()).unwrap();
+        assert_eq!(mark(&device), 0x55);
+
+        device.ipc_set_listen_port(0).unwrap();
+        assert_eq!(mark(&device), 0x55, "after a listen-port change");
+
+        device.down().unwrap();
+        device.up().unwrap();
+        assert_eq!(mark(&device), 0x55, "after down and up");
+    }
+
+    fn pk(byte: u8) -> PublicKey {
+        PublicKey::from_bytes([byte; 32])
+    }
+
+    fn v4(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn starts_down() {
+        let device = device();
+        assert_eq!(device.state(), DeviceState::Down);
+        assert!(device.is_down());
+        assert!(!device.is_up());
+        assert!(!device.is_closed());
+    }
+
+    #[test]
+    fn down_up_down_transitions() {
+        let mut device = device();
+        device.up().unwrap();
+        assert!(device.is_up());
+        device.down().unwrap();
+        assert!(device.is_down());
+        device.up().unwrap();
+        assert!(device.is_up());
+    }
+
+    #[test]
+    fn up_then_close_is_closed() {
+        let mut device = device();
+        device.up().unwrap();
+        device.close();
+        assert!(device.is_closed());
+        assert!(!device.is_up());
+    }
+
+    #[test]
+    fn closed_is_sticky() {
+        let mut device = device();
+        device.up().unwrap();
+        device.close();
+        assert!(device.up().is_ok());
+        assert!(device.down().is_ok());
+        assert_eq!(device.state(), DeviceState::Closed);
+    }
+
+    #[test]
+    fn up_after_close_is_noop() {
+        let mut device = device();
+        device.close();
+        assert!(device.up().is_ok());
+        assert_eq!(device.state(), DeviceState::Closed);
+    }
+
+    #[test]
+    fn close_is_idempotent() {
+        let mut device = device();
+        device.close();
+        device.close();
+        assert!(device.is_closed());
+    }
+
+    #[test]
+    fn up_failure_rolls_back_down() {
+        let mut device = device();
+        let result = device.transition(DeviceState::Up, |_| Err(io::Error::other("boom")));
+        assert!(result.is_err());
+        assert_eq!(device.state(), DeviceState::Down);
+    }
+
+    #[test]
+    fn new_peer_lookup_and_remove() {
+        let mut device = device();
+        device.new_peer(pk(1)).unwrap();
+        assert!(device.lookup_peer(&pk(1)).is_some());
+        assert!(device.lookup_peer(&pk(2)).is_none());
+        assert!(device.remove_peer(&pk(1)));
+        assert!(device.lookup_peer(&pk(1)).is_none());
+        assert!(!device.remove_peer(&pk(1)));
+    }
+
+    #[test]
+    fn duplicate_peer_rejected() {
+        let mut device = device();
+        device.new_peer(pk(1)).unwrap();
+        assert_eq!(
+            device.new_peer(pk(1)).err(),
+            Some(DeviceError::DuplicatePeer)
+        );
+    }
+
+    #[test]
+    fn peer_limit_rejects_excess_peers() {
+        let mut device = device();
+        device.max_peers = 2;
+
+        device.new_peer(pk(1)).unwrap();
+        device.new_peer(pk(2)).unwrap();
+        assert_eq!(
+            device.new_peer(pk(3)).err(),
+            Some(DeviceError::TooManyPeers)
+        );
+
+        // Removing a peer frees a slot.
+        assert!(device.remove_peer(&pk(1)));
+        device.new_peer(pk(3)).unwrap();
+        assert_eq!(device.peer_count(), 2);
+    }
+
+    #[test]
+    fn new_peer_rejected_when_closed() {
+        let mut device = device();
+        device.close();
+        assert_eq!(device.new_peer(pk(1)).err(), Some(DeviceError::Closed));
+    }
+
+    #[test]
+    fn remove_all_peers_clears_lookup_and_routes() {
+        let mut device = device();
+        device.new_peer(pk(1)).unwrap();
+        device.add_allowed_ip(&pk(1), IpPrefix::from_addr(v4("10.0.0.0"), 24));
+        assert_eq!(device.lookup_allowed_ip(v4("10.0.0.5")), Some(&pk(1)));
+        device.remove_all_peers();
+        assert_eq!(device.peer_count(), 0);
+        assert!(device.lookup_allowed_ip(v4("10.0.0.5")).is_none());
+    }
+
+    #[test]
+    fn allowed_ips_integration_add_remove() {
+        let mut device = device();
+        device.new_peer(pk(1)).unwrap();
+        let prefix = IpPrefix::from_addr(v4("10.0.0.0"), 24);
+        device.add_allowed_ip(&pk(1), prefix);
+
+        assert!(device.ipc_allowed_ips_for(&pk(1)).contains(&prefix));
+        assert_eq!(device.lookup_allowed_ip(v4("10.0.0.9")), Some(&pk(1)));
+
+        device.remove_allowed_ip(&pk(1), prefix);
+        assert!(device.lookup_allowed_ip(v4("10.0.0.9")).is_none());
+        assert!(device.ipc_allowed_ips_for(&pk(1)).is_empty());
+    }
+
+    #[test]
+    fn removing_peer_removes_allowed_ips() {
+        let mut device = device();
+        device.new_peer(pk(1)).unwrap();
+        device.add_allowed_ip(&pk(1), IpPrefix::from_addr(v4("10.0.0.0"), 24));
+        assert!(device.remove_peer(&pk(1)));
+        assert!(device.lookup_allowed_ip(v4("10.0.0.1")).is_none());
+    }
+
+    #[test]
+    fn set_private_key_updates_public_and_removes_matching_peer() {
+        let mut device = device();
+        let private_key = PrivateKey::from_bytes([3u8; 32]);
+        let matching = private_key.public_key();
+        device.new_peer(matching).unwrap();
+        device.new_peer(pk(9)).unwrap();
+
+        device.set_private_key(private_key);
+        assert_eq!(device.device_public_key(), matching);
+        assert!(device.lookup_peer(&matching).is_none());
+        assert!(device.lookup_peer(&pk(9)).is_some());
+    }
+
+    /// A started device with a key and a socket, and a socket that sends it
+    /// datagrams and sees what comes back, with that socket's endpoint.
+    fn listening_device(disable_cookies: bool) -> (Device, UdpSocket, PublicKey, Endpoint) {
+        let (bind, port) = UdpBind::open(0).unwrap();
+        let mut device = Device::new(None, Some(bind), Logger::new());
+        let private_key = PrivateKey::from_bytes([41u8; 32]);
+        let public_key = private_key.public_key();
+        device.set_private_key(private_key);
+        device.params_mut().disable_cookies = disable_cookies;
+        device.up().unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender.connect(("127.0.0.1", port)).unwrap();
+        sender
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let address = sender.local_addr().unwrap().to_string();
+        let endpoint = Endpoint::parse(&address).unwrap();
+        (device, sender, public_key, endpoint)
+    }
+
+    /// An initiation whose MAC1 holds for `receiver` and whose content is
+    /// junk: it reaches the load check (`receive.go:365-373`) and no further,
+    /// unless the device is under load and asks for a cookie first.
+    fn junk_initiation(receiver: &PublicKey) -> Vec<u8> {
+        let mut message = vec![0x5a; MESSAGE_INITIATION_SIZE];
+        message[..4].copy_from_slice(&MESSAGE_INITIATION_TYPE.to_le_bytes());
+        CookieGenerator::new(receiver)
+            .add_macs(&mut message, Instant::now())
+            .unwrap();
+        message
+    }
+
+    /// Datagrams the device sent back: here, only cookie replies.
+    fn datagrams_back(sender: &UdpSocket) -> usize {
+        let mut buf = [0u8; 2048];
+        std::iter::from_fn(|| sender.recv(&mut buf).ok()).count()
+    }
+
+    /// Inline, a handshake message's backlog is what its drain has read so
+    /// far. However many arrive within a second, one per drain is no backlog,
+    /// as a handshake queue that never holds more than one is not deep in Go.
+    #[test]
+    fn inline_handshake_messages_one_per_drain_never_load_the_device() {
+        let (mut device, sender, public_key, _) = listening_device(false);
+        let message = junk_initiation(&public_key);
+        for _ in 0..QUEUE_HANDSHAKE_SIZE / 4 {
+            sender.send(&message).unwrap();
+            device.recv_from_bind(IpFamily::V4);
+        }
+        assert!(!device.is_under_load_at(Instant::now()));
+        assert_eq!(datagrams_back(&sender), 0, "no cookie was asked for");
+    }
+
+    /// Inline, a drain that reads `QueueHandshakeSize / 8` handshake messages
+    /// puts the device under load at the last of them, which is answered with
+    /// a cookie reply instead of being handled; one fewer does not.
+    #[test]
+    fn inline_a_drain_of_handshake_messages_loads_the_device() {
+        let (mut device, sender, public_key, _) = listening_device(false);
+        let message = junk_initiation(&public_key);
+        for _ in 0..QUEUE_HANDSHAKE_SIZE / 8 - 1 {
+            sender.send(&message).unwrap();
+        }
+        device.recv_from_bind(IpFamily::V4);
+        assert!(
+            !device.is_under_load_at(Instant::now()),
+            "one short of the threshold"
+        );
+        assert_eq!(datagrams_back(&sender), 0);
+
+        for _ in 0..QUEUE_HANDSHAKE_SIZE / 8 {
+            sender.send(&message).unwrap();
+        }
+        device.recv_from_bind(IpFamily::V4);
+        assert!(device.is_under_load_at(Instant::now()));
+        assert_eq!(
+            datagrams_back(&sender),
+            1,
+            "the last message is asked for a cookie"
+        );
+    }
+
+    /// The load check comes after MAC1, as in Go (`receive.go:365-373`): a
+    /// drain of `QueueHandshakeSize / 8` initiations whose MAC1 fails, be they
+    /// junk or transport datagrams taken for handshakes, neither loads the
+    /// device nor draws a cookie reply.
+    #[test]
+    fn handshake_messages_failing_mac1_never_load_the_device() {
+        let (mut device, sender, _, _) = listening_device(false);
+        // MAC1 made for another key: as good as junk to this device.
+        let message = junk_initiation(&PrivateKey::from_bytes([42u8; 32]).public_key());
+        for _ in 0..QUEUE_HANDSHAKE_SIZE / 8 {
+            sender.send(&message).unwrap();
+        }
+        device.recv_from_bind(IpFamily::V4);
+        assert!(!device.is_under_load_at(Instant::now()));
+        assert_eq!(datagrams_back(&sender), 0, "no cookie was asked for");
+    }
+
+    /// With cookies disabled the load check is skipped altogether (b5928ef),
+    /// on the inline path as on the data threads'.
+    #[test]
+    fn disabled_cookies_skip_the_load_check_in_both_modes() {
+        let (mut device, sender, public_key, endpoint) = listening_device(true);
+        let message = junk_initiation(&public_key);
+        for _ in 0..QUEUE_HANDSHAKE_SIZE / 8 {
+            sender.send(&message).unwrap();
+        }
+        device.recv_from_bind(IpFamily::V4);
+        assert!(!device.is_under_load_at(Instant::now()), "inline");
+
+        for _ in 0..=QUEUE_HANDSHAKE_SIZE / 8 {
+            assert!(device.data.admit_handshake());
+        }
+        device.apply_data_event(DataEvent::HandshakeMessage {
+            msg_type: MESSAGE_INITIATION_TYPE,
+            packet: message,
+            endpoint,
+            now: Instant::now(),
+        });
+        assert!(!device.is_under_load_at(Instant::now()), "data threads");
+        assert_eq!(datagrams_back(&sender), 0);
+    }
+
+    /// With data threads, a handshake message's backlog is how many of those
+    /// they handed over still wait behind it, as Go reads the length of its
+    /// handshake queue. Taken one at a time, however many there are within a
+    /// second, they never load the device.
+    #[test]
+    fn handed_over_handshake_messages_one_at_a_time_never_load_the_device() {
+        let (mut device, sender, public_key, endpoint) = listening_device(false);
+        let message = junk_initiation(&public_key);
+        for _ in 0..QUEUE_HANDSHAKE_SIZE / 4 {
+            assert!(device.data.admit_handshake());
+            device.apply_data_event(DataEvent::HandshakeMessage {
+                msg_type: MESSAGE_INITIATION_TYPE,
+                packet: message.clone(),
+                endpoint: endpoint.clone(),
+                now: Instant::now(),
+            });
+        }
+        assert!(!device.is_under_load_at(Instant::now()));
+        assert_eq!(datagrams_back(&sender), 0, "no cookie was asked for");
+    }
+
+    /// With data threads, a handshake message taken with
+    /// `QueueHandshakeSize / 8` still waiting behind it finds the device under
+    /// load and is asked for a cookie; with one fewer waiting it is handled.
+    #[test]
+    fn handed_over_a_deep_backlog_loads_the_device() {
+        let (mut device, sender, public_key, endpoint) = listening_device(false);
+        let message = junk_initiation(&public_key);
+        let hand_over = |device: &mut Device| {
+            device.apply_data_event(DataEvent::HandshakeMessage {
+                msg_type: MESSAGE_INITIATION_TYPE,
+                packet: message.clone(),
+                endpoint: endpoint.clone(),
+                now: Instant::now(),
+            })
+        };
+        for _ in 0..QUEUE_HANDSHAKE_SIZE / 8 {
+            assert!(device.data.admit_handshake());
+        }
+        hand_over(&mut device);
+        assert!(
+            !device.is_under_load_at(Instant::now()),
+            "one short of the threshold"
+        );
+        assert_eq!(datagrams_back(&sender), 0);
+
+        assert!(device.data.admit_handshake());
+        assert!(device.data.admit_handshake());
+        hand_over(&mut device);
+        assert!(device.is_under_load_at(Instant::now()));
+        assert_eq!(datagrams_back(&sender), 1, "asked for a cookie");
+    }
+
+    #[test]
+    fn is_under_load_uses_depth_and_time() {
+        let mut device = device();
+        let now = Instant::now();
+        assert!(!device.is_under_load(now));
+
+        device.handshake_backlog = QUEUE_HANDSHAKE_SIZE / 8 - 1;
+        assert!(!device.is_under_load(now));
+
+        device.handshake_backlog = QUEUE_HANDSHAKE_SIZE / 8;
+        assert!(device.is_under_load(now));
+        // Once the backlog is gone, recently under load for a while.
+        device.handshake_backlog = 0;
+        assert!(device.is_under_load(now + UNDER_LOAD_AFTER_TIME / 2));
+        assert!(!device.is_under_load(now + UNDER_LOAD_AFTER_TIME + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn index_table_entries_reference_peer_and_kind() {
+        let mut device = device();
+        device.new_peer(pk(1)).unwrap();
+        let index = device.new_handshake_index(pk(1)).unwrap();
+        assert_eq!(
+            device.lookup_index(index),
+            Some(IndexEntry {
+                peer: pk(1),
+                kind: IndexKind::Handshake,
+            })
+        );
+        assert_eq!(
+            device.delete_index(index),
+            Some(IndexEntry {
+                peer: pk(1),
+                kind: IndexKind::Handshake,
+            })
+        );
+        assert_eq!(device.lookup_index(index), None);
+    }
+
+    #[test]
+    fn keypair_index_api_promotes_and_creates() {
+        let mut device = device();
+        device.new_peer(pk(1)).unwrap();
+
+        // BeginSymmetricSession path: handshake index becomes a keypair index,
+        // preserving the peer key.
+        let handshake = device.new_handshake_index(pk(1)).unwrap();
+        let replaced = device.promote_index_to_keypair(handshake, pk(1)).unwrap();
+        assert_eq!(
+            replaced,
+            IndexEntry {
+                peer: pk(1),
+                kind: IndexKind::Handshake,
+            }
+        );
+        assert_eq!(
+            device.lookup_index(handshake),
+            Some(IndexEntry {
+                peer: pk(1),
+                kind: IndexKind::Keypair,
+            })
+        );
+
+        // Generic swap honours the supplied entry.
+        let swapped = device
+            .swap_index_for_keypair(
+                handshake,
+                IndexEntry {
+                    peer: pk(1),
+                    kind: IndexKind::Handshake,
+                },
+            )
+            .unwrap();
+        assert_eq!(swapped.kind, IndexKind::Keypair);
+
+        // Fresh keypair index is distinct and keyed to the peer.
+        let keypair = device.new_keypair_index(pk(1)).unwrap();
+        assert_ne!(keypair, handshake);
+        assert_eq!(
+            device.lookup_index(keypair),
+            Some(IndexEntry {
+                peer: pk(1),
+                kind: IndexKind::Keypair,
+            })
+        );
+
+        // Promoting a missing index is a no-op.
+        assert!(device
+            .promote_index_to_keypair(0xDEAD_BEEF, pk(1))
+            .is_none());
+    }
+
+    #[test]
+    fn event_sender_feeds_device_queue() {
+        let mut device = device();
+        let sender = device.event_sender();
+        sender.send(Event::Close).unwrap();
+        assert_eq!(device.drain_events(), 1);
+        assert!(matches!(device.pop_event(), Some(Event::Close)));
+    }
+
+    #[test]
+    fn awg_params_defaults_are_pure() {
+        let params = AwgParams::default();
+        assert_eq!(params.max_handshake_attempts(), MAX_TIMER_HANDSHAKES);
+        assert_eq!(params.rekey_min_timeout(), Duration::from_secs(5));
+        assert_eq!(params.keychain_expire_time(), Duration::from_secs(180));
+        assert_eq!(
+            params.key_refresh_timeout_sending(),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            params.key_refresh_timeout_receiving(),
+            Duration::from_secs(165)
+        );
+    }
+
+    #[test]
+    fn log_level_from_env_matches_go() {
+        assert_eq!(LogLevel::from_env(Some("verbose")), LogLevel::Verbose);
+        assert_eq!(LogLevel::from_env(Some("debug")), LogLevel::Verbose);
+        assert_eq!(LogLevel::from_env(Some("error")), LogLevel::Error);
+        assert_eq!(LogLevel::from_env(Some("silent")), LogLevel::Silent);
+        // Go falls through to Error for anything else, including empty/info.
+        assert_eq!(LogLevel::from_env(Some("info")), LogLevel::Error);
+        assert_eq!(LogLevel::from_env(Some("trace")), LogLevel::Error);
+        assert_eq!(LogLevel::from_env(Some("")), LogLevel::Error);
+        assert_eq!(LogLevel::from_env(None), LogLevel::Error);
+    }
+
+    #[test]
+    fn log_level_is_ordered_by_severity() {
+        assert!(LogLevel::Silent < LogLevel::Error);
+        assert!(LogLevel::Error < LogLevel::Info);
+        assert!(LogLevel::Info < LogLevel::Debug);
+        assert!(LogLevel::Debug < LogLevel::Verbose);
+        assert!(LogLevel::Verbose < LogLevel::Trace);
+    }
+
+    #[test]
+    fn logger_thresholds_and_prefix() {
+        assert!(!Logger::new().is_verbose());
+        assert!(Logger::verbose().is_verbose());
+        assert_eq!(Logger::new().level(), LogLevel::Silent);
+        assert_eq!(
+            Logger::with_level(LogLevel::Error, "(awg0) ").level(),
+            LogLevel::Error
+        );
+        // `Debug` is below `Verbose`, so a debug logger is not "verbose".
+        assert!(!Logger::with_level(LogLevel::Debug, "").is_verbose());
+        assert!(Logger::with_level(LogLevel::Verbose, "").is_verbose());
+        assert!(!Logger::with_level(LogLevel::Error, "").is_verbose());
+    }
+
+    #[test]
+    fn logger_silent_discards_without_panicking() {
+        let logger = Logger::new();
+        logger.verbosef(format_args!("discarded {}", 1));
+        logger.errorf(format_args!("discarded {}", 2));
+    }
+
+    /// `YYYY/MM/DD HH:MM:SS`, Go's `log.Ldate|log.Ltime`.
+    fn is_go_stamp(stamp: &str) -> bool {
+        stamp.len() == 19
+            && stamp.bytes().enumerate().all(|(at, byte)| match at {
+                4 | 7 => byte == b'/',
+                10 => byte == b' ',
+                13 | 16 => byte == b':',
+                _ => byte.is_ascii_digit(),
+            })
+    }
+
+    /// Every line has Go's layout (`logger.go:39`): the level word and the
+    /// interface come first, then the local date and time, then the message,
+    /// and nothing after it but the newline.
+    #[test]
+    fn a_line_has_gos_layout() {
+        let logger = Logger::with_level(LogLevel::Trace, "(awg0) ");
+        let lines = log_capture::capture_lines(|| {
+            logger.errorf(format_args!("IPC error {}: bad", -22));
+            logger.infof(format_args!("an informational line"));
+            logger.verbosef(format_args!("Device started"));
+            logger.tracef(format_args!("a trace line"));
+            Logger::verbose().verbosef(format_args!("no interface"));
+        });
+        let expected = [
+            "ERROR: (awg0) | IPC error -22: bad",
+            "INFO: (awg0) | an informational line",
+            "DEBUG: (awg0) | Device started",
+            "TRACE: (awg0) | a trace line",
+            "DEBUG: | no interface",
+        ];
+        assert_eq!(lines.len(), expected.len(), "{lines:?}");
+        for (line, expected) in lines.iter().zip(expected) {
+            let (head, message) = expected.split_once('|').unwrap();
+            let rest = line
+                .strip_prefix(head)
+                .unwrap_or_else(|| panic!("{line:?} does not start with {head:?}"));
+            let (stamp, rest) = rest.split_at(19.min(rest.len()));
+            assert!(
+                is_go_stamp(stamp),
+                "{line:?} has no date and time after {head:?}"
+            );
+            assert_eq!(rest, format!("{message}\n"), "{line:?}");
+        }
+    }
+
+    /// A line the level hides is not written, whatever the level.
+    #[test]
+    fn a_hidden_line_is_not_written() {
+        let lines = log_capture::capture_lines(|| {
+            let default = Logger::with_level(LogLevel::Error, "(awg0) ");
+            default.verbosef(format_args!("hidden"));
+            default.infof(format_args!("hidden"));
+            Logger::new().errorf(format_args!("hidden"));
+        });
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    /// The messages of what was logged, for comparing in order.
+    fn messages(lines: &[(LogLevel, String)]) -> Vec<&str> {
+        lines.iter().map(|(_, message)| message.as_str()).collect()
+    }
+
+    /// A device's own lines as Go writes them: coming up and going down
+    /// (`device.go:179-216`, `:581`), its peers starting and stopping
+    /// (`peer.go:192`, `:271`), closing, and a closed device ignoring a
+    /// request.
+    #[test]
+    fn state_changes_and_peers_are_logged_like_go() {
+        let (bind, _) = UdpBind::open(0).unwrap();
+        let mut device = Device::new(None, Some(bind), Logger::verbose());
+        let key = pk(3);
+        device.new_peer(key).unwrap();
+        let peer = PeerName(&key).to_string();
+        let lines = log_capture::capture(|| {
+            device.up().unwrap();
+            device.down().unwrap();
+            device.up().unwrap();
+            device.close();
+            device.up().unwrap();
+        });
+        let expected = [
+            "UDP bind has been updated".to_string(),
+            format!("{peer} - Starting"),
+            "Interface state was Down, requested Up, now Up".to_string(),
+            format!("{peer} - Stopping"),
+            "Interface state was Up, requested Down, now Down".to_string(),
+            "UDP bind has been updated".to_string(),
+            format!("{peer} - Starting"),
+            "Interface state was Down, requested Up, now Up".to_string(),
+            "Device closing".to_string(),
+            format!("{peer} - Stopping"),
+            "Device closed".to_string(),
+            "Interface closed, ignored requested state Up".to_string(),
+        ];
+        assert_eq!(messages(&lines), expected);
+    }
+
+    /// Two devices on loopback sockets, each the other's peer, both up and
+    /// logging at the verbose level.
+    fn handshake_pair() -> (Device, Device, PublicKey, PublicKey) {
+        let a_private = PrivateKey::from_bytes([1u8; 32]);
+        let b_private = PrivateKey::from_bytes([2u8; 32]);
+        let (a_public, b_public) = (a_private.public_key(), b_private.public_key());
+        let open = |private: PrivateKey| {
+            let (bind, _) = UdpBind::open(0).unwrap();
+            let mut device = Device::new(None, Some(bind), Logger::verbose());
+            device.set_private_key(private);
+            device
+        };
+        let (mut a, mut b) = (open(a_private), open(b_private));
+        let a_port = a.bind.as_ref().unwrap().port();
+        let b_port = b.bind.as_ref().unwrap().port();
+        for (device, peer, port) in [(&mut a, b_public, b_port), (&mut b, a_public, a_port)] {
+            device.new_peer(peer).unwrap();
+            let endpoint = Endpoint::parse(&format!("127.0.0.1:{port}")).unwrap();
+            device.lookup_peer(&peer).unwrap().set_endpoint(endpoint);
+            device.up().unwrap();
+        }
+        (a, b, a_public, b_public)
+    }
+
+    /// Drains `device`'s IPv4 socket until `done` holds, for up to two
+    /// seconds.
+    fn receive_until(device: &mut Device, done: impl Fn(&Device) -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            device.recv_from_bind(IpFamily::V4);
+            if done(device) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        false
+    }
+
+    /// A handshake as Go logs it on both sides (`send.go:96-191`,
+    /// `receive.go:425-456`, `:524`): the initiation and its response each
+    /// sent and received, then the initiator's first keepalive sent and
+    /// received, every line under Go's name for the peer.
+    #[test]
+    fn a_handshake_is_logged_like_go() {
+        let (mut a, mut b, a_public, b_public) = handshake_pair();
+        let (a_name, b_name) = (PeerName(&a_public), PeerName(&b_public));
+
+        let sent = log_capture::capture(|| a.send_handshake_initiation(&b_public, false));
+        assert_eq!(
+            messages(&sent),
+            [format!("{b_name} - Sending handshake initiation")]
+        );
+
+        let mut answered = false;
+        let at_b = log_capture::capture(|| {
+            answered = receive_until(&mut b, |b| {
+                b.lookup_peer(&a_public)
+                    .unwrap()
+                    .keypairs()
+                    .incoming()
+                    .is_some()
+            });
+        });
+        assert!(answered, "B did not take the initiation");
+        let expected = [
+            format!("{a_name} - Received handshake initiation"),
+            format!("{a_name} - Sending handshake response"),
+        ];
+        assert_eq!(messages(&at_b), expected);
+
+        let mut derived = false;
+        let at_a = log_capture::capture(|| {
+            derived = receive_until(&mut a, |a| {
+                a.lookup_peer(&b_public)
+                    .unwrap()
+                    .keypairs()
+                    .current()
+                    .is_some()
+            });
+        });
+        assert!(derived, "A did not take the response");
+        let expected = [
+            format!("{b_name} - Received handshake response"),
+            format!("{b_name} - Sending keepalive packet"),
+        ];
+        assert_eq!(messages(&at_a), expected);
+
+        let mut confirmed = false;
+        let keepalive = log_capture::capture(|| {
+            confirmed = receive_until(&mut b, |b| {
+                b.lookup_peer(&a_public)
+                    .unwrap()
+                    .keypairs()
+                    .current()
+                    .is_some()
+            });
+        });
+        assert!(confirmed, "B did not take the keepalive");
+        let expected = [format!("{a_name} - Receiving keepalive packet")];
+        assert_eq!(messages(&keepalive), expected);
+    }
+
+    /// Under load an initiation without a cookie is answered with a cookie
+    /// reply, which Go logs on both sides (`send.go:242`, `receive.go:348`).
+    #[test]
+    fn cookie_replies_are_logged_like_go() {
+        let (mut a, mut b, _, b_public) = handshake_pair();
+        let a_port = a.bind.as_ref().unwrap().port();
+        let b_port = b.bind.as_ref().unwrap().port();
+        b.under_load_until = Some(Instant::now() + Duration::from_secs(60));
+        a.send_handshake_initiation(&b_public, false);
+
+        let mut denied = false;
+        let at_b = log_capture::capture(|| {
+            denied = receive_until(&mut b, |b| b.handshake_backlog > 0);
+        });
+        assert!(denied, "B did not take the initiation");
+        let expected = [format!(
+            "Sending cookie response for denied handshake message for 127.0.0.1:{a_port}"
+        )];
+        assert_eq!(messages(&at_b), expected);
+
+        let mut received = false;
+        let at_a = log_capture::capture(|| {
+            received = receive_until(&mut a, |a| a.handshake_backlog > 0);
+        });
+        assert!(received, "A did not take the cookie reply");
+        let expected = [format!("Receiving cookie response from 127.0.0.1:{b_port}")];
+        assert_eq!(messages(&at_a), expected);
+    }
+
+    #[test]
+    fn default_mtu_matches_amnezia_clients() {
+        // Amnezia's clients default the TUN MTU to 1280, not Go's 1420; AWG 3.1
+        // padding/trailers need the headroom (see DEFAULT_MTU docs).
+        assert_eq!(DEFAULT_MTU, 1280);
+    }
+
+    /// New sockets drop every cached source before the next send, as
+    /// `BindUpdate` does (`device.go:566-570`): after a down and up, and
+    /// after a new listen port.
+    #[test]
+    fn new_sockets_drop_cached_sources() {
+        let (bind, _) = UdpBind::open(0).unwrap();
+        let mut device = Device::new(None, Some(bind), Logger::new());
+        let key = PublicKey::from_bytes([3u8; 32]);
+        device.new_peer(key).unwrap();
+        let mut endpoint = Endpoint::parse("127.0.0.1:9").unwrap();
+        endpoint.set_src(crate::conn::Source::new("127.0.0.1".parse().unwrap(), 1));
+        device.up().unwrap();
+        device
+            .lookup_peer(&key)
+            .unwrap()
+            .set_endpoint(endpoint.clone());
+        assert!(!device.lookup_peer(&key).unwrap().clear_src_on_tx());
+
+        device.down().unwrap();
+        device.up().unwrap();
+        assert!(
+            device.lookup_peer(&key).unwrap().clear_src_on_tx(),
+            "down and up"
+        );
+
+        device.lookup_peer(&key).unwrap().set_endpoint(endpoint);
+        device.ipc_set_listen_port(0).unwrap();
+        assert!(
+            device.lookup_peer(&key).unwrap().clear_src_on_tx(),
+            "a new listen port"
+        );
+    }
+
+    /// H3 fix round 1 (important finding): a source cleared because the
+    /// sockets were rebound (a new listen port, or `up` after `down`; Go's
+    /// `BindUpdate`, `device.go:566-570`) is logged with that reason, not
+    /// "route changed" — the two are unrelated triggers that used to share
+    /// one hardcoded word because the mark itself carried no provenance.
+    #[test]
+    fn a_source_cleared_by_new_sockets_is_logged_as_sockets_rebound() {
+        let (bind, _) = UdpBind::open(0).unwrap();
+        let (_b, b_port) = UdpBind::open(0).unwrap();
+        let mut device = Device::new(None, Some(bind), Logger::verbose());
+        let key = PublicKey::from_bytes([4u8; 32]);
+        device.new_peer(key).unwrap();
+        let mut endpoint = Endpoint::parse(&format!("127.0.0.1:{b_port}")).unwrap();
+        endpoint.set_src(crate::conn::Source::new(
+            "127.0.0.2".parse().unwrap(),
+            loopback_index(),
+        ));
+        device.up().unwrap();
+        device
+            .lookup_peer(&key)
+            .unwrap()
+            .set_endpoint(endpoint.clone());
+
+        // A new listen port rebinds the sockets (`BindUpdate`), marking every
+        // peer's source for clearing before the next send.
+        device.ipc_set_listen_port(0).unwrap();
+        let lines = log_capture::capture(|| {
+            device
+                .send_peer_buffers(&key, &[vec![7u8; 8]], &endpoint)
+                .unwrap();
+        });
+        let name = PeerName(&key).to_string();
+        let expected = format!("{name} - Clearing sticky source 127.0.0.2: sockets rebound");
+        assert!(messages(&lines).contains(&expected.as_str()), "{lines:?}");
+    }
+
+    /// New sockets bring back a route watch that is gone while the loop
+    /// runs, as Go opens its listener in every `BindUpdate`
+    /// (`device.go:550-555`); without a loop there is nothing to watch for.
+    #[test]
+    fn new_sockets_bring_back_the_route_watch() {
+        use crate::device::run::{close_raw, epoll_create1};
+        let (bind, _) = UdpBind::open(0).unwrap();
+        let mut device = Device::new(None, Some(bind), Logger::new());
+        device.up().unwrap();
+        device.down().unwrap();
+        device.up().unwrap();
+        assert!(device.route_watch.is_none(), "no loop, no watch");
+
+        let poll_fd = epoll_create1().unwrap();
+        device.poll_fd = poll_fd;
+        device.down().unwrap();
+        device.up().unwrap();
+        assert!(device.route_watch.is_some(), "down and up");
+        device.route_watch = None;
+        device.ipc_set_listen_port(0).unwrap();
+        assert!(device.route_watch.is_some(), "a new listen port");
+
+        device.stop_route_watch();
+        device.deregister_device_fds();
+        device.poll_fd = -1;
+        close_raw(poll_fd);
+    }
+}
+
+#[cfg(test)]
+mod peer_handles {
+    use super::*;
+
+    /// A worker holding a peer handle must be able to keep using it after the
+    /// control thread removes the peer: removal stops the peer, it does not
+    /// pull it out from under the handle.
+    #[test]
+    fn a_handle_outlives_removal_from_the_table() {
+        let mut device = Device::new(None, None, Logger::new());
+        let key = PublicKey::from_bytes([7u8; 32]);
+        device.new_peer(key).unwrap();
+        let handle = device.peer_handle(&key).expect("handle");
+        handle.start(&AwgParams::default());
+        assert!(handle.is_running());
+
+        assert!(device.remove_peer(&key));
+        assert!(device.lookup_peer(&key).is_none(), "gone from the table");
+        assert!(device.peer_handle(&key).is_none());
+
+        // The handle is still a whole peer, just stopped.
+        assert!(!handle.is_running(), "removal stops the peer");
+        assert_eq!(handle.public_key(), key);
+        assert!(handle.current_keypair().is_none());
+    }
+
+    #[test]
+    fn ipc_set_listen_port_resets_listen_port_on_bind_failure() {
+        // Hold a port without SO_REUSEADDR on both IPv4 and IPv6 so
+        // UdpBind::open(occupied_port) fails with EADDRINUSE.
+        let (s6, s4, occupied_port) = match std::net::UdpSocket::bind(("::", 0)) {
+            Ok(s6) => {
+                let port = s6.local_addr().unwrap().port();
+                let s4 = std::net::UdpSocket::bind(("0.0.0.0", port)).ok();
+                (Some(s6), s4, port)
+            }
+            Err(_) => {
+                let s4 = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+                let port = s4.local_addr().unwrap().port();
+                (None, Some(s4), port)
+            }
+        };
+
+        let (bind, initial_port) = UdpBind::open(0).unwrap();
+        assert_ne!(initial_port, occupied_port);
+        let mut device = Device::new(None, Some(bind), Logger::new());
+        device.up().unwrap();
+        assert_eq!(device.listen_port, initial_port);
+
+        let err = device.ipc_set_listen_port(occupied_port).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+        assert_eq!(device.listen_port, 0);
+        drop((s6, s4));
+    }
+
+    #[test]
+    fn ipc_set_fwmark_failure_preserves_existing_fwmark() {
+        let mut device = Device::new(None, Some(UdpBind::non_socket_for_test()), Logger::new());
+        device.up().unwrap();
+        assert_eq!(device.ipc_fwmark(), 0);
+
+        let err = device.ipc_set_fwmark(0x1234).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTSOCK));
+        assert_eq!(device.ipc_fwmark(), 0);
+    }
+}

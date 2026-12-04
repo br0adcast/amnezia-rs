@@ -1,0 +1,2420 @@
+//! Outbound data path (`send.go`).
+//!
+//! The loop reads the TUN, routes by allowed-IP, stages packets while no usable
+//! keypair exists, encrypts with the current keypair and sends in `sendmmsg`
+//! batches. That per-packet half is free functions generic over [`Sink`], so
+//! it does not depend on which thread runs it; `Device` keeps thin wrappers
+//! that run it inline with itself as the sink. The handshake senders stay on
+//! the device: they belong to the control plane.
+//!
+//! How a container gets sealed is up to a [`Transmit`]: on the spot, or, on the
+//! TUN thread, through a [`Pipeline`] that seals on a crypto pool and still
+//! sends containers in the order they were handed over.
+//!
+//! AmneziaWG obfuscation (junk `Jc`/`Jmin`/`Jmax`, `S1`-`S4` padding, H1-H4
+//! type randomization, header protection, random trailers, `I1`-`I5` chains)
+//! is wired in at the exact Go call sites (T2.5):
+//!
+//! * initiation — `I1`-`I5` + junk + `[S1][message][trailer]`, whole-message HP;
+//! * response/cookie — `[S2|S3][message][trailer]`, whole-message HP;
+//! * transport — `[S4][16-byte header][sealed content+tag]`, HP over the
+//!   16-byte header only, content padding via `content_padding_addition` →
+//!   `random_trailers` → `calculatePaddingSize`.
+
+use std::collections::VecDeque;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::Thread;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use super::gso;
+use crate::awg::{hdrprot, junk_packets_random, HeaderConfig, MessageKind};
+use crate::conn::{Endpoint, Source, UdpBind};
+use crate::crypto::{PublicKey, TAG_SIZE};
+use crate::device::device::AwgParams;
+use crate::device::peer::DEFAULT_UDP_WINDOW;
+use crate::tun::{Tun, VNET_HDR_LEN};
+use crate::util::fill_crypto_random;
+
+use super::device::{Device, DeviceState, IndexEntry, IndexKind, Logger};
+use super::noise::{MESSAGE_TRANSPORT_HEADER_SIZE, MESSAGE_TRANSPORT_SIZE};
+use super::peer::{Keypair, Peer, PeerName};
+use super::pool::Pool;
+use super::sink::Sink;
+use super::snapshot::Snapshot;
+
+/// IPv4 header length (`ipv4.HeaderLen`).
+pub(super) const IPV4_HEADER_LEN: usize = 20;
+/// IPv6 header length (`ipv6.HeaderLen`).
+pub(super) const IPV6_HEADER_LEN: usize = 40;
+/// IPv4 destination offset (`IPv4offsetDst`).
+const IPV4_OFFSET_DST: usize = 16;
+/// IPv6 destination offset (`IPv6offsetDst`).
+const IPV6_OFFSET_DST: usize = 24;
+
+/// `MaxMessageSize = MaxSegmentSize` (Go uses the max UDP payload).
+pub(super) const MAX_MESSAGE_SIZE: usize = 65535;
+
+/// `MaxContentSize` (`constants.go:33`): the most content one transport
+/// message carries, and the largest TUN MTU the device takes on.
+pub(super) const MAX_CONTENT_SIZE: usize = MAX_MESSAGE_SIZE - MESSAGE_TRANSPORT_SIZE;
+
+/// `PaddingMultiple` (`constants.go:26`).
+const PADDING_MULTIPLE: usize = 16;
+
+/// Maximum packets drained from the TUN per loop wake.
+const TUN_READ_BATCH: usize = 128;
+
+/// `calculatePaddingSize` (`send.go:513`): pad the content to a multiple of
+/// [`PADDING_MULTIPLE`], clamped to the MTU.
+pub(super) fn calculate_padding_size(packet_size: usize, mtu: usize) -> usize {
+    let round_up = |len: usize| (len + PADDING_MULTIPLE - 1) & !(PADDING_MULTIPLE - 1);
+    if mtu == 0 {
+        return round_up(packet_size) - packet_size;
+    }
+    let last_unit = if packet_size > mtu {
+        packet_size % mtu
+    } else {
+        packet_size
+    };
+    let mut padded = round_up(last_unit);
+    if padded > mtu {
+        padded = mtu;
+    }
+    padded.saturating_sub(last_unit)
+}
+
+/// `Peer.randomPaddingAddition` (`send.go:528`): `-1` when
+/// `ContentPaddingAddition` is zero (fall through to the trailer/RFC padding),
+/// `0` when the peer window cannot fit `packet_size`, otherwise a random
+/// addition clamped to the remaining window space.
+fn random_padding_addition(params: &AwgParams, udp_window: u32, packet_size: usize) -> i64 {
+    let addition = params.content_padding_addition;
+    if addition.is_zero() {
+        return -1;
+    }
+    if (udp_window as usize) < packet_size {
+        return 0;
+    }
+    let add = addition.pick_one_random() as usize;
+    let space = udp_window as usize - packet_size;
+    if add > space {
+        space as i64
+    } else {
+        add as i64
+    }
+}
+
+/// Builds a handshake/cookie datagram `[S pad][message][trailer]` with
+/// whole-message header protection (`send.go:149-176`, `:199-231`,
+/// `:258-280`).
+///
+/// `message` already includes its MACs; the caller has run `AddMacs` (cookie
+/// replies carry no MACs). The random pad is filled from the OS entropy source
+/// and the header-protection nonce is its first 12 bytes.
+fn build_handshake_datagram(
+    params: &AwgParams,
+    udp_window: u32,
+    kind: MessageKind,
+    message: &[u8],
+) -> Vec<u8> {
+    let cfg = HeaderConfig::with_udp_window(params, udp_window);
+    let pad = cfg.padding_len(kind);
+    let trailer_len = cfg.trailer_len_random(kind, message.len());
+
+    let mut buf = vec![0u8; pad + message.len() + trailer_len];
+    fill_crypto_random(&mut buf[..pad]);
+    buf[pad..pad + message.len()].copy_from_slice(message);
+
+    if !params.header_protection_key.is_zero() {
+        let (pad_slice, rest) = buf.split_at_mut(pad);
+        hdrprot::apply_with_pad(
+            &params.header_protection_key,
+            pad_slice,
+            &mut rest[..message.len()],
+        );
+    }
+    fill_crypto_random(&mut buf[pad + message.len()..]);
+    buf
+}
+
+/// Milliseconds since the Unix epoch (`tai64n`-adjacent wall clock used by the
+/// handshake-complete timer).
+pub(super) fn unix_now_nanos() -> i64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i64,
+        Err(_) => 0,
+    }
+}
+
+/// Destination address of a raw IPv4/IPv6 packet, if parseable.
+pub(super) fn packet_dst(packet: &[u8]) -> Option<IpAddr> {
+    if packet.is_empty() {
+        return None;
+    }
+    match packet[0] >> 4 {
+        4 => {
+            if packet.len() < IPV4_HEADER_LEN {
+                return None;
+            }
+            Some(IpAddr::V4(Ipv4Addr::new(
+                packet[IPV4_OFFSET_DST],
+                packet[IPV4_OFFSET_DST + 1],
+                packet[IPV4_OFFSET_DST + 2],
+                packet[IPV4_OFFSET_DST + 3],
+            )))
+        }
+        6 => {
+            if packet.len() < IPV6_HEADER_LEN {
+                return None;
+            }
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&packet[IPV6_OFFSET_DST..IPV6_OFFSET_DST + 16]);
+            Some(IpAddr::V6(Ipv6Addr::from(octets)))
+        }
+        _ => None,
+    }
+}
+
+/// What the send path reads from and writes to, bundled so it travels as one
+/// argument.
+#[derive(Clone, Copy)]
+pub(super) struct TxIo<'a> {
+    pub(super) tun: Option<&'a Tun>,
+    pub(super) bind: Option<&'a UdpBind>,
+    pub(super) logger: Logger,
+}
+
+/// Drains the TUN into per-peer containers, so a run of packets leaves as one
+/// `sendmmsg` instead of one `sendto` each (`RoutineReadFromTUN`,
+/// `send.go:297`, without the AWG junk/special-packet prelude).
+///
+/// This adds no latency: the loop stops the moment the TUN reports
+/// `WouldBlock`, so it only ever groups packets the kernel had already queued.
+/// See [`TunDrain::stage_read`] for when a container goes to `tx`. A hard read
+/// error closes the device. Returns whether the TUN ran dry, as opposed to the
+/// drain stopping at its batch limit or on an error.
+pub(super) fn read_tun_batch<S: Sink, T: Transmit>(
+    sink: &mut S,
+    tx: &mut T,
+    io: TxIo<'_>,
+    buffer: &mut [u8],
+) -> bool {
+    let snapshot = sink.current_snapshot();
+    let mut drain = TunDrain::default();
+    let mut vhdr = [0u8; VNET_HDR_LEN];
+
+    for _ in 0..TUN_READ_BATCH {
+        // A closing device ends the drain, just as losing the TUN does.
+        let Some(tun) = io.tun.filter(|_| !sink.closing()) else {
+            drain.flush(sink, tx, &snapshot, io);
+            return false;
+        };
+        match tun.read_vnet(&mut vhdr, buffer) {
+            Ok(0) => continue,
+            Ok(n) => drain.stage_read(sink, tx, &snapshot, io, &vhdr, &buffer[..n]),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                drain.flush(sink, tx, &snapshot, io);
+                return true;
+            }
+            Err(err) => {
+                if !sink.closing() {
+                    io.logger
+                        .errorf(format_args!("Failed to read packet from TUN device: {err}"));
+                }
+                sink.tun_read_failed();
+                return false;
+            }
+        }
+    }
+    drain.flush(sink, tx, &snapshot, io);
+    false
+}
+
+/// What a drain of the TUN carries from one read to the next: the container
+/// being filled and the peer it goes to.
+#[derive(Default)]
+pub(super) struct TunDrain {
+    container: Vec<Vec<u8>>,
+    container_peer: Option<PublicKey>,
+    segments: Vec<Vec<u8>>,
+}
+
+impl TunDrain {
+    /// Stages what one TUN read brought: `bytes` behind the virtio header
+    /// `vhdr`. A container goes to `tx` when it is full, when the next packet
+    /// belongs to a different peer, and before and after a super-packet: a
+    /// super-packet is a group of its own that shares no container with its
+    /// neighbours, so it leaves in offloaded runs of its own, the way Go sends
+    /// each TUN read (see [`TX_BATCH_PACKETS`]). A read that comes out as one
+    /// packet, a plain one or one whose checksum only needed finishing, joins
+    /// the container being filled.
+    pub(super) fn stage_read<S: Sink, T: Transmit>(
+        &mut self,
+        sink: &mut S,
+        tx: &mut T,
+        snapshot: &Snapshot,
+        io: TxIo<'_>,
+        vhdr: &[u8; VNET_HDR_LEN],
+        bytes: &[u8],
+    ) {
+        if gso::is_plain(vhdr) {
+            // The overwhelmingly common case: one ordinary packet, handled
+            // without touching the segmentation path.
+            let mut packet = tx.take_buffer();
+            packet.extend_from_slice(bytes);
+            self.stage(sink, tx, snapshot, io, packet);
+            return;
+        }
+        // Each segment is cut straight into a buffer of its own, the one it
+        // is staged in.
+        let segments = &mut self.segments;
+        let split = gso::split_into(
+            vhdr,
+            bytes,
+            || tx.take_buffer(),
+            |segment| segments.push(segment),
+        );
+        if let Err(err) = split {
+            for packet in self.segments.drain(..) {
+                tx.recycle(packet);
+            }
+            // Sending a super-packet on as if it were one datagram would put a
+            // bogus length on the wire, so drop it.
+            io.logger.verbosef(format_args!(
+                "Dropped a TUN buffer this build cannot segment: {err:?}"
+            ));
+            sink.tun_split_failed();
+            return;
+        }
+        let super_packet = self.segments.len() > 1;
+        if super_packet {
+            self.flush(sink, tx, snapshot, io);
+            tx.start_group(true);
+        }
+        sink.tun_split(self.segments.len());
+        let mut pieces = std::mem::take(&mut self.segments);
+        for piece in pieces.drain(..) {
+            self.stage(sink, tx, snapshot, io, piece);
+        }
+        self.segments = pieces;
+        if super_packet {
+            self.flush(sink, tx, snapshot, io);
+            tx.start_group(false);
+        }
+    }
+
+    /// Hands the container being filled to `tx`.
+    pub(super) fn flush<S: Sink, T: Transmit>(
+        &mut self,
+        sink: &mut S,
+        tx: &mut T,
+        snapshot: &Snapshot,
+        io: TxIo<'_>,
+    ) {
+        flush_container(
+            sink,
+            tx,
+            snapshot,
+            io,
+            &mut self.container,
+            &mut self.container_peer,
+        );
+    }
+
+    /// Routes one packet into the container being filled.
+    fn stage<S: Sink, T: Transmit>(
+        &mut self,
+        sink: &mut S,
+        tx: &mut T,
+        snapshot: &Snapshot,
+        io: TxIo<'_>,
+        packet: Vec<u8>,
+    ) {
+        stage_tun_packet(
+            sink,
+            tx,
+            snapshot,
+            io,
+            packet,
+            &mut self.container,
+            &mut self.container_peer,
+        );
+    }
+}
+
+/// Route one plaintext packet and add it to the outgoing container. A packet
+/// with nowhere to go hands its buffer back to `tx`.
+fn stage_tun_packet<S: Sink, T: Transmit>(
+    sink: &mut S,
+    tx: &mut T,
+    snapshot: &Snapshot,
+    io: TxIo<'_>,
+    packet: Vec<u8>,
+    container: &mut Vec<Vec<u8>>,
+    container_peer: &mut Option<PublicKey>,
+) {
+    let Some(peer_key) = route_packet(snapshot, io.logger, &packet) else {
+        tx.recycle(packet);
+        return;
+    };
+    if *container_peer != Some(peer_key) || container.len() >= CONTAINER_PACKETS {
+        flush_container(sink, tx, snapshot, io, container, container_peer);
+        *container_peer = Some(peer_key);
+    }
+    container.push(packet);
+}
+
+/// Stage and transmit a filled container, then clear it.
+fn flush_container<S: Sink, T: Transmit>(
+    sink: &mut S,
+    tx: &mut T,
+    snapshot: &Snapshot,
+    io: TxIo<'_>,
+    container: &mut Vec<Vec<u8>>,
+    container_peer: &mut Option<PublicKey>,
+) {
+    let Some(peer_key) = *container_peer else {
+        container.clear();
+        return;
+    };
+    if container.is_empty() {
+        return;
+    }
+    // Taken even when the peer has gone, so its packets are not carried over
+    // into the next container.
+    let packets = std::mem::take(container);
+    if let Some(peer) = snapshot.peer(&peer_key) {
+        peer.stage_packets(packets);
+    }
+    send_staged(sink, tx, snapshot, io, &peer_key);
+}
+
+/// The peer that owns `packet`'s destination, or `None` when it is
+/// unroutable or the peer is stopped (`send.go:308-330`).
+fn route_packet(snapshot: &Snapshot, logger: Logger, packet: &[u8]) -> Option<PublicKey> {
+    let Some(dst) = packet_dst(packet) else {
+        logger.verbosef(format_args!("Received packet with unknown IP version"));
+        return None;
+    };
+    let peer_key = snapshot.route(dst)?;
+    if !snapshot
+        .peer(&peer_key)
+        .is_some_and(|peer| peer.is_running())
+    {
+        return None;
+    }
+    Some(peer_key)
+}
+
+/// `SendStagedPackets` (`send.go:431`): while the device is up and the peer
+/// running, pop staged batches and hand each to `tx` for the current keypair.
+/// Without a keypair fit for sending, ask for a handshake and leave the
+/// packets staged.
+pub(super) fn send_staged<S: Sink, T: Transmit>(
+    sink: &mut S,
+    tx: &mut T,
+    snapshot: &Snapshot,
+    io: TxIo<'_>,
+    peer_key: &PublicKey,
+) {
+    loop {
+        if !sink.device_up() {
+            return;
+        }
+        let Some(peer) = snapshot.peer(peer_key) else {
+            return;
+        };
+        if !peer.is_running() {
+            return;
+        }
+        let expire = snapshot.params().keychain_expire_time();
+        let now = Instant::now();
+        let current_ok = peer
+            .keypairs()
+            .current()
+            .is_some_and(|kp| !kp.is_expired_for_sending(expire, now));
+        if !current_ok {
+            sink.handshake_needed(peer_key);
+            return;
+        }
+        let Some(container) = peer.pop_staged() else {
+            return;
+        };
+        if !tx.transmit(sink, snapshot, io, peer_key, peer, container) {
+            return;
+        }
+    }
+}
+
+/// Encrypts one staged batch with the current keypair and transmits it on the
+/// calling thread (`RoutineEncryption` + `RoutineSequentialSender`). Returns
+/// whether the entire container got nonces (`true`) or hit the reject limit.
+fn encrypt_and_send<S: Sink>(
+    sink: &mut S,
+    snapshot: &Snapshot,
+    io: TxIo<'_>,
+    peer_key: &PublicKey,
+    peer: &Peer,
+    mut container: Vec<Vec<u8>>,
+) -> bool {
+    let now = Instant::now();
+    let mtu = io.tun.map(|tun| tun.mtu() as usize).unwrap_or(0);
+    let plan = plan_seal(snapshot.params(), peer, &container);
+    let complete = plan.granted == container.len();
+    if !complete {
+        let ungranted = container.split_off(plan.granted);
+        peer.restage_front(ungranted);
+        sink.handshake_needed(peer_key);
+    }
+    if container.is_empty() {
+        return false;
+    }
+    let mut datagrams = Vec::with_capacity(plan.granted);
+    let data_sent = seal_packets(
+        snapshot.params(),
+        &plan,
+        &container,
+        mtu,
+        &mut Vec::new(),
+        &mut datagrams,
+    );
+    finish_send(
+        sink,
+        io,
+        peer_key,
+        peer,
+        &datagrams,
+        &[],
+        &[(now, data_sent)],
+    );
+    complete
+}
+
+/// Sends sealed containers to `peer` in one go and does the bookkeeping that
+/// follows, whichever thread sealed them: `datagrams` are theirs in order, in
+/// groups that `group_starts` begins (see [`send_buffers`]), and `containers`
+/// says when each was handed over and whether it carried data.
+fn finish_send<S: Sink>(
+    sink: &mut S,
+    io: TxIo<'_>,
+    peer_key: &PublicKey,
+    peer: &Peer,
+    datagrams: &[Vec<u8>],
+    group_starts: &[usize],
+    containers: &[(Instant, bool)],
+) {
+    let Some(endpoint) = peer.endpoint() else {
+        return;
+    };
+    // The timers hear about the batch after it left rather than before: the
+    // send touches no timer and draws no random number, so the timer state and
+    // the random sequence come out exactly as if they had run first.
+    // Only a closed device stops sending: when the data threads stop for a
+    // `down` or a new listen port, what is sealed already still leaves.
+    let sent = match send_buffers(
+        io.bind,
+        sink.closed(),
+        Some(peer),
+        datagrams,
+        group_starts,
+        &endpoint,
+        io.logger,
+    ) {
+        Ok(whole) => whole,
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+            // The socket stayed full through the waits: a burst the path
+            // cannot take, not a fault.
+            io.logger.verbosef(format_args!(
+                "{} - Dropped data packets: the socket's send buffer stayed full",
+                PeerName(peer_key)
+            ));
+            false
+        }
+        Err(err) => {
+            io.logger.errorf(format_args!(
+                "{} - Failed to send data packets: {err}",
+                PeerName(peer_key)
+            ));
+            false
+        }
+    };
+    for &(now, data_sent) in containers {
+        sink.transport_sent(peer_key, now, data_sent, sent);
+    }
+}
+
+/// Sends `buffers` to `endpoint` and accounts the bytes to `peer`
+/// (`Peer.SendBuffers`, `peer.go:120`); no offloaded run crosses into a group
+/// that `group_starts` begins. Returns whether the whole batch left.
+/// A partial send is a failure for accounting, exactly as a failing `sendto`
+/// was: the untransmitted tail is dropped and the peer's byte counter is left
+/// alone. An error means nothing left; a closing device or a missing socket
+/// sends nothing and reports no error.
+///
+/// The endpoint's source goes with the datagrams, unless it was marked for
+/// clearing (`peer.go:134-137`); one the kernel refuses is dropped from the
+/// peer as well (see [`UdpBind::send_grouped`]). Either drop logs H3's own
+/// verbose line through `logger` (Go has no such line), naming whichever
+/// [`ClearSrcReason`] the mark actually carried; nothing is formatted unless
+/// it is verbose, and nothing runs at all on a send that drops no source.
+fn send_buffers(
+    bind: Option<&UdpBind>,
+    closed: bool,
+    peer: Option<&Peer>,
+    buffers: &[Vec<u8>],
+    group_starts: &[usize],
+    endpoint: &Endpoint,
+    logger: Logger,
+) -> io::Result<bool> {
+    if closed || buffers.is_empty() {
+        return Ok(false);
+    }
+    let Some(bind) = bind else {
+        return Ok(false);
+    };
+    let mut endpoint = endpoint.clone();
+    if let Some(peer) = peer {
+        if let Some(reason) = peer.clear_src_if_marked() {
+            if let Some(cleared) = endpoint.src() {
+                log_cleared_sticky_source(logger, peer, cleared, reason.word());
+            }
+            endpoint.clear_src();
+        }
+    }
+    let source = endpoint.src();
+    let result = bind.send_grouped(buffers, group_starts, &mut endpoint);
+    if let (Some(peer), Some(refused)) = (peer, source.filter(|_| endpoint.src().is_none())) {
+        if peer.drop_refused_src(refused) {
+            log_cleared_sticky_source(logger, peer, refused, "the kernel would not send from it");
+        }
+    }
+    let whole = result? == buffers.len();
+    if whole {
+        if let Some(peer) = peer {
+            peer.add_tx_bytes(buffers.iter().map(|b| b.len() as u64).sum());
+        }
+    }
+    Ok(whole)
+}
+
+/// H3: our own verbose line for a sticky source dropped from a peer's
+/// endpoint, in Go's peer-name shape (Go has no such line: its own sticky
+/// source is cleared silently too). Called only where a source was actually
+/// dropped, so this costs nothing on the successful send path, and nothing
+/// beyond the level check when the logger is not verbose.
+fn log_cleared_sticky_source(logger: Logger, peer: &Peer, source: Source, reason: &str) {
+    let key = peer.public_key();
+    logger.verbosef(format_args!(
+        "{} - Clearing sticky source {}: {reason}",
+        PeerName(&key),
+        source.addr()
+    ));
+}
+
+/// What sealing one container needs, fixed in order on the sending thread: the
+/// pair, the nonces claimed for the container, and the UDP window each packet
+/// sees.
+struct SealPlan {
+    keypair: Option<Arc<Keypair>>,
+    first_nonce: u64,
+    /// Packets that got a nonce; any ungranted tail is re-staged before sealing.
+    granted: usize,
+    windows: Vec<u32>,
+}
+
+/// The in-order half of `RoutineEncryption` (`send.go:582-641`): claim the
+/// container's nonces in one step, then grow the peer's UDP window for the
+/// granted packets so nonces stay contiguous whichever thread seals them.
+fn plan_seal(params: &AwgParams, peer: &Peer, container: &[Vec<u8>]) -> SealPlan {
+    // An `Arc` rather than a borrow: the slot lock is released at once, and the
+    // nonce counter inside the pair is atomic, so claiming nonces needs no lock.
+    let keypair = peer.current_keypair();
+    let (first_nonce, granted) = keypair
+        .as_ref()
+        .map_or((0, 0), |keypair| keypair.allocate_nonces(container.len()));
+
+    // `send.go:584-587`: Go grows the peer's UDP window per element
+    // (`S4 + MessageTransportSize + len(packet)`) *before* choosing that
+    // element's padding. Replaying the running max lets each element see
+    // exactly the window Go would, skipping elements that exceed
+    // `MAX_MESSAGE_SIZE` (e.g. after a live `s4` increase).
+    let mut running = peer.udp_window();
+    let mut windows: Vec<u32> = Vec::with_capacity(granted);
+    for packet in &container[..granted] {
+        let packet_size = params.s4 as usize + MESSAGE_TRANSPORT_SIZE + packet.len();
+        if packet_size <= MAX_MESSAGE_SIZE {
+            running = running.max(packet_size as u32);
+        }
+        windows.push(running);
+    }
+    if granted > 0 {
+        peer.grow_udp_window(running);
+    }
+
+    SealPlan {
+        keypair,
+        first_nonce,
+        granted,
+        windows,
+    }
+}
+
+/// The per-packet half of `RoutineEncryption` (`send.go:582-641`): builds
+/// `[S4 random pad][16-byte header][sealed content+tag]`, picks the padding
+/// size via `randomPaddingAddition` → `randomTrailer` → `calculatePaddingSize`,
+/// then applies header protection over the **16-byte header only**. Nothing
+/// here touches shared state but the random draws, so any thread may run it.
+///
+/// The datagrams are appended to `datagrams`, each built in a buffer taken from
+/// `spare` while it has any, so a caller that recycles its buffers seals
+/// without allocating. Returns whether any datagram carries data.
+fn seal_packets(
+    params: &AwgParams,
+    plan: &SealPlan,
+    container: &[Vec<u8>],
+    mtu: usize,
+    spare: &mut Vec<Vec<u8>>,
+    datagrams: &mut Vec<Vec<u8>>,
+) -> bool {
+    let mut data_sent = false;
+    let Some(keypair) = plan.keypair.as_ref() else {
+        return data_sent;
+    };
+    let s4 = params.s4 as usize;
+    let remote_index = keypair.remote_index();
+    let cipher = keypair.send_cipher();
+
+    let packets = container.iter().zip(plan.windows.iter().copied());
+    for (nonce, (packet, udp_window)) in (plan.first_nonce..).zip(packets.take(plan.granted)) {
+        // `packetSize = len(packet) + MinMessageSize + S4`
+        // (`send.go:604`). Drop queued packets that exceed `MAX_MESSAGE_SIZE`
+        // (e.g. after a live `s4` increase, matching Go `7a9b2d26`).
+        let packet_size = packet.len() + MESSAGE_TRANSPORT_SIZE + s4;
+        if packet_size > MAX_MESSAGE_SIZE {
+            continue;
+        }
+        let padding = {
+            let add = random_padding_addition(params, udp_window, packet_size);
+            if add >= 0 {
+                add as usize
+            } else {
+                let trailer = HeaderConfig::with_udp_window(params, udp_window)
+                    .random_trailer_random(
+                        MessageKind::Transport,
+                        packet.len() + MESSAGE_TRANSPORT_SIZE,
+                    );
+                if trailer >= 0 {
+                    trailer as usize
+                } else {
+                    calculate_padding_size(packet.len(), mtu)
+                }
+            }
+        }
+        .min(MAX_MESSAGE_SIZE - packet_size);
+
+        let content_len = packet.len() + padding;
+        let body = s4 + MESSAGE_TRANSPORT_HEADER_SIZE;
+        // Built in place: the S4 pad and header first, then the payload, then
+        // the zero content padding and the room for the tag. Nothing is zeroed
+        // twice and the payload is copied exactly once. A reused buffer is
+        // emptied first, so nothing it held before goes out.
+        let mut wire = spare.pop().unwrap_or_default();
+        wire.clear();
+        wire.reserve(body + content_len + TAG_SIZE);
+        wire.resize(body, 0);
+        fill_crypto_random(&mut wire[..s4]);
+        wire[s4..s4 + 4].copy_from_slice(&params.h4.pick_one_random().to_le_bytes());
+        wire[s4 + 4..s4 + 8].copy_from_slice(&remote_index.to_le_bytes());
+        wire[s4 + 8..s4 + 16].copy_from_slice(&nonce.to_le_bytes());
+        wire.extend_from_slice(packet);
+        wire.resize(body + content_len + TAG_SIZE, 0);
+
+        let mut nonce12 = [0u8; 12];
+        nonce12[4..].copy_from_slice(&nonce.to_le_bytes());
+        if cipher
+            .seal_in_place(&mut wire[body..], &nonce12, &[], content_len)
+            .is_err()
+        {
+            spare.push(wire);
+            continue;
+        }
+
+        if !params.header_protection_key.is_zero() {
+            let (pad_slice, rest) = wire.split_at_mut(s4);
+            hdrprot::apply_with_pad(
+                &params.header_protection_key,
+                pad_slice,
+                &mut rest[..MESSAGE_TRANSPORT_HEADER_SIZE],
+            );
+        }
+
+        if !packet.is_empty() {
+            data_sent = true;
+        }
+        datagrams.push(wire);
+    }
+
+    data_sent
+}
+
+/// How a staged container leaves: sealed and sent on the spot, or sealed on the
+/// crypto pool and sent once ready. Either way containers leave in the order
+/// they are handed over.
+pub(super) trait Transmit {
+    /// Returns `true` if the whole container got nonces and sending staged
+    /// batches can continue, or `false` if the keypair hit `REJECT_AFTER_MESSAGES`
+    /// and the ungranted tail was re-staged.
+    fn transmit<S: Sink>(
+        &mut self,
+        sink: &mut S,
+        snapshot: &Snapshot,
+        io: TxIo<'_>,
+        peer_key: &PublicKey,
+        peer: &Arc<Peer>,
+        container: Vec<Vec<u8>>,
+    ) -> bool;
+
+    /// Ends the batch being filled (see [`TX_BATCH_PACKETS`]): what was
+    /// transmitted so far may leave. Only the pipeline keeps batches.
+    fn close_batch(&mut self) {}
+
+    /// Starts a group within the batch: a TUN super-packet when
+    /// `super_packet`, else the plain packets after one. No offloaded run
+    /// crosses from one group into the next, and a batch does not end inside
+    /// a super-packet.
+    fn start_group(&mut self, _super_packet: bool) {}
+
+    /// An empty buffer for the next outgoing packet: one given back earlier
+    /// when there is one.
+    fn take_buffer(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    /// Takes back the buffer of a packet that is not going out after all.
+    fn recycle(&mut self, _buffer: Vec<u8>) {}
+}
+
+/// Seal and send on the calling thread: the device's own thread, and the
+/// single-threaded data path.
+pub(super) struct Inline;
+
+impl Transmit for Inline {
+    fn transmit<S: Sink>(
+        &mut self,
+        sink: &mut S,
+        snapshot: &Snapshot,
+        io: TxIo<'_>,
+        peer_key: &PublicKey,
+        peer: &Arc<Peer>,
+        container: Vec<Vec<u8>>,
+    ) -> bool {
+        encrypt_and_send(sink, snapshot, io, peer_key, peer, container)
+    }
+}
+
+/// Packets per outgoing container, the unit the crypto pool seals: small
+/// enough that sealing one, on whichever thread, holds nothing up for long.
+/// Containers leave by batch, see [`TX_BATCH_PACKETS`].
+const CONTAINER_PACKETS: usize = 16;
+/// Most containers one sending thread keeps sealing or waiting to send: about
+/// a thousand packets.
+const TX_IN_FLIGHT: usize = 64;
+/// Packets that end a batch. A batch is the containers of one TUN read; once
+/// it holds this many packets it ends at the next container, though never
+/// inside a TUN super-packet. It leaves once all of it is sealed, in one send,
+/// the way Go sends what one read brought (`IdealBatchSize`), and the send
+/// takes along the whole sealed batches behind it while it stays within this
+/// many datagrams. Within a batch each super-packet is a group of its own, and
+/// no offloaded run crosses from one group into the next: Go sends each
+/// super-packet on its own, so it leaves in runs of its own, and a receiver
+/// that coalesces what one read brings (Go's takes two runs a read,
+/// `bind_std.go`) writes it to its TUN in one piece.
+const TX_BATCH_PACKETS: usize = 128;
+/// Most emptied buffers a sending thread keeps for reuse: enough for every
+/// container in flight, plaintexts and datagrams both.
+const TX_FREE_BUFFERS: usize = 2 * TX_IN_FLIGHT * CONTAINER_PACKETS;
+
+/// A container's buffers on their way through the pool: the plaintexts and the
+/// spare buffers going in, the sealed datagrams coming out.
+#[derive(Default)]
+struct SealWork {
+    packets: Vec<Vec<u8>>,
+    spare: Vec<Vec<u8>>,
+    datagrams: Vec<Vec<u8>>,
+    data_sent: bool,
+}
+
+/// One container handed to the crypto pool.
+struct SealJob {
+    params: Arc<AwgParams>,
+    plan: SealPlan,
+    mtu: usize,
+    /// Held by the sealing thread while it works; the sending thread looks
+    /// only once the job is done, so neither ever waits for the other.
+    work: Mutex<SealWork>,
+    done: AtomicBool,
+    /// Set by the sending thread before it sleeps on this job, which then
+    /// wakes it once done. A job nobody waits for wakes nobody.
+    wanted: AtomicBool,
+    /// The sending thread, woken when the job is done and awaited.
+    owner: Thread,
+}
+
+impl SealJob {
+    fn seal(&self) {
+        let mut work = self.work.lock().unwrap_or_else(PoisonError::into_inner);
+        let SealWork {
+            packets,
+            spare,
+            datagrams,
+            data_sent,
+        } = &mut *work;
+        *data_sent = seal_packets(
+            &self.params,
+            &self.plan,
+            packets,
+            self.mtu,
+            spare,
+            datagrams,
+        );
+        drop(work);
+        // Sequentially consistent, as the sender's wait path is (`wanted`
+        // stored, then `done` loaded): at least one of the two sees the
+        // other's store, so the sender never sleeps on a finished job.
+        self.done.store(true, Ordering::SeqCst);
+        if self.wanted.load(Ordering::SeqCst) {
+            self.owner.unpark();
+        }
+    }
+
+    /// How many datagrams sealing produced; meaningful once the job is done.
+    fn datagram_count(&self) -> usize {
+        self.work
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .datagrams
+            .len()
+    }
+}
+
+/// A container waiting for its turn to leave.
+struct InFlight {
+    job: Arc<SealJob>,
+    peer_key: PublicKey,
+    peer: Arc<Peer>,
+    now: Instant,
+    /// The batch it belongs to; see [`TX_BATCH_PACKETS`].
+    batch: u64,
+    /// Whether it starts a group: no offloaded run crosses into it from the
+    /// container before.
+    group_start: bool,
+}
+
+/// Seals containers on the crypto pool while the sending thread goes on
+/// reading, and sends them strictly in the order they were handed over, so
+/// nonces still leave in order: Go's `RoutineEncryption` workers feeding
+/// `RoutineSequentialSender`. Whenever the sending thread would wait for a
+/// container, it seals queued ones itself. Buffers come back to it once their
+/// container has left and are handed out again, as Go's buffer pools do, so
+/// the steady state allocates nothing per packet.
+pub(super) struct Pipeline {
+    pool: Arc<Pool>,
+    in_flight: VecDeque<InFlight>,
+    /// Emptied packet buffers.
+    free: Vec<Vec<u8>>,
+    /// Emptied [`SealWork`]s, so a container's vectors are reused too.
+    free_work: Vec<SealWork>,
+    /// The datagrams of the containers leaving together, gathered for one send.
+    outbox: Vec<Vec<u8>>,
+    /// When each of those containers was handed over, and whether it carries
+    /// data.
+    leaving: Vec<(Instant, bool)>,
+    /// Where each group after the first begins in the outbox: no offloaded run
+    /// crosses into the next group.
+    group_starts: Vec<usize>,
+    /// The batch being filled; the ones before it are closed.
+    batch: u64,
+    /// Packets in the batch being filled.
+    batch_packets: usize,
+    /// Whether the next container starts a group.
+    group_start: bool,
+    /// Whether the containers being transmitted carry a TUN super-packet,
+    /// inside which a batch does not end.
+    in_super_packet: bool,
+    /// Sends made so far.
+    #[cfg(test)]
+    sends: usize,
+    /// The group starts of the last send.
+    #[cfg(test)]
+    last_group_starts: Vec<usize>,
+}
+
+impl Pipeline {
+    pub(super) fn new(pool: Arc<Pool>) -> Pipeline {
+        Pipeline {
+            pool,
+            in_flight: VecDeque::new(),
+            free: Vec::new(),
+            free_work: Vec::new(),
+            outbox: Vec::new(),
+            leaving: Vec::new(),
+            group_starts: Vec::new(),
+            batch: 0,
+            batch_packets: 0,
+            group_start: true,
+            in_super_packet: false,
+            #[cfg(test)]
+            sends: 0,
+            #[cfg(test)]
+            last_group_starts: Vec::new(),
+        }
+    }
+
+    /// Sends made so far.
+    #[cfg(test)]
+    pub(super) fn sends(&self) -> usize {
+        self.sends
+    }
+
+    /// Where the groups after the first began in the last send.
+    #[cfg(test)]
+    pub(super) fn last_group_starts(&self) -> &[usize] {
+        &self.last_group_starts
+    }
+
+    /// Whether nothing is waiting to be sealed or sent.
+    pub(super) fn is_empty(&self) -> bool {
+        self.in_flight.is_empty()
+    }
+
+    /// Sends the batches at the head of the line that are closed and sealed
+    /// all through.
+    pub(super) fn send_ready<S: Sink>(&mut self, sink: &mut S, io: TxIo<'_>) {
+        while self.head_batch_ready() {
+            self.send_next(sink, io);
+        }
+    }
+
+    /// Whether the oldest batch is closed and every container of it sealed.
+    fn head_batch_ready(&self) -> bool {
+        let Some(head) = self.in_flight.front() else {
+            return false;
+        };
+        head.batch < self.batch
+            && self
+                .in_flight
+                .iter()
+                .take_while(|container| container.batch == head.batch)
+                .all(|container| container.job.done.load(Ordering::Acquire))
+    }
+
+    /// Sends everything in flight, in order.
+    pub(super) fn send_all<S: Sink>(&mut self, sink: &mut S, io: TxIo<'_>) {
+        while !self.in_flight.is_empty() {
+            self.send_next(sink, io);
+        }
+    }
+
+    /// Waits for the oldest container, sealing queued ones meanwhile rather
+    /// than sleeping, then sends it in one go with the rest of its batch (sealed
+    /// first if need be; of a batch still open, only what is sealed already)
+    /// and with the whole batches behind that are closed and sealed already
+    /// while the send stays within [`TX_BATCH_PACKETS`] datagrams, all to the
+    /// same peer: equal datagrams leave as long offloaded runs, each group in
+    /// runs of its own, the way Go sends a batch.
+    /// Waits for `job` to finish, sealing queued work before parking and
+    /// requesting an unpark only when about to sleep.
+    fn wait_for_job(pool: &Pool, job: &SealJob) {
+        while !job.done.load(Ordering::Acquire) {
+            if !pool.run_one() {
+                job.wanted.store(true, Ordering::SeqCst);
+                if job.done.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::park();
+            }
+        }
+    }
+
+    fn send_next<S: Sink>(&mut self, sink: &mut S, io: TxIo<'_>) {
+        let Some(first) = self.in_flight.pop_front() else {
+            return;
+        };
+        Self::wait_for_job(&self.pool, &first.job);
+        self.gather(&first);
+        // The rest of the batch leaves in the same send, sealed first. Of a
+        // batch still open, which only the bound on what is in flight sends,
+        // only what is sealed already goes along: waiting would stop the reads.
+        let open = first.batch >= self.batch;
+        while let Some(next) = self.in_flight.front() {
+            if next.batch != first.batch || next.peer_key != first.peer_key {
+                break;
+            }
+            if open && !next.job.done.load(Ordering::Acquire) {
+                break;
+            }
+            Self::wait_for_job(&self.pool, &next.job);
+            if let Some(next) = self.in_flight.pop_front() {
+                self.gather(&next);
+            }
+        }
+        // Then the whole batches that need no waiting; each starts a group.
+        while let Some(datagrams) = self.sealed_batch_datagrams(&first.peer_key) {
+            if self.outbox.len() + datagrams > TX_BATCH_PACKETS {
+                break;
+            }
+            let batch = self.in_flight.front().map(|next| next.batch);
+            while self.in_flight.front().map(|next| next.batch) == batch {
+                if let Some(next) = self.in_flight.pop_front() {
+                    self.gather(&next);
+                }
+            }
+        }
+        #[cfg(test)]
+        {
+            self.sends += 1;
+            self.last_group_starts.clone_from(&self.group_starts);
+        }
+        let mut outbox = std::mem::take(&mut self.outbox);
+        finish_send(
+            sink,
+            io,
+            &first.peer_key,
+            &first.peer,
+            &outbox,
+            &self.group_starts,
+            &self.leaving,
+        );
+        self.group_starts.clear();
+        self.leaving.clear();
+        for buffer in outbox.drain(..) {
+            self.recycle(buffer);
+        }
+        self.outbox = outbox;
+    }
+
+    /// The datagrams of the batch at the head of the line when it is closed,
+    /// sealed all through and goes to `peer_key` alone; `None` otherwise.
+    fn sealed_batch_datagrams(&self, peer_key: &PublicKey) -> Option<usize> {
+        let head = self.in_flight.front()?;
+        if head.batch >= self.batch {
+            return None;
+        }
+        let mut datagrams = 0;
+        for container in self
+            .in_flight
+            .iter()
+            .take_while(|next| next.batch == head.batch)
+        {
+            if container.peer_key != *peer_key || !container.job.done.load(Ordering::Acquire) {
+                return None;
+            }
+            datagrams += container.job.datagram_count();
+        }
+        Some(datagrams)
+    }
+
+    /// Moves a sealed container's datagrams into the outbox, notes where its
+    /// group starts if it starts one and when it was handed over, and keeps
+    /// the rest of its buffers.
+    fn gather(&mut self, container: &InFlight) {
+        if container.group_start && !self.outbox.is_empty() {
+            self.group_starts.push(self.outbox.len());
+        }
+        let mut work = std::mem::take(
+            &mut *container
+                .job
+                .work
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        self.leaving.push((container.now, work.data_sent));
+        self.outbox.append(&mut work.datagrams);
+        self.reuse(work);
+    }
+
+    /// Keeps a sent container's buffers, and its vectors, for the next ones.
+    fn reuse(&mut self, mut work: SealWork) {
+        let buffers = work
+            .packets
+            .drain(..)
+            .chain(work.spare.drain(..))
+            .chain(work.datagrams.drain(..));
+        for buffer in buffers {
+            self.recycle(buffer);
+        }
+        if self.free_work.len() < TX_IN_FLIGHT {
+            self.free_work.push(work);
+        }
+    }
+}
+
+impl Transmit for Pipeline {
+    fn transmit<S: Sink>(
+        &mut self,
+        sink: &mut S,
+        snapshot: &Snapshot,
+        io: TxIo<'_>,
+        peer_key: &PublicKey,
+        peer: &Arc<Peer>,
+        mut container: Vec<Vec<u8>>,
+    ) -> bool {
+        let now = Instant::now();
+        let mtu = io.tun.map(|tun| tun.mtu() as usize).unwrap_or(0);
+        let plan = plan_seal(snapshot.params(), peer, &container);
+        let complete = plan.granted == container.len();
+        if !complete {
+            let ungranted = container.split_off(plan.granted);
+            peer.restage_front(ungranted);
+            sink.handshake_needed(peer_key);
+        }
+        if container.is_empty() {
+            return false;
+        }
+        let packets = container.len();
+        let mut work = self.free_work.pop().unwrap_or_default();
+        work.packets = container;
+        while work.spare.len() < plan.granted {
+            match self.free.pop() {
+                Some(buffer) => work.spare.push(buffer),
+                None => break,
+            }
+        }
+        let job = Arc::new(SealJob {
+            params: Arc::clone(&snapshot.params),
+            plan,
+            mtu,
+            work: Mutex::new(work),
+            done: AtomicBool::new(false),
+            wanted: AtomicBool::new(false),
+            owner: std::thread::current(),
+        });
+        let task = Arc::clone(&job);
+        self.pool.submit(Box::new(move || task.seal()));
+        if self.batch_packets >= TX_BATCH_PACKETS && !self.in_super_packet {
+            self.close_batch();
+        }
+        self.batch_packets += packets;
+        self.in_flight.push_back(InFlight {
+            job,
+            peer_key: *peer_key,
+            peer: Arc::clone(peer),
+            now,
+            batch: self.batch,
+            group_start: std::mem::take(&mut self.group_start),
+        });
+        self.send_ready(sink, io);
+        if self.in_flight.len() >= TX_IN_FLIGHT {
+            // Bound what is in flight: the oldest leaves before more comes in.
+            self.send_next(sink, io);
+        }
+        complete
+    }
+
+    fn close_batch(&mut self) {
+        self.batch += 1;
+        self.batch_packets = 0;
+        self.group_start = true;
+    }
+
+    fn start_group(&mut self, super_packet: bool) {
+        // A full batch ends here, between groups, rather than inside one.
+        if self.batch_packets >= TX_BATCH_PACKETS {
+            self.close_batch();
+        }
+        self.group_start = true;
+        self.in_super_packet = super_packet;
+    }
+
+    fn take_buffer(&mut self) -> Vec<u8> {
+        self.free.pop().unwrap_or_default()
+    }
+
+    fn recycle(&mut self, mut buffer: Vec<u8>) {
+        if self.free.len() < TX_FREE_BUFFERS {
+            buffer.clear();
+            self.free.push(buffer);
+        }
+    }
+}
+
+impl Device {
+    /// `SendHandshakeInitiation` (`send.go:106`).
+    ///
+    /// Rate-limits to one initiation per `rekey_min_timeout`, allocates a fresh
+    /// handshake index, builds the IKpsk2 initiation, stamps MAC1/MAC2 and
+    /// transmits it. Always ends with [`Device::timers_handshake_initiated`]
+    /// (`send.go:181`) so the retransmit timer re-arms.
+    pub fn send_handshake_initiation(&mut self, peer_key: &PublicKey, is_retry: bool) {
+        let now = Instant::now();
+        let max_attempts = self.params.max_handshake_attempts();
+        let min_timeout = self.params.rekey_min_timeout();
+
+        {
+            let Some(peer) = self.peers.get(peer_key) else {
+                return;
+            };
+            if !is_retry {
+                peer.set_handshake_attempts(0);
+                peer.set_max_handshake_attempts(max_attempts);
+            }
+            if peer
+                .last_sent_handshake()
+                .is_some_and(|last| now.saturating_duration_since(last) < min_timeout)
+            {
+                return;
+            }
+        }
+        self.logger.verbosef(format_args!(
+            "{} - Sending handshake initiation",
+            PeerName(peer_key)
+        ));
+
+        let old_index = self
+            .peers
+            .get(peer_key)
+            .map(|peer| peer.handshake().local_index)
+            .unwrap_or(0);
+        if old_index != 0 {
+            self.index_table.delete(old_index);
+        }
+        let index = match self.index_table.new_index_for_handshake(IndexEntry {
+            peer: *peer_key,
+            kind: IndexKind::Handshake,
+        }) {
+            Ok(index) => index,
+            Err(_) => return,
+        };
+
+        let local_static = self.private_key;
+        let msg_type = self.params.h1.pick_one_random();
+        let udp_window = self
+            .peers
+            .get(peer_key)
+            .map(|peer| peer.udp_window())
+            .unwrap_or(DEFAULT_UDP_WINDOW);
+        let message = {
+            let Some(peer) = self.peers.get(peer_key) else {
+                self.index_table.delete(index);
+                return;
+            };
+            peer.set_last_sent_handshake(now);
+            match peer
+                .handshake_mut()
+                .create_initiation(&local_static, msg_type, index)
+            {
+                Ok(msg) => {
+                    let mut packet = msg.to_bytes().to_vec();
+                    match peer.cookie_generator().add_macs(&mut packet, now) {
+                        Ok(()) => Some(packet),
+                        Err(_) => None,
+                    }
+                }
+                Err(err) => {
+                    self.logger.errorf(format_args!(
+                        "{} - Failed to create initiation message: {err}",
+                        PeerName(peer_key)
+                    ));
+                    None
+                }
+            }
+        };
+        let Some(message) = message else {
+            self.index_table.delete(index);
+            return;
+        };
+
+        // `send.go:137-147`: I1-I5 standalone obfuscated datagrams then junk.
+        let mut send_buffer = {
+            // Deliberately not `params_mut()`: the I1-I5 chains only advance their
+            // own random state here, the configuration does not change, and
+            // bumping the parameter generation would make every handshake
+            // republish (and re-parse) the obfuscation parameters.
+            let params = &mut self.params;
+            let mut bufs: Vec<Vec<u8>> = Vec::new();
+            for chain in params.ipackets.iter_mut().flatten() {
+                let mut buf = vec![0u8; chain.obfuscated_len(0)];
+                chain.obfuscate(&mut buf, &[]);
+                bufs.push(buf);
+            }
+            bufs.extend(junk_packets_random(params.jc, params.jmin, params.jmax));
+            bufs
+        };
+
+        self.timers_any_authenticated_packet_traversal(peer_key, now);
+        self.timers_any_authenticated_packet_sent(peer_key);
+
+        send_buffer.push(build_handshake_datagram(
+            &self.params,
+            udp_window,
+            MessageKind::Initiation,
+            &message,
+        ));
+
+        if let Some(endpoint) = self.peers.get(peer_key).and_then(|p| p.endpoint()) {
+            if let Err(err) = self.send_peer_buffers(peer_key, &send_buffer, &endpoint) {
+                self.logger.errorf(format_args!(
+                    "{} - Failed to send handshake initiation: {err}",
+                    PeerName(peer_key)
+                ));
+            }
+        }
+        self.timers_handshake_initiated(peer_key, now);
+    }
+
+    /// `SendHandshakeResponse` (`send.go:186`).
+    ///
+    /// Builds the response, derives the symmetric session (which swaps the
+    /// handshake index for the keypair index) and transmits it.
+    pub fn send_handshake_response(&mut self, peer_key: &PublicKey) {
+        let now = Instant::now();
+        self.logger.verbosef(format_args!(
+            "{} - Sending handshake response",
+            PeerName(peer_key)
+        ));
+
+        let old_index = self
+            .peers
+            .get(peer_key)
+            .map(|peer| peer.handshake().local_index)
+            .unwrap_or(0);
+        if old_index != 0 {
+            self.index_table.delete(old_index);
+        }
+        let index = match self.index_table.new_index_for_handshake(IndexEntry {
+            peer: *peer_key,
+            kind: IndexKind::Handshake,
+        }) {
+            Ok(index) => index,
+            Err(_) => return,
+        };
+
+        let msg_type = self.params.h2.pick_one_random();
+        let udp_window = self
+            .peers
+            .get(peer_key)
+            .map(|peer| peer.udp_window())
+            .unwrap_or(DEFAULT_UDP_WINDOW);
+        let message = {
+            let Some(peer) = self.peers.get(peer_key) else {
+                self.index_table.delete(index);
+                return;
+            };
+            peer.set_last_sent_handshake(now);
+            match peer.handshake_mut().create_response(msg_type, index) {
+                Ok(msg) => {
+                    let mut packet = msg.to_bytes().to_vec();
+                    let _ = peer.cookie_generator().add_macs(&mut packet, now);
+                    Some(packet)
+                }
+                Err(err) => {
+                    self.logger.errorf(format_args!(
+                        "{} - Failed to create response message: {err}",
+                        PeerName(peer_key)
+                    ));
+                    None
+                }
+            }
+        };
+        let Some(message) = message else {
+            self.index_table.delete(index);
+            return;
+        };
+
+        if self.begin_symmetric_session(peer_key).is_none() {
+            return;
+        }
+        self.timers_session_derived(peer_key, now);
+        self.timers_any_authenticated_packet_traversal(peer_key, now);
+        self.timers_any_authenticated_packet_sent(peer_key);
+
+        let datagram =
+            build_handshake_datagram(&self.params, udp_window, MessageKind::Response, &message);
+        if let Some(endpoint) = self.peers.get(peer_key).and_then(|p| p.endpoint()) {
+            if let Err(err) = self.send_peer_buffers(peer_key, &[datagram], &endpoint) {
+                self.logger.errorf(format_args!(
+                    "{} - Failed to send handshake response: {err}",
+                    PeerName(peer_key)
+                ));
+            }
+        }
+    }
+
+    /// `device.SendHandshakeCookie` (`send.go:241`).
+    ///
+    /// Replies to a handshake whose MAC2 failed (under load, cookie required).
+    /// The reply's receiver is the initiation's `Sender` field and its AAD is
+    /// the message MAC1, exactly as in `cookie.go`.
+    pub fn send_handshake_cookie(&mut self, packet: &[u8], endpoint: &Endpoint, now: Instant) {
+        self.logger.verbosef(format_args!(
+            "Sending cookie response for denied handshake message for {}",
+            endpoint.to_socket_addr()
+        ));
+        if packet.len() < 8 {
+            return;
+        }
+        let sender = u32::from_le_bytes([packet[4], packet[5], packet[6], packet[7]]);
+        let msg_type = self.params.h3.pick_one_random();
+        let src = endpoint.dst_to_bytes();
+        let reply = match self
+            .cookie_checker
+            .create_reply(packet, sender, &src, msg_type, now)
+        {
+            Ok(reply) => reply,
+            Err(err) => {
+                self.logger
+                    .errorf(format_args!("Failed to create cookie reply: {err}"));
+                return;
+            }
+        };
+        let bytes = reply.to_bytes().to_vec();
+        let datagram = build_handshake_datagram(
+            &self.params,
+            DEFAULT_UDP_WINDOW,
+            MessageKind::Cookie,
+            &bytes,
+        );
+        if let Some(bind) = self.bind.as_ref() {
+            // Go does not report this one either: the initiator retries.
+            let _ = bind.send(&datagram, endpoint);
+        }
+    }
+
+    /// `Peer.SendKeepalive` (`send.go:88`): stage an empty transport packet
+    /// only when nothing is already staged, then try to flush.
+    pub fn send_keepalive(&mut self, peer_key: &PublicKey) {
+        let should_stage = match self.peers.get(peer_key) {
+            Some(peer) => peer.is_running() && peer.staged_is_empty(),
+            None => return,
+        };
+        if should_stage {
+            self.stage_packets(peer_key, vec![Vec::new()]);
+            self.logger.verbosef(format_args!(
+                "{} - Sending keepalive packet",
+                PeerName(peer_key)
+            ));
+        }
+        self.send_staged_packets(peer_key);
+    }
+
+    /// `StagePackets` (`send.go:412`): enqueue a batch for `peer_key`.
+    pub fn stage_packets(&mut self, peer_key: &PublicKey, container: Vec<Vec<u8>>) {
+        if let Some(peer) = self.peers.get(peer_key) {
+            peer.stage_packets(container);
+        }
+    }
+
+    /// `FlushStagedPackets` (`send.go:498`): drop every staged batch.
+    pub fn flush_staged_packets(&mut self, peer_key: &PublicKey) {
+        if let Some(peer) = self.peers.get(peer_key) {
+            peer.flush_staged();
+        }
+    }
+
+    /// `SendStagedPackets` (`send.go:431`), with the encryption worker inlined.
+    pub fn send_staged_packets(&mut self, peer_key: &PublicKey) {
+        let snapshot = self.snapshot();
+        // The per-packet path holds its own handles, so the device stays free
+        // to act as its control plane (`Sink`) while it runs.
+        let tun = self.tun.clone();
+        let bind = self.bind.clone();
+        let io = TxIo {
+            tun: tun.as_deref(),
+            bind: bind.as_deref(),
+            logger: self.logger,
+        };
+        send_staged(self, &mut Inline, &snapshot, io, peer_key);
+    }
+
+    /// Seals a container on the calling thread: [`plan_seal`] then
+    /// [`seal_packets`], the inline path's `RoutineEncryption`.
+    #[cfg(test)]
+    fn encrypt_container(
+        params: &AwgParams,
+        peer: &super::peer::Peer,
+        container: &[Vec<u8>],
+        mtu: usize,
+    ) -> (Vec<Vec<u8>>, bool) {
+        let plan = plan_seal(params, peer, container);
+        let mut datagrams = Vec::with_capacity(plan.granted);
+        let data_sent = seal_packets(
+            params,
+            &plan,
+            container,
+            mtu,
+            &mut Vec::new(),
+            &mut datagrams,
+        );
+        (datagrams, data_sent)
+    }
+
+    /// `Peer.keepKeyFreshSending` (`send.go:286`).
+    pub fn keep_key_fresh_sending(&mut self, peer_key: &PublicKey) {
+        let now = Instant::now();
+        let initiate = match self.peers.get(peer_key) {
+            Some(peer) => match peer.keypairs().current() {
+                Some(keypair) => {
+                    keypair.send_nonce() > super::peer::REKEY_AFTER_MESSAGES
+                        || (keypair.is_initiator()
+                            && now.saturating_duration_since(keypair.created())
+                                > self.params.key_refresh_timeout_sending())
+                }
+                None => false,
+            },
+            None => return,
+        };
+        if initiate {
+            self.send_handshake_initiation(peer_key, false);
+        }
+    }
+
+    /// `BeginSymmetricSession` (`noise-protocol.go:524`): derive the transport
+    /// keypair, swap the handshake index for the keypair index, rotate the
+    /// slots, delete superseded indices and hand the data threads the new view.
+    /// Returns `None` on invalid state.
+    pub(super) fn begin_symmetric_session(&mut self, peer_key: &PublicKey) -> Option<()> {
+        let now = Instant::now();
+        let (local_index, remote_index, derived) = {
+            let peer = self.peers.get(peer_key)?;
+            let local_index = peer.handshake().local_index;
+            let remote_index = peer.handshake().remote_index;
+            match peer.handshake_mut().derive_keypair() {
+                Ok(derived) => (local_index, remote_index, derived),
+                Err(err) => {
+                    self.logger.errorf(format_args!(
+                        "{} - Failed to derive keypair: {err}",
+                        PeerName(peer_key)
+                    ));
+                    return None;
+                }
+            }
+        };
+
+        let keypair = super::peer::Keypair::from_derived(&derived, now, local_index, remote_index);
+        self.index_table.swap_index_for_keypair(
+            local_index,
+            IndexEntry {
+                peer: *peer_key,
+                kind: IndexKind::Keypair,
+            },
+        );
+        let removed = {
+            let peer = self.peers.get(peer_key)?;
+            peer.handshake_mut().local_index = 0;
+            peer.keypairs_mut().rotate(keypair, derived.is_initiator)
+        };
+        for index in removed {
+            self.index_table.delete(index);
+        }
+        // The data threads look the new index up in the published view, so it
+        // goes out now, before the response or keepalive that makes the peer
+        // send on the new keypair: the peer's first message must not beat it.
+        self.publish_snapshot();
+        Some(())
+    }
+
+    /// Sends handshake/keepalive buffers to a peer's endpoint and accounts the
+    /// transmitted bytes (`Peer.SendBuffers`, `peer.go:120`); see
+    /// [`send_buffers`] for what the result means.
+    pub(super) fn send_peer_buffers(
+        &self,
+        peer_key: &PublicKey,
+        buffers: &[Vec<u8>],
+        endpoint: &Endpoint,
+    ) -> io::Result<bool> {
+        send_buffers(
+            self.bind.as_deref(),
+            self.state == DeviceState::Closed,
+            self.peers.get(peer_key).map(Arc::as_ref),
+            buffers,
+            &[],
+            endpoint,
+            self.logger,
+        )
+    }
+
+    /// Reads and routes one TUN batch (`RoutineReadFromTUN`, `send.go:297`).
+    /// Stops on `WouldBlock`; a hard read error closes the device.
+    pub fn read_from_tun(&mut self) {
+        let mut buffer = std::mem::take(&mut self.tun_buf);
+        if buffer.len() < MAX_MESSAGE_SIZE {
+            buffer.resize(MAX_MESSAGE_SIZE, 0);
+        }
+        // The per-packet path holds its own handles, so the device stays free
+        // to act as its control plane (`Sink`) for the whole drain.
+        let tun = self.tun.clone();
+        let bind = self.bind.clone();
+        let io = TxIo {
+            tun: tun.as_deref(),
+            bind: bind.as_deref(),
+            logger: self.logger,
+        };
+        read_tun_batch(self, &mut Inline, io, &mut buffer);
+        self.tun_buf = buffer;
+    }
+
+    /// Routes one TUN packet: parse the IP destination, look it up in
+    /// allowed-IPs, stage it for the owning peer and try to flush.
+    pub fn handle_tun_packet(&mut self, packet: &[u8]) {
+        let snapshot = self.snapshot();
+        let Some(peer_key) = route_packet(&snapshot, self.logger, packet) else {
+            return;
+        };
+        self.stage_packets(&peer_key, vec![packet.to_vec()]);
+        self.send_staged_packets(&peer_key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::ChaCha20Poly1305Cipher;
+
+    #[test]
+    fn calculate_padding_size_rounds_to_multiple_of_16() {
+        assert_eq!(calculate_padding_size(0, 0), 0);
+        assert_eq!(calculate_padding_size(1, 0), 15);
+        assert_eq!(calculate_padding_size(16, 0), 0);
+        assert_eq!(calculate_padding_size(17, 0), 15);
+        assert_eq!(calculate_padding_size(100, 1420), 12);
+        assert_eq!(calculate_padding_size(1408, 1420), 0);
+    }
+
+    #[test]
+    fn packet_dst_parses_v4_and_v6() {
+        let mut v4 = vec![0u8; 20];
+        v4[0] = 0x45;
+        v4[16..20].copy_from_slice(&[10, 0, 0, 7]);
+        assert_eq!(
+            packet_dst(&v4),
+            Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7)))
+        );
+
+        let mut v6 = vec![0u8; 40];
+        v6[0] = 0x60;
+        v6[24..40].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(
+            packet_dst(&v6),
+            Some(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)))
+        );
+
+        assert!(packet_dst(&[]).is_none());
+        assert!(packet_dst(&[0x00, 1, 2]).is_none());
+        assert!(packet_dst(&[0x45]).is_none());
+    }
+
+    // ------------------------------------------------------------------
+    // AWG send transforms (T2.5)
+    // ------------------------------------------------------------------
+
+    use crate::crypto::HeaderCipherKey;
+    use crate::device::noise::{
+        DerivedKeypair, MESSAGE_COOKIE_REPLY_SIZE, MESSAGE_INITIATION_SIZE, MESSAGE_RESPONSE_SIZE,
+        MESSAGE_TRANSPORT_TYPE,
+    };
+    use crate::device::peer::Keypair;
+    use crate::device::receive::determine_packet_type_and_padding;
+    use crate::util::UintRange;
+
+    fn awg_params() -> AwgParams {
+        AwgParams {
+            h1: UintRange::from_u32(100, 200),
+            h2: UintRange::from_u32(300, 400),
+            h3: UintRange::from_u32(500, 600),
+            h4: UintRange::from_u32(700, 800),
+            s1: 16,
+            s2: 16,
+            s3: 16,
+            s4: 16,
+            header_protection_key: HeaderCipherKey::from_bytes([0x42u8; 32]),
+            ..AwgParams::default()
+        }
+    }
+
+    fn type_hash(params: &AwgParams, datagram: &[u8]) -> [u8; 4] {
+        let mut hash = [0u8; 4];
+        if !params.header_protection_key.is_zero() {
+            hdrprot::apply_with_pad(&params.header_protection_key, datagram, &mut hash);
+        }
+        hash
+    }
+
+    #[test]
+    fn handshake_datagram_roundtrips_through_receive_determination() {
+        let params = awg_params();
+        let cases = [
+            (MessageKind::Initiation, 150u32, MESSAGE_INITIATION_SIZE),
+            (MessageKind::Response, 350, MESSAGE_RESPONSE_SIZE),
+            (MessageKind::Cookie, 550, MESSAGE_COOKIE_REPLY_SIZE),
+        ];
+        for (kind, h_type, size) in cases {
+            let mut message = vec![0u8; size];
+            message[..4].copy_from_slice(&h_type.to_le_bytes());
+            for (i, byte) in message.iter_mut().enumerate().skip(4) {
+                *byte = i as u8;
+            }
+
+            let datagram = build_handshake_datagram(&params, 500, kind, &message);
+            assert_eq!(datagram.len(), 16 + size, "random_trailers off");
+
+            let hash = type_hash(&params, &datagram);
+            let (ms, mt, pad) = determine_packet_type_and_padding(&params, &datagram, &hash);
+            assert_eq!(mt, kind.standard_type(), "kind {kind:?}");
+            assert_eq!(ms, size);
+            assert_eq!(pad, 16);
+
+            // The Type field is actually obfuscated on the wire.
+            assert_ne!(&datagram[16..20], &h_type.to_le_bytes());
+
+            // Un-XORing recovers the original message bit-for-bit.
+            let mut recovered = datagram[16..16 + size].to_vec();
+            crate::awg::HeaderProtectionCipher::from_pad(
+                &params.header_protection_key,
+                &datagram[..16],
+            )
+            .unwrap()
+            .apply(&mut recovered);
+            assert_eq!(recovered, message, "kind {kind:?}");
+        }
+    }
+
+    #[test]
+    fn random_padding_addition_matches_go() {
+        let disabled = AwgParams::default();
+        assert_eq!(random_padding_addition(&disabled, 500, 100), -1);
+
+        let fixed = AwgParams {
+            content_padding_addition: UintRange::from_u32(10, 10),
+            ..AwgParams::default()
+        };
+        assert_eq!(random_padding_addition(&fixed, 500, 100), 10);
+        assert_eq!(random_padding_addition(&fixed, 100, 100), 0);
+        assert_eq!(random_padding_addition(&fixed, 50, 100), 0);
+
+        let big = AwgParams {
+            content_padding_addition: UintRange::from_u32(1000, 1000),
+            ..AwgParams::default()
+        };
+        // Clamped to the remaining window space.
+        assert_eq!(random_padding_addition(&big, 500, 100), 400);
+    }
+
+    /// Datagrams built in reused buffers come out as from fresh ones: nothing
+    /// a buffer held before survives, not even in the content padding.
+    #[test]
+    fn sealing_into_reused_buffers_leaves_nothing_of_them() {
+        let params = AwgParams {
+            content_padding_addition: UintRange::from_u32(7, 7),
+            ..awg_params()
+        };
+        let mut device = Device::new(None, None, crate::device::device::Logger::new());
+        let peer_key = PublicKey::from_bytes([9u8; 32]);
+        device.new_peer(peer_key).unwrap();
+        device
+            .lookup_peer(&peer_key)
+            .unwrap()
+            .keypairs_mut()
+            .rotate(
+                Keypair::from_derived(
+                    &DerivedKeypair {
+                        send_key: [0x33u8; 32],
+                        recv_key: [0x44u8; 32],
+                        is_initiator: true,
+                    },
+                    Instant::now(),
+                    0x1111,
+                    0xBEEF,
+                ),
+                true,
+            );
+        let peer = device.peers.get_mut(&peer_key).unwrap();
+        let container = vec![vec![0x77u8; 40], vec![0x55u8; 3]];
+        let plan = plan_seal(&params, peer, &container);
+        // Old bytes everywhere, and one buffer too small to hold a datagram.
+        let mut spare = vec![vec![0xEEu8; 2000], vec![0xEEu8; 8]];
+        let mut datagrams = Vec::new();
+        assert!(seal_packets(
+            &params,
+            &plan,
+            &container,
+            0,
+            &mut spare,
+            &mut datagrams
+        ));
+        assert!(spare.is_empty(), "both spare buffers were used");
+        assert_eq!(datagrams.len(), container.len());
+        for (counter, (wire, packet)) in datagrams.iter().zip(&container).enumerate() {
+            // S4 pad + 16 header + (plaintext + 7 zero pad) + tag.
+            assert_eq!(wire.len(), 16 + 16 + packet.len() + 7 + TAG_SIZE);
+            let body = &wire[16 + 16..];
+            let mut plain = vec![0u8; body.len() - TAG_SIZE];
+            let mut nonce12 = [0u8; 12];
+            nonce12[4..].copy_from_slice(&(counter as u64).to_le_bytes());
+            ChaCha20Poly1305Cipher::new(&[0x33u8; 32])
+                .open(&mut plain, &nonce12, &[], body)
+                .unwrap();
+            assert_eq!(&plain[..packet.len()], &packet[..]);
+            assert!(
+                plain[packet.len()..].iter().all(|&b| b == 0),
+                "the content padding is zero"
+            );
+        }
+    }
+
+    #[test]
+    fn transport_datagram_places_s4_header_and_protects_header_only() {
+        let params = AwgParams {
+            content_padding_addition: UintRange::from_u32(7, 7),
+            ..awg_params()
+        };
+        let mut device = Device::new(None, None, crate::device::device::Logger::new());
+        let peer_key = PublicKey::from_bytes([9u8; 32]);
+        device.new_peer(peer_key).unwrap();
+        device
+            .lookup_peer(&peer_key)
+            .unwrap()
+            .keypairs_mut()
+            .rotate(
+                Keypair::from_derived(
+                    &DerivedKeypair {
+                        send_key: [0x33u8; 32],
+                        recv_key: [0x44u8; 32],
+                        is_initiator: true,
+                    },
+                    Instant::now(),
+                    0x1111,
+                    0xBEEF,
+                ),
+                true,
+            );
+
+        let packet = vec![0x77u8; 40];
+        let (datagrams, data_sent) = {
+            let params_ref = &params;
+            let peer = device.peers.get_mut(&peer_key).unwrap();
+            Device::encrypt_container(params_ref, peer, std::slice::from_ref(&packet), 0)
+        };
+        assert!(data_sent);
+        assert_eq!(datagrams.len(), 1);
+        let wire = &datagrams[0];
+
+        // Layout: S4 pad + 16 header + (plaintext + 7 zero pad) + tag.
+        assert_eq!(wire.len(), 16 + 16 + packet.len() + 7 + TAG_SIZE);
+
+        // The pad is random, not the plaintext.
+        assert_ne!(&wire[..16], &[0u8; 16]);
+
+        // HP covers only the 16-byte header; the sealed body is untouched.
+        let body = &wire[16 + 16..];
+        let hash = type_hash(&params, wire);
+        let (ms, mt, pad) = determine_packet_type_and_padding(&params, wire, &hash);
+        assert_eq!(mt, MESSAGE_TRANSPORT_TYPE);
+        assert_eq!(ms, MESSAGE_TRANSPORT_SIZE);
+        assert_eq!(pad, 16);
+
+        let mut header = wire[16..32].to_vec();
+        crate::awg::HeaderProtectionCipher::from_pad(&params.header_protection_key, &wire[..16])
+            .unwrap()
+            .apply(&mut header);
+        let ty = u32::from_le_bytes(header[0..4].try_into().unwrap());
+        assert!(params.h4.contains(ty));
+        assert_eq!(u32::from_le_bytes(header[4..8].try_into().unwrap()), 0xBEEF);
+        assert_eq!(u64::from_le_bytes(header[8..16].try_into().unwrap()), 0);
+
+        // Decrypt the body with the send key and check the content padding.
+        let mut plain = vec![0u8; body.len() - TAG_SIZE];
+        let nonce12 = [0u8; 12];
+        ChaCha20Poly1305Cipher::new(&[0x33u8; 32])
+            .open(&mut plain, &nonce12, &[], body)
+            .unwrap();
+        assert_eq!(&plain[..packet.len()], &packet[..]);
+        assert!(plain[packet.len()..].iter().all(|&b| b == 0));
+
+        // The length helper saw the same wire; `body` is exactly content+tag.
+        assert_eq!(body.len(), packet.len() + 7 + TAG_SIZE);
+    }
+
+    // ------------------------------------------------------------------
+    // Sticky sources on a peer's sends
+    // ------------------------------------------------------------------
+
+    use crate::conn::{IpFamily, Source};
+    use crate::device::device::{log_capture, LogLevel};
+    use crate::device::peer::ClearSrcReason;
+    use crate::device::queue::event_channel;
+    use crate::test_util::loopback_index;
+
+    /// A peer at 127.0.0.1:`port`, with `src` on the loopback as its cached
+    /// source when given, and the endpoint it holds.
+    fn peer_towards(port: u16, src: Option<&str>) -> (Peer, Endpoint) {
+        let (tx, _rx) = event_channel();
+        let peer = Peer::new(PublicKey::from_bytes([5u8; 32]), [0u8; 32], tx);
+        let mut endpoint = Endpoint::parse(&format!("127.0.0.1:{port}")).unwrap();
+        if let Some(src) = src {
+            endpoint.set_src(Source::new(src.parse().unwrap(), loopback_index()));
+        }
+        peer.set_endpoint(endpoint.clone());
+        (peer, endpoint)
+    }
+
+    /// Where the next datagram `bind` receives comes from.
+    fn next_sender(bind: &UdpBind) -> std::net::SocketAddr {
+        let mut buf = [0u8; 2048];
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match bind.recv(IpFamily::V4, &mut buf) {
+                Ok((_, from)) => return from.to_socket_addr(),
+                Err(err)
+                    if err.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1))
+                }
+                Err(err) => panic!("no datagram: {err}"),
+            }
+        }
+    }
+
+    /// A peer's sends leave from its cached source, `Peer.SendBuffers`
+    /// handing the endpoint to the bind source and all: from 127.0.0.2, where
+    /// the kernel would pick 127.0.0.1.
+    #[test]
+    fn a_peer_send_leaves_from_its_cached_source() {
+        let (a, a_port) = UdpBind::open(0).unwrap();
+        let (b, b_port) = UdpBind::open(0).unwrap();
+        let (peer, endpoint) = peer_towards(b_port, Some("127.0.0.2"));
+        assert!(send_buffers(
+            Some(&a),
+            false,
+            Some(&peer),
+            &[vec![1u8; 64]],
+            &[],
+            &endpoint,
+            Logger::new()
+        )
+        .unwrap());
+        assert_eq!(
+            next_sender(&b),
+            format!("127.0.0.2:{a_port}").parse().unwrap()
+        );
+        assert!(peer.endpoint().unwrap().src().is_some(), "the source stays");
+    }
+
+    /// A source marked for clearing (by a timer, a new fwmark or a route
+    /// change) is left out of the next send and dropped from the peer, as
+    /// Go's `SendBuffers` does (`peer.go:134-137`).
+    #[test]
+    fn a_marked_source_is_left_out_of_the_next_send() {
+        let (a, a_port) = UdpBind::open(0).unwrap();
+        let (b, b_port) = UdpBind::open(0).unwrap();
+        let (peer, endpoint) = peer_towards(b_port, Some("127.0.0.2"));
+        peer.mark_endpoint_src_for_clearing(ClearSrcReason::RouteChanged);
+        assert!(send_buffers(
+            Some(&a),
+            false,
+            Some(&peer),
+            &[vec![1u8; 64]],
+            &[],
+            &endpoint,
+            Logger::new()
+        )
+        .unwrap());
+        assert_eq!(
+            next_sender(&b),
+            format!("127.0.0.1:{a_port}").parse().unwrap()
+        );
+        assert_eq!(peer.endpoint().unwrap().src(), None);
+        assert!(!peer.clear_src_on_tx());
+    }
+
+    /// A source the kernel refuses is dropped from the peer as well, and the
+    /// datagrams leave all the same, from where the kernel picks, whole and
+    /// counted.
+    #[test]
+    fn a_refused_source_is_dropped_from_the_peer() {
+        let (a, a_port) = UdpBind::open(0).unwrap();
+        let (b, b_port) = UdpBind::open(0).unwrap();
+        let (peer, endpoint) = peer_towards(b_port, Some("192.0.2.1"));
+        assert!(send_buffers(
+            Some(&a),
+            false,
+            Some(&peer),
+            &[vec![1u8; 64]],
+            &[],
+            &endpoint,
+            Logger::new()
+        )
+        .unwrap());
+        assert_eq!(
+            next_sender(&b),
+            format!("127.0.0.1:{a_port}").parse().unwrap()
+        );
+        assert_eq!(peer.endpoint().unwrap().src(), None);
+        assert_eq!(peer.tx_bytes(), 64);
+    }
+
+    /// H3: a source dropped on the route-change path (a mark left by
+    /// [`super::super::route`]) is logged at verbose in Go's peer-name shape,
+    /// naming the address and the reason; nothing is logged when the logger
+    /// is not verbose, and the source is still dropped either way (Go has no
+    /// such line; the level check comes before any formatting, so this costs
+    /// nothing when verbose is off, and nothing at all on a successful send
+    /// that clears nothing).
+    #[test]
+    fn a_marked_source_being_cleared_is_logged_at_verbose() {
+        let (a, _a_port) = UdpBind::open(0).unwrap();
+        let (b, b_port) = UdpBind::open(0).unwrap();
+
+        let (peer, endpoint) = peer_towards(b_port, Some("127.0.0.2"));
+        let key = peer.public_key();
+        peer.mark_endpoint_src_for_clearing(ClearSrcReason::RouteChanged);
+        let lines = log_capture::capture(|| {
+            assert!(send_buffers(
+                Some(&a),
+                false,
+                Some(&peer),
+                &[vec![1u8; 64]],
+                &[],
+                &endpoint,
+                Logger::verbose()
+            )
+            .unwrap());
+        });
+        let expected = format!(
+            "{} - Clearing sticky source 127.0.0.2: route changed",
+            PeerName(&key)
+        );
+        assert_eq!(lines, [(LogLevel::Verbose, expected)]);
+        assert_eq!(peer.endpoint().unwrap().src(), None);
+        next_sender(&b); // drain the datagram this send left
+
+        let (peer, endpoint) = peer_towards(b_port, Some("127.0.0.2"));
+        peer.mark_endpoint_src_for_clearing(ClearSrcReason::RouteChanged);
+        let lines = log_capture::capture(|| {
+            send_buffers(
+                Some(&a),
+                false,
+                Some(&peer),
+                &[vec![1u8; 64]],
+                &[],
+                &endpoint,
+                Logger::new(),
+            )
+            .unwrap();
+        });
+        assert!(lines.is_empty(), "not verbose: {lines:?}");
+        assert_eq!(peer.endpoint().unwrap().src(), None, "dropped all the same");
+        next_sender(&b);
+    }
+
+    /// H3: a source dropped on the send-error retry path (the kernel refuses
+    /// it) is logged the same way as the route-change path, with its own
+    /// reason.
+    #[test]
+    fn a_refused_source_being_dropped_is_logged_at_verbose() {
+        let (a, _a_port) = UdpBind::open(0).unwrap();
+        let (b, b_port) = UdpBind::open(0).unwrap();
+
+        let (peer, endpoint) = peer_towards(b_port, Some("192.0.2.1"));
+        let key = peer.public_key();
+        let lines = log_capture::capture(|| {
+            assert!(send_buffers(
+                Some(&a),
+                false,
+                Some(&peer),
+                &[vec![1u8; 64]],
+                &[],
+                &endpoint,
+                Logger::verbose()
+            )
+            .unwrap());
+        });
+        let expected = format!(
+            "{} - Clearing sticky source 192.0.2.1: the kernel would not send from it",
+            PeerName(&key)
+        );
+        assert_eq!(lines, [(LogLevel::Verbose, expected)]);
+        assert_eq!(peer.endpoint().unwrap().src(), None);
+        next_sender(&b); // drain the datagram this send left
+
+        let (peer, endpoint) = peer_towards(b_port, Some("192.0.2.1"));
+        let lines = log_capture::capture(|| {
+            send_buffers(
+                Some(&a),
+                false,
+                Some(&peer),
+                &[vec![1u8; 64]],
+                &[],
+                &endpoint,
+                Logger::new(),
+            )
+            .unwrap();
+        });
+        assert!(lines.is_empty(), "not verbose: {lines:?}");
+        assert_eq!(peer.endpoint().unwrap().src(), None, "dropped all the same");
+        next_sender(&b);
+    }
+
+    /// H3 fix round 1 (important finding): the reason a mark was set is
+    /// carried with it, so the "Clearing sticky source" line names the true
+    /// cause — a handshake-retry timer, a "new handshake" timer or the
+    /// sockets being rebound — not a hardcoded "route changed" for every
+    /// site that shares the same mark.
+    #[test]
+    fn a_marked_source_names_its_own_reason() {
+        let (a, _a_port) = UdpBind::open(0).unwrap();
+        let (b, b_port) = UdpBind::open(0).unwrap();
+        for reason in [
+            ClearSrcReason::RouteChanged,
+            ClearSrcReason::HandshakeRetry,
+            ClearSrcReason::NewHandshake,
+            ClearSrcReason::SocketsRebound,
+        ] {
+            let (peer, endpoint) = peer_towards(b_port, Some("127.0.0.2"));
+            let key = peer.public_key();
+            peer.mark_endpoint_src_for_clearing(reason);
+            let lines = log_capture::capture(|| {
+                assert!(
+                    send_buffers(
+                        Some(&a),
+                        false,
+                        Some(&peer),
+                        &[vec![1u8; 64]],
+                        &[],
+                        &endpoint,
+                        Logger::verbose()
+                    )
+                    .unwrap(),
+                    "{reason:?}"
+                );
+            });
+            let expected = format!(
+                "{} - Clearing sticky source 127.0.0.2: {}",
+                PeerName(&key),
+                reason.word()
+            );
+            assert_eq!(lines, [(LogLevel::Verbose, expected)], "{reason:?}");
+            next_sender(&b); // drain the datagram this send left
+        }
+    }
+
+    #[test]
+    fn i1_i5_update_during_handshake_generation() {
+        use crate::crypto::PrivateKey;
+        use crate::device::noise::MESSAGE_INITIATION_SIZE;
+        use crate::device::queue::{DataEvent, Event};
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+        let dir =
+            std::env::temp_dir().join(format!("amnezia-rs-i1-i5-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let a_private = PrivateKey::from_bytes([51u8; 32]);
+        let b_private = PrivateKey::from_bytes([52u8; 32]);
+        let b_public = b_private.public_key();
+
+        let (bind, _) = UdpBind::open(0).unwrap();
+        let (receiver, recv_port) = UdpBind::open(0).unwrap();
+        let mut device = Device::new(None, Some(bind), Logger::new());
+        device.set_private_key(a_private);
+        device.new_peer(b_public).unwrap();
+        device
+            .lookup_peer(&b_public)
+            .unwrap()
+            .set_endpoint(Endpoint::parse(&format!("127.0.0.1:{recv_port}")).unwrap());
+        device.up().unwrap();
+        device.bind_uapi("awgi15", &dir).unwrap();
+        let sock_path = dir.join("awgi15.sock");
+
+        let peer_handle = device.peer_handle(&b_public).unwrap();
+        let peer_check = Arc::clone(&peer_handle);
+        let events = device.event_sender();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_hs = Arc::clone(&stop);
+        let hs_events = events.clone();
+
+        // Thread 1: repeatedly triggers handshake initiations (which read and
+        // execute I1-I5) while rewinding the rate-limit stamp.
+        let hs_thread = std::thread::spawn(move || {
+            let old = Instant::now().checked_sub(std::time::Duration::from_secs(60));
+            while !stop_hs.load(AtomicOrdering::Acquire) {
+                match old {
+                    Some(ts) => peer_handle.set_last_sent_handshake(ts),
+                    None => peer_handle.clear_last_sent_handshake(),
+                }
+                let _ = hs_events.send(Event::Data(DataEvent::HandshakeNeeded { peer: b_public }));
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        });
+
+        let read_reply = |stream: &mut UnixStream| -> String {
+            let mut reply = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !reply.ends_with(b"\n\n") {
+                match stream.read(&mut chunk) {
+                    Ok(n) if n > 0 => reply.extend_from_slice(&chunk[..n]),
+                    _ => break,
+                }
+            }
+            String::from_utf8_lossy(&reply).into_owned()
+        };
+
+        // Thread 2: drives live UAPI updates across I1-I5 while the device loop
+        // is running, then clears I1-I5 and closes the device.
+        let uapi_events = events.clone();
+        let uapi_thread = std::thread::spawn(move || {
+            let mut conn = UnixStream::connect(&sock_path).unwrap();
+            conn.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+
+            for (round, spec) in ["<r 16>", "<b 0xabcd>", "<r 32>", "<rc 12>", ""]
+                .iter()
+                .cycle()
+                .take(25)
+                .enumerate()
+            {
+                let key = format!("i{}", (round % 5) + 1);
+                let req = format!("set=1\n{key}={spec}\n\n");
+                conn.write_all(req.as_bytes()).unwrap();
+                let resp = read_reply(&mut conn);
+                assert_eq!(resp, "errno=0\n\n", "failed setting {key}={spec}: {resp:?}");
+            }
+
+            // Ensure at least one initiation actually left before tearing down.
+            let deadline = Instant::now() + std::time::Duration::from_secs(2);
+            while peer_check.tx_bytes() == 0 && Instant::now() < deadline {
+                let _ = conn.write_all(b"get=1\n\n");
+                let _ = read_reply(&mut conn);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+
+            // Clear all I1-I5 explicitly and verify `get=1` has no `i1=`..`i5=`.
+            conn.write_all(b"set=1\ni1=\ni2=\ni3=\ni4=\ni5=\n\n")
+                .unwrap();
+            assert_eq!(read_reply(&mut conn), "errno=0\n\n");
+
+            conn.write_all(b"get=1\n\n").unwrap();
+            let cfg = read_reply(&mut conn);
+            assert!(cfg.ends_with("errno=0\n\n"), "{cfg:?}");
+            for k in ["i1=", "i2=", "i3=", "i4=", "i5="] {
+                assert!(!cfg.contains(k), "{k} was not cleared:\n{cfg}");
+            }
+
+            stop.store(true, AtomicOrdering::Release);
+            let _ = uapi_events.send(Event::Close);
+            let _ = conn.write_all(b"get=1\n\n");
+            let _ = read_reply(&mut conn);
+        });
+
+        device.run().unwrap();
+        hs_thread.join().unwrap();
+        uapi_thread.join().unwrap();
+
+        // Drain UDP socket using RecvBatch so GRO-coalesced datagrams from
+        // GSO `send_peer_buffers` split cleanly, and verify lengths.
+        use crate::conn::RecvBatch;
+        let mut saw_initiation = false;
+        let mut rx_batch = RecvBatch::default();
+        while let Ok(count) = receiver.recv_batch(IpFamily::V4, &mut rx_batch) {
+            for idx in 0..count {
+                let seg = rx_batch.segment_size(idx);
+                if let Some(payload) = rx_batch.payload(idx) {
+                    let chunks: Vec<&[u8]> = if seg == 0 {
+                        vec![payload]
+                    } else {
+                        payload.chunks(seg).collect()
+                    };
+                    for chunk in chunks {
+                        let len = chunk.len();
+                        if len == MESSAGE_INITIATION_SIZE {
+                            saw_initiation = true;
+                        } else {
+                            assert!(
+                                matches!(len, 2 | 12 | 16 | 32),
+                                "unexpected datagram length {len}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(saw_initiation, "expected at least one handshake initiation");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn send_buffers_empty_returns_ok_false() {
+        let (a, _) = UdpBind::open(0).unwrap();
+        let (_b, b_port) = UdpBind::open(0).unwrap();
+        let (peer, endpoint) = peer_towards(b_port, None);
+        assert!(!send_buffers(
+            Some(&a),
+            false,
+            Some(&peer),
+            &[],
+            &[],
+            &endpoint,
+            Logger::new()
+        )
+        .unwrap());
+    }
+
+    #[test]
+    fn send_staged_restages_ungranted_tail_near_reject_limit() {
+        let (a, _) = UdpBind::open(0).unwrap();
+        let (b, b_port) = UdpBind::open(0).unwrap();
+        let mut device = Device::new(None, Some(a), Logger::new());
+        let peer_key = PublicKey::from_bytes([71u8; 32]);
+        device.new_peer(peer_key).unwrap();
+        let endpoint = Endpoint::parse(&format!("127.0.0.1:{b_port}")).unwrap();
+        let kp = Keypair::from_derived(
+            &DerivedKeypair {
+                send_key: [0x11u8; 32],
+                recv_key: [0x22u8; 32],
+                is_initiator: true,
+            },
+            Instant::now(),
+            0x3333,
+            0x4444,
+        );
+        // Leave room for exactly 2 nonces before REJECT_AFTER_MESSAGES.
+        kp.set_send_nonce(super::super::peer::REJECT_AFTER_MESSAGES - 2);
+        {
+            let peer = device.lookup_peer(&peer_key).unwrap();
+            peer.set_endpoint(endpoint);
+            peer.keypairs_mut().rotate(kp, true);
+        }
+        device.up().unwrap();
+
+        let container: Vec<Vec<u8>> = (0..5u8).map(|i| vec![0xA0 + i; 32]).collect();
+        device.stage_packets(&peer_key, container);
+        device.send_staged_packets(&peer_key);
+
+        let peer = device.lookup_peer(&peer_key).unwrap();
+        // The 3 tail packets must still be staged in order, not silently dropped.
+        let restaged = peer.pop_staged().expect("tail packets must be restaged");
+        assert_eq!(restaged.len(), 3);
+        assert_eq!(restaged[0], vec![0xA2; 32]);
+        assert_eq!(restaged[1], vec![0xA3; 32]);
+        assert_eq!(restaged[2], vec![0xA4; 32]);
+
+        // Only 2 encrypted datagrams should have been transmitted.
+        let mut buf = [0u8; 2048];
+        let mut received = 0usize;
+        let deadline = Instant::now() + std::time::Duration::from_secs(1);
+        while Instant::now() < deadline {
+            match b.recv(IpFamily::V4, &mut buf) {
+                Ok(_) => received += 1,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && received < 2 => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(_) => break,
+            }
+        }
+        assert_eq!(received, 2);
+    }
+}

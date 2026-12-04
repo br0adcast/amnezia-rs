@@ -1,0 +1,47 @@
+[package]
+name = "amnezia-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Userspace AmneziaWG daemon (client and server) and config converter in pure Rust"
+repository = "https://github.com/br0adcast/amnezia-rs"
+readme = "README.md"
+rust-version = "1.100"
+
+[lib]
+name = "amnezia_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "amnezia-rs"
+path = "src/main.rs"
+
+[[bench]]
+name = "dataplane"
+harness = false
+
+[dependencies]
+libc = "=0.2.189"
+x25519-dalek = "=3.0.0"
+chacha20poly1305 = "=0.11.0"
+chacha20 = "=0.10.2"
+blake2 = "=0.11.0"
+getrandom = "=0.4.3"
+dlmalloc = { version = "0.2.14", features = ["global"] }
+# zlib for `vpn://` keys (Qt's qCompress), used only by `convert`.
+miniz_oxide = "=0.9.1"
+
+[dev-dependencies]
+serde_json = "=1.0.151"
+# Reference for the tests of our own Poly1305 (already in the tree through
+# chacha20poly1305).
+poly1305 = "=0.9.1"
+
+# Release profile for the shipped musl static binary (size budget <= 5 MiB).
+# `panic = "abort"` is scoped here so the test profile keeps unwind semantics.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
