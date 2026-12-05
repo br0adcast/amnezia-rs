@@ -63,19 +63,21 @@ public_key=d0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeef
 allowed_ip=10.8.0.3/32
 UAPI
     case "$data" in
+        *SPLIT_DEFAULT_TEST*) printf 'allowed_ip=0.0.0.0/1\nallowed_ip=128.0.0.0/1\nallowed_ip=::/1\nallowed_ip=8000::/1\nallowed_ip=fd00::3/128\n' >> "$out" ;;
         *EXPANDED_DEFAULT_TEST*) printf 'allowed_ip=1.2.3.4/0\nallowed_ip=0:0:0:0:0:0:0:0/0\n' >> "$out" ;;
         *DEFAULT_TEST*) printf 'allowed_ip=0.0.0.0/0\nallowed_ip=::/0\n' >> "$out" ;;
         *V6_TEST*) printf 'allowed_ip=fd00::3/128\n' >> "$out" ;;
     esac
     if [ -n "$addr" ]; then
         case "$data" in
-            *V6_TEST*) echo "10.8.0.1/24 fd00::1/64" > "$addr" ;;
+            *V6_TEST*|*SPLIT_DEFAULT_TEST*) echo "10.8.0.1/24 fd00::1/64" > "$addr" ;;
             *) echo "10.8.0.1/24" > "$addr" ;;
         esac
     fi
     echo "note: input: .conf file" >&2
     exit 0
 fi
+: > "$S_DIR/link.$2"
 echo "WG_MTU=${WG_MTU:-unset} $*" >> "$S_DIR/daemon"
 EOF
 
@@ -85,6 +87,7 @@ rules="$S_DIR/rules.${0##*/}"
 touch "$rules"
 table=filter
 if [ "$1" = -t ]; then table=$2; shift 2; fi
+if [ "${SRV_FAIL_NAT_TABLE:-0}" = 1 ] && [ "$table" = nat ]; then exit 1; fi
 op=$1
 shift
 case "$op" in
@@ -103,10 +106,14 @@ chmod +x "$S_DIR/bin/amnezia-rs" "$S_DIR/bin/iptables-legacy" "$S_DIR/bin/ip6tab
 PATH="$S_DIR/bin:$PATH"
 
 srv_v6=0
+srv_gw4="default via 172.30.0.1 dev eth0"
+srv_gw6="default via fe80::1 dev eth0"
 ip() {
     case "$*" in
-        "route show default") echo "default via 172.30.0.1 dev eth0" ;;
-        "-6 route show default") echo "default via fe80::1 dev eth0" ;;
+        "link show "*) [ -f "$S_DIR/link.$3" ] ;;
+        "route show default") [ -n "$srv_gw4" ] && echo "$srv_gw4" ;;
+        "-6 route show default") [ -n "$srv_gw6" ] && echo "$srv_gw6" ;;
+        "-4 addr show dev "*" scope global") echo "inet 10.8.0.1/24 scope global awgsrv0" ;;
         *"addr show dev "*" scope global") [ "$srv_v6" = 0 ] || echo "inet6 fd00::1/64" ;;
         "addr add "*) echo "$*" >> "$S_DIR/addrs" ;;
         "route replace "*|"-6 route replace "*) echo "$*" >> "$S_DIR/routes" ;;
@@ -120,6 +127,7 @@ export AWG_BIN="$S_DIR/bin/amnezia-rs" AWG_IFACE=awgsrv0 AWG_RUNTIME_DIR="$S_DIR
 start() {
     name=$1
     shift
+    rm -f "$S_DIR"/link.*
     : > "$S_DIR/routes"
     : > "$S_DIR/addrs"
     : > "$S_DIR/rules.iptables-legacy"
@@ -222,6 +230,45 @@ check_has "server v6: exit code" "rc=0" "$S_DIR/srv_v6"
 check_has "server v6: peer v6 route" "route replace fd00::3/128 dev awgsrv0" "$S_DIR/routes"
 check_has "server v6: egress NAT6 on eth0" "nat POSTROUTING -o eth0 -j MASQUERADE" "$S_DIR/rules.ip6tables-legacy"
 check_has "server v6: inbound MSS6" "mangle FORWARD -i awgsrv0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1220" "$S_DIR/rules.ip6tables-legacy"
+
+# 6. P1 #7: Server .conf with split-default pairs (0.0.0.0/1 + 128.0.0.0/1,
+#    ::/1 + 8000::/1): default-covering splits are ignored with warnings while
+#    normal peer routes are preserved.
+mkdir -p "$S_DIR/config_splitdef"
+cp "$S_DIR/config/server_v6.conf" "$S_DIR/config_splitdef/server.conf"
+echo "# SPLIT_DEFAULT_TEST" >> "$S_DIR/config_splitdef/server.conf"
+srv_v6=1
+start srv_splitdef "AWG_CONFIG_DIR=$S_DIR/config_splitdef" AWG_NAT=on
+check_has "server split-default: exit code" "rc=0" "$S_DIR/srv_splitdef"
+check_has "server split-default: warned 0.0.0.0/1" "ignoring default-covering allowed_ip 0.0.0.0/1" "$S_DIR/srv_splitdef"
+check_has "server split-default: warned 128.0.0.0/1" "ignoring default-covering allowed_ip 128.0.0.0/1" "$S_DIR/srv_splitdef"
+check_has "server split-default: warned ::/1" "ignoring default-covering allowed_ip ::/1" "$S_DIR/srv_splitdef"
+check_has "server split-default: warned 8000::/1" "ignoring default-covering allowed_ip 8000::/1" "$S_DIR/srv_splitdef"
+check_lacks "server split-default: no 0.0.0.0/1 route" "0.0.0.0/1" "$S_DIR/routes"
+check_lacks "server split-default: no 128.0.0.0/1 route" "128.0.0.0/1" "$S_DIR/routes"
+check_lacks "server split-default: no ::/1 route" "::/1" "$S_DIR/routes"
+check_lacks "server split-default: no 8000::/1 route" "8000::/1" "$S_DIR/routes"
+check_has "server split-default: keeps normal v4 peer route" "route replace 10.8.0.2/32 dev awgsrv0" "$S_DIR/routes"
+check_has "server split-default: keeps normal v6 peer route" "route replace fd00::3/128 dev awgsrv0" "$S_DIR/routes"
+
+# 7. P2 #42: Server mode with AWG_NAT=on fails closed if egress interface is
+#    missing or -t nat fails; AWG_NAT=off still installs -t mangle MSS rules
+#    even when -t nat is unavailable.
+srv_v6=0
+srv_gw4=""
+start srv_nat_on_noegress "AWG_CONFIG_DIR=$S_DIR/config_raw" AWG_ADDR="10.8.0.1/24" AWG_NAT=on
+check_has "server nat=on no egress: FATAL" "FATAL:" "$S_DIR/srv_nat_on_noegress"
+check_has "server nat=on no egress: exit code" "rc=1" "$S_DIR/srv_nat_on_noegress"
+srv_gw4="default via 172.30.0.1 dev eth0"
+
+start srv_nat_on_fail "AWG_CONFIG_DIR=$S_DIR/config_raw" AWG_ADDR="10.8.0.1/24" AWG_NAT=on SRV_FAIL_NAT_TABLE=1
+check_has "server nat=on -t nat unavailable: FATAL" "FATAL:" "$S_DIR/srv_nat_on_fail"
+check_has "server nat=on -t nat unavailable: exit code" "rc=1" "$S_DIR/srv_nat_on_fail"
+
+start srv_nat_off_mangle_ok "AWG_CONFIG_DIR=$S_DIR/config_raw" AWG_ADDR="10.8.0.1/24" AWG_NAT=off SRV_FAIL_NAT_TABLE=1
+check_has "server nat=off no -t nat: exit code" "rc=0" "$S_DIR/srv_nat_off_mangle_ok"
+check_has "server nat=off no -t nat: keeps outbound MSS" "mangle FORWARD -o awgsrv0" "$S_DIR/rules.iptables-legacy"
+check_has "server nat=off no -t nat: keeps inbound MSS" "mangle FORWARD -i awgsrv0" "$S_DIR/rules.iptables-legacy"
 
 rm -rf "$S_DIR"
 exit "$failed"
