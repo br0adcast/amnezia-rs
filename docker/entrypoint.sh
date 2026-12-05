@@ -76,7 +76,7 @@ outer_headers() {
 }
 
 # Extra zero content padding (16..48 B) added by handshake_sized_padding when
-# random_trailers is off and a transport wire size matches S1+148, S2+92, or S3+64.
+# a transport wire size matches S1+148, S2+92, or S3+64.
 handshake_collision_extra() {
     sz=$1 h1=$2 h2=$3 h3=$4
     extra=0
@@ -88,30 +88,28 @@ handshake_collision_extra() {
 
 # The tunnel MTU for an underlay MTU `$1`, outer headers `$2`, an S4 prefix
 # `$3` and a largest content padding `$4`, for a tunnel that carries IPv6
-# (`$5` = 1) or not. Optional `$6`..`$9` carry s1, s2, s3, and random_trailers
-# so handshake collision-avoidance padding near `underlay - outer` is reflected
-# in the advertised fit.
+# (`$5` = 1) or not. Optional `$6`..`$8` carry s1, s2, s3 so handshake
+# collision-avoidance padding near `underlay - outer` is reflected in the
+# advertised fit.
 derive_mtu() {
     max_udp=$(($1 - $2))
     fit_wire=$max_udp
-    if [ "${9:-false}" != true ]; then
-        h1=$((${6:-0} + 148))
-        h2=$((${7:-0} + 92))
-        h3=$((${8:-0} + 64))
-        changed=1
-        while [ "$changed" = 1 ]; do
-            changed=0
-            for h in "$h1" "$h2" "$h3"; do
-                if [ "$h" -le "$fit_wire" ]; then
-                    extra=$(handshake_collision_extra "$h" "$h1" "$h2" "$h3")
-                    if [ $((h + extra)) -gt "$max_udp" ]; then
-                        fit_wire=$((h - 1))
-                        changed=1
-                    fi
+    h1=$((${6:-0} + 148))
+    h2=$((${7:-0} + 92))
+    h3=$((${8:-0} + 64))
+    changed=1
+    while [ "$changed" = 1 ]; do
+        changed=0
+        for h in "$h1" "$h2" "$h3"; do
+            if [ "$h" -le "$fit_wire" ]; then
+                extra=$(handshake_collision_extra "$h" "$h1" "$h2" "$h3")
+                if [ $((h + extra)) -gt "$max_udp" ]; then
+                    fit_wire=$((h - 1))
+                    changed=1
                 fi
-            done
+            fi
         done
-    fi
+    done
     fit=$((fit_wire - 16 - 16 - $3 - $4))
     if [ "$fit" -ge 1280 ]; then
         echo "1280 fits $fit"

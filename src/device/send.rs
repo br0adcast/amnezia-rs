@@ -696,14 +696,16 @@ pub(crate) fn handshake_sized_padding(params: &AwgParams, datagram_size: usize) 
 /// Bounded variant of [`handshake_sized_padding`] that never exceeds
 /// `max_wire` and falls back to the smallest valid positive padding `1..=room`
 /// instead of clamping back onto an exact handshake size near `max_wire`.
+///
+/// Applies regardless of `random_trailers`: even with `random_trailers` enabled,
+/// `content_padding_addition`, `packet_size >= udp_window`, or a random trailer
+/// draw can land on `S1 + 148`, `S2 + 92`, or `S3 + 64`, which both `amnezia-rs`
+/// and unpatched `amneziawg-go` check before transport.
 pub(crate) fn handshake_sized_padding_bounded(
     params: &AwgParams,
     datagram_size: usize,
     max_wire: usize,
 ) -> usize {
-    if params.random_trailers {
-        return 0;
-    }
     let sizes = [
         params.s1 as usize + MESSAGE_INITIATION_SIZE,
         params.s2 as usize + MESSAGE_RESPONSE_SIZE,
@@ -2585,7 +2587,88 @@ mod tests {
         assert_eq!(handshake_sized_padding(&params, 188), 16);
 
         params.random_trailers = true;
-        assert_eq!(handshake_sized_padding(&params, 116), 0);
+        assert_eq!(handshake_sized_padding(&params, 116), 32);
+    }
+
+    #[test]
+    fn transport_packet_of_response_exact_size_avoids_collision_with_random_trailers() {
+        // Even with random_trailers enabled, when packet_size >= udp_window (or
+        // content_padding_addition yields 0), a transport packet can hit S2+92.
+        // The sender must still pad off exact handshake sizes so unpatched Go
+        // receivers never misclassify it as a handshake response.
+        let params = AwgParams {
+            s1: 40,
+            s2: 24,
+            s3: 60,
+            s4: 20,
+            h1: UintRange::from_u32(1, 1),
+            h2: UintRange::from_u32(5, u32::MAX),
+            h3: UintRange::from_u32(2, 2),
+            h4: UintRange::from_u32(3, 3),
+            random_trailers: true,
+            // Zero content padding addition triggers exact size without random trailer draw.
+            content_padding_addition: UintRange::from_u32(12, 12),
+            ..AwgParams::default()
+        };
+        params.validate().unwrap();
+
+        let mut device = Device::new(None, None, Logger::new());
+        *device.params_mut() = params.clone();
+        let peer_key = PublicKey::from_bytes([0x56u8; 32]);
+        device.new_peer(peer_key).unwrap();
+        let remote_index: u32 = 0x1234_5678;
+        assert!(params.h2.contains(remote_index));
+        device
+            .lookup_peer(&peer_key)
+            .unwrap()
+            .keypairs_mut()
+            .rotate(
+                Keypair::from_derived(
+                    &DerivedKeypair {
+                        send_key: [0x33u8; 32],
+                        recv_key: [0x44u8; 32],
+                        is_initiator: true,
+                    },
+                    Instant::now(),
+                    0x0004,
+                    remote_index,
+                ),
+                true,
+            );
+
+        // 52-byte IPv4 packet + 32 transport overhead + 20 s4 + 12 content_padding_addition
+        // == 116 == S2 + MESSAGE_RESPONSE_SIZE.
+        let mut ipv4_52 = vec![0u8; 52];
+        ipv4_52[0] = 0x45;
+        ipv4_52[2..4].copy_from_slice(&52u16.to_be_bytes());
+        ipv4_52[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        ipv4_52[16..20].copy_from_slice(&[10, 0, 0, 2]);
+
+        let peer = device.peers.get_mut(&peer_key).unwrap();
+        let container = vec![ipv4_52];
+        let plan = plan_seal(&params, peer, &container);
+        let mut spare = Vec::new();
+        let mut datagrams = Vec::new();
+        assert!(seal_packets(
+            &params,
+            &plan,
+            &container,
+            1420,
+            &mut spare,
+            &mut datagrams,
+        ));
+        assert_eq!(datagrams.len(), 1);
+        let wire = &datagrams[0];
+        let hash = type_hash(&params, wire);
+        let (_ms, msg_type, _pad) = determine_packet_type_and_padding(&params, wire, &hash);
+        assert_eq!(
+            msg_type,
+            MESSAGE_TRANSPORT_TYPE,
+            "52-byte transport packet with random_trailers=true (wire len {}) was misclassified as type {}",
+            wire.len(),
+            msg_type
+        );
+        assert_ne!(wire.len(), params.s2 as usize + MESSAGE_RESPONSE_SIZE);
     }
 
     #[test]

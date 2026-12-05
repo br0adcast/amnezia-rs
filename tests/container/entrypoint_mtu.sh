@@ -62,6 +62,7 @@ check "tiny underlay" "576 floor 492" "$(derive_mtu 900 48 128 200 0)"
 # random_trailers is off, handshake_sized_padding adds +16..+48 bytes; fit
 # must tighten so advertised fitting packets never fragment.
 check "boundary S1 collision tightens fit" "1280 fits 1439" "$(derive_mtu 1500 28 0 0 0 1324 0 0 false)"
+check "boundary S1 collision tightens fit even with random_trailers=true" "1280 fits 1439" "$(derive_mtu 1500 28 0 0 0 1324 0 0 true)"
 check "stacked S1+S2 boundary collision tightens fit" "1280 fits 1423" "$(derive_mtu 1500 28 0 0 0 1308 1380 0 false)"
 check "normal small S1/S2/S3 does not reduce fit" "1280 fits 1440" "$(derive_mtu 1500 28 0 0 0 15 25 18 false)"
 
