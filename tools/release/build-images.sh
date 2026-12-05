@@ -29,6 +29,7 @@ archs=""
 names=""
 for pair in $release_targets; do
     arch="${pair%%:*}"
+    target="${pair#*:}"
     archs="$archs $arch"
     tar="$dist/amnezia-rs-$version-$arch.tar"
     AWG_ARCH="$arch" \
@@ -37,7 +38,11 @@ for pair in $release_targets; do
         AWG_IMAGE_META="$dist/amnezia-rs-$version-$arch.meta" \
         AWG_IMAGE_SOURCE="${AWG_IMAGE_SOURCE:-https://github.com/br0adcast/amnezia-rs}" \
         bash "$repo/docker/build-image.sh"
-    python3 "$repo/tools/release/check-archive.py" "$tar" "$arch"
+    binary_ref="$dist/amnezia-rs-$version-$arch"
+    if [ ! -f "$binary_ref" ]; then
+        binary_ref="$repo/target/$target/release/amnezia-rs"
+    fi
+    python3 "$repo/tools/release/check-archive.py" "$tar" "$arch" --binary "$binary_ref"
     names="$names amnezia-rs-$version-$arch.tar"
 done
 # The archives this run built, not whatever `*.tar` dist/ holds: an archive
