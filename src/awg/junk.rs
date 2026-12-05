@@ -47,12 +47,13 @@
 
 use crate::util::Rng;
 
-/// The largest `jmax` while junk is on: no UDP payload is larger.
-pub const MAX_JUNK_SIZE: u32 = 65535;
+/// The largest `jmax` while junk is on: no IPv4 UDP payload is larger
+/// (`65535 - 20 - 8 = 65507`).
+pub const MAX_JUNK_SIZE: u32 = 65507;
 
 /// The largest `jc`. The AmneziaWG parameter reference allows `1 <= Jc <= 128`
 /// (recommending 4-12), and the Amnezia app generates 4-6 (default 3); with
-/// [`MAX_JUNK_SIZE`] this bounds the junk of one initiation to 8 MiB.
+/// [`MAX_JUNK_SIZE`] this bounds the junk of one initiation to ~8 MiB.
 pub const MAX_JUNK_COUNT: u32 = 128;
 
 /// `(jc, jmin, jmax)` clamped to [`MAX_JUNK_COUNT`] and [`MAX_JUNK_SIZE`] with
@@ -191,7 +192,7 @@ mod tests {
 
         let bufs = junk_packets(u32::MAX, 0, u32::MAX, &mut rng);
         assert_eq!(bufs.len(), 128);
-        assert!(bufs.iter().all(|buf| buf.len() <= 65535));
+        assert!(bufs.iter().all(|buf| buf.len() <= MAX_JUNK_SIZE as usize));
     }
 
     #[test]
@@ -201,7 +202,7 @@ mod tests {
         assert!(bufs.iter().all(|buf| buf.len() == 20), "inverted range");
 
         let bufs = junk_packets_random(1, 0, u32::MAX);
-        assert!(bufs[0].len() <= 65535);
+        assert!(bufs[0].len() <= MAX_JUNK_SIZE as usize);
     }
 
     #[test]

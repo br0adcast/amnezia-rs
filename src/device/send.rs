@@ -1540,11 +1540,33 @@ impl Device {
         self.publish_snapshot();
 
         if let Some(endpoint) = self.peers.get(peer_key).and_then(|p| p.endpoint()) {
-            if let Err(err) = self.send_peer_buffers(peer_key, &send_buffer, &endpoint) {
-                self.logger.errorf(format_args!(
-                    "{} - Failed to send handshake initiation: {err}",
-                    PeerName(peer_key)
-                ));
+            match self.send_peer_buffers(peer_key, &send_buffer, &endpoint) {
+                Ok(true) => {}
+                Ok(false) => {
+                    if self.bind.is_some() && self.state != DeviceState::Closed {
+                        self.logger.errorf(format_args!(
+                            "{} - Partial send during handshake initiation burst; retrying initiation datagram",
+                            PeerName(peer_key)
+                        ));
+                        if send_buffer.len() > 1 {
+                            let initiation = &send_buffer[send_buffer.len() - 1..];
+                            if let Err(err) =
+                                self.send_peer_buffers(peer_key, initiation, &endpoint)
+                            {
+                                self.logger.errorf(format_args!(
+                                    "{} - Failed to send handshake initiation: {err}",
+                                    PeerName(peer_key)
+                                ));
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.logger.errorf(format_args!(
+                        "{} - Failed to send handshake initiation: {err}",
+                        PeerName(peer_key)
+                    ));
+                }
             }
         }
         self.timers_handshake_initiated(peer_key, now);
@@ -1651,9 +1673,10 @@ impl Device {
     /// Rate-limited, amplification-bounded cookie reply emitter.
     ///
     /// Caps random trailers so the cookie reply wire length never exceeds
-    /// `triggering_len` via trailer, and applies `self.cookie_ratelimiter` per
-    /// source IPv4 `/32` or IPv6 `/64` so spoofed `MAC1`-valid floods cannot
-    /// reflect amplified traffic.
+    /// `triggering_len` via trailer, applies `self.cookie_ratelimiter` per
+    /// source IPv4 `/32` or IPv6 `/64`, and enforces `self.cookie_byte_budget`
+    /// per source and globally so spoofed `MAC1`-valid floods cannot reflect
+    /// unbounded traffic while still allowing valid `S3` profiles.
     pub(super) fn send_handshake_cookie_bounded(
         &mut self,
         packet: &[u8],
@@ -1661,16 +1684,10 @@ impl Device {
         endpoint: &Endpoint,
         now: Instant,
     ) {
-        if !self
-            .cookie_ratelimiter
-            .allow(endpoint.to_socket_addr().ip(), now)
-        {
+        let ip = endpoint.to_socket_addr().ip();
+        if !self.cookie_ratelimiter.allow(ip, now) {
             return;
         }
-        self.logger.verbosef(format_args!(
-            "Sending cookie response for denied handshake message for {}",
-            endpoint.to_socket_addr()
-        ));
         if packet.len() < 8 {
             return;
         }
@@ -1696,6 +1713,13 @@ impl Device {
             &bytes,
             Some(triggering_len),
         );
+        if !self.cookie_byte_budget.allow_bytes(ip, datagram.len(), now) {
+            return;
+        }
+        self.logger.verbosef(format_args!(
+            "Sending cookie response for denied handshake message for {}",
+            endpoint.to_socket_addr()
+        ));
         if let Some(bind) = self.bind.as_ref() {
             // Go does not report this one either: the initiator retries.
             let _ = bind.send(&datagram, endpoint);
@@ -3286,5 +3310,111 @@ mod tests {
         );
         assert_eq!(pipeline.free_work.len(), 1);
         assert_eq!(pipeline.free_work[0].oversized_drops, 0);
+    }
+
+    #[test]
+    fn max_ipv4_udp_payload_ipacket_completes_loopback_handshake_while_65508_rejected() {
+        use crate::awg::ObfChain;
+        use crate::crypto::PrivateKey;
+
+        // 65508-byte I-packet and jmax=65508 (with jc=1) are rejected by validation.
+        assert!(ObfChain::parse("<r 65508>").is_err());
+        let mut oversized_junk = AwgParams::default();
+        oversized_junk.jc = 1;
+        oversized_junk.jmin = 0;
+        oversized_junk.jmax = 65508;
+        assert!(oversized_junk.validate().is_err());
+
+        // 65507-byte I-packet is accepted and completes a full handshake over loopback UDP.
+        let i1 = ObfChain::parse("<r 65507>").unwrap().unwrap();
+        assert_eq!(i1.obfuscated_len(0), MAX_UDP_PAYLOAD_V4);
+
+        let (bind_a, port_a) = UdpBind::open(0).unwrap();
+        let (bind_b, port_b) = UdpBind::open(0).unwrap();
+        let mut dev_a = Device::new(None, Some(bind_a), Logger::new());
+        let mut dev_b = Device::new(None, Some(bind_b), Logger::new());
+
+        let priv_a = PrivateKey::from_bytes([0x61u8; 32]);
+        let pub_a = priv_a.public_key();
+        let priv_b = PrivateKey::from_bytes([0x62u8; 32]);
+        let pub_b = priv_b.public_key();
+
+        dev_a.set_private_key(priv_a);
+        dev_b.set_private_key(priv_b);
+        dev_a.params_mut().ipackets[0] = Some(i1);
+        dev_a.params().validate().unwrap();
+        dev_b.params().validate().unwrap();
+
+        dev_a.new_peer(pub_b).unwrap();
+        dev_a
+            .lookup_peer(&pub_b)
+            .unwrap()
+            .set_endpoint(Endpoint::parse(&format!("127.0.0.1:{port_b}")).unwrap());
+        dev_b.new_peer(pub_a).unwrap();
+        dev_b
+            .lookup_peer(&pub_a)
+            .unwrap()
+            .set_endpoint(Endpoint::parse(&format!("127.0.0.1:{port_a}")).unwrap());
+
+        dev_a.up().unwrap();
+        dev_b.up().unwrap();
+
+        dev_a.send_handshake_initiation(&pub_b, true);
+
+        // Responder receives the 65507-byte I1 (ignored) and the initiation, then sends response.
+        let mut batch = crate::conn::RecvBatch::default();
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        let mut saw_i1 = false;
+        while dev_b
+            .lookup_peer(&pub_a)
+            .unwrap()
+            .keypairs()
+            .incoming()
+            .is_none()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "responder did not receive initiation"
+            );
+            let bind_b_ref = dev_b.bind.clone().unwrap();
+            let count = bind_b_ref.recv_batch(IpFamily::V4, &mut batch).unwrap_or(0);
+            for idx in 0..count {
+                if let Some((pkt, ep)) = batch.slot(idx) {
+                    if pkt.len() == MAX_UDP_PAYLOAD_V4 {
+                        saw_i1 = true;
+                    }
+                    dev_b.handle_udp_packet(pkt, ep, Instant::now());
+                }
+            }
+            if count == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        assert!(saw_i1, "expected 65507-byte I1 datagram on the wire");
+
+        // Initiator receives the response and derives a current keypair.
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while dev_a
+            .lookup_peer(&pub_b)
+            .unwrap()
+            .keypairs()
+            .current()
+            .is_none()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "initiator did not receive response"
+            );
+            let bind_a_ref = dev_a.bind.clone().unwrap();
+            let count = bind_a_ref.recv_batch(IpFamily::V4, &mut batch).unwrap_or(0);
+            for idx in 0..count {
+                if let Some((pkt, ep)) = batch.slot(idx) {
+                    dev_a.handle_udp_packet(pkt, ep, Instant::now());
+                }
+            }
+            if count == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
     }
 }

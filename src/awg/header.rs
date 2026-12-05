@@ -638,4 +638,110 @@ mod tests {
             0
         );
     }
+
+    #[test]
+    fn independent_pinned_test_vectors() {
+        let p = awg_params();
+        let cfg = HeaderConfig::new(&p);
+
+        // Pinned `pick_type` sequence for `Rng::from_seed(42)`.
+        let mut rng_types = Rng::from_seed(42);
+        let expected_types = [
+            (MessageKind::Initiation, 127u32),
+            (MessageKind::Response, 334u32),
+            (MessageKind::Cookie, 504u32),
+            (MessageKind::Transport, 705u32),
+        ];
+        for (kind, expected) in expected_types {
+            assert_eq!(cfg.pick_type(kind, &mut rng_types), expected, "{kind:?}");
+        }
+
+        // Pinned `random_trailer`, `trailer_len`, `file_offsets`, `wire_len`,
+        // and `WireLayout` offsets for `Rng::from_seed(99)`.
+        let mut rng_99 = Rng::from_seed(99);
+        let pinned_99 = [
+            (
+                MessageKind::Initiation,
+                148usize,
+                32usize,
+                180usize,
+                211usize,
+                391usize,
+            ),
+            (
+                MessageKind::Response,
+                92usize,
+                48usize,
+                140usize,
+                239usize,
+                379usize,
+            ),
+            (
+                MessageKind::Cookie,
+                64usize,
+                16usize,
+                80usize,
+                62usize,
+                142usize,
+            ),
+            (
+                MessageKind::Transport,
+                32usize,
+                64usize,
+                96usize,
+                199usize,
+                295usize,
+            ),
+        ];
+        for (kind, msg_len, exp_msg_off, exp_tr_off, exp_trailer, exp_wire) in pinned_99 {
+            let got_raw = cfg.random_trailer(kind, msg_len, &mut rng_99);
+            assert_eq!(got_raw, exp_trailer as i64, "raw trailer {kind:?}");
+            let trailer = got_raw as usize;
+            assert_eq!(
+                cfg.file_offsets(kind, msg_len),
+                (exp_msg_off, exp_tr_off),
+                "file_offsets {kind:?}"
+            );
+            assert_eq!(
+                cfg.wire_len(kind, msg_len, trailer),
+                exp_wire,
+                "wire_len {kind:?}"
+            );
+            let layout = cfg.layout(kind, msg_len, trailer);
+            assert_eq!(layout.pad_len, exp_msg_off);
+            assert_eq!(layout.message_len, msg_len);
+            assert_eq!(layout.trailer_len, exp_trailer);
+            assert_eq!(layout.message_offset(), exp_msg_off);
+            assert_eq!(layout.trailer_offset(), exp_tr_off);
+            assert_eq!(layout.total_len(), exp_wire);
+        }
+
+        // Pinned `trailer_len` sequence for `Rng::from_seed(42)`.
+        let mut rng_42 = Rng::from_seed(42);
+        let pinned_42 = [
+            (MessageKind::Initiation, MESSAGE_INITIATION_SIZE, 85usize),
+            (MessageKind::Response, MESSAGE_RESPONSE_SIZE, 122usize),
+            (MessageKind::Cookie, MESSAGE_COOKIE_REPLY_SIZE, 19usize),
+            (MessageKind::Transport, MESSAGE_TRANSPORT_SIZE, 20usize),
+        ];
+        for (kind, msg_len, exp_trailer) in pinned_42 {
+            assert_eq!(
+                cfg.trailer_len(kind, msg_len, &mut rng_42),
+                exp_trailer,
+                "seed 42 trailer_len {kind:?}"
+            );
+        }
+
+        // Pinned `bounded_trailer_len` for Cookie with max_wire_len=108 under seed 42.
+        let mut rng_bounded = Rng::from_seed(42);
+        assert_eq!(
+            cfg.bounded_trailer_len(
+                MessageKind::Cookie,
+                MESSAGE_COOKIE_REPLY_SIZE,
+                108,
+                &mut rng_bounded,
+            ),
+            7
+        );
+    }
 }

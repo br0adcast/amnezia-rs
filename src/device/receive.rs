@@ -2257,11 +2257,13 @@ impl Device {
                 .verbosef(format_args!("Received packet with invalid mac1"));
             return false;
         }
-        if !self.params.disable_cookies && self.is_under_load(now) {
-            let src = endpoint.dst_to_bytes();
-            if !self.cookie_checker.check_mac2(packet, &src, now) {
-                self.send_handshake_cookie_bounded(packet, wire_len, endpoint, now);
-                return false;
+        if self.is_under_load(now) {
+            if !self.params.disable_cookies {
+                let src = endpoint.dst_to_bytes();
+                if !self.cookie_checker.check_mac2(packet, &src, now) {
+                    self.send_handshake_cookie_bounded(packet, wire_len, endpoint, now);
+                    return false;
+                }
             }
             if !self.ratelimiter.allow(endpoint.to_socket_addr().ip(), now) {
                 return false;
@@ -3012,10 +3014,11 @@ mod tests {
     }
 
     #[test]
-    fn disable_cookies_bypasses_under_load_rate_limiter() {
+    fn disable_cookies_keeps_under_load_rate_limiter() {
         use crate::crypto::PrivateKey;
         use crate::device::cookie::CookieGenerator;
         use crate::device::device::QUEUE_HANDSHAKE_SIZE;
+        use crate::device::ratelimiter::PACKETS_BURSTABLE;
 
         let server_priv = PrivateKey::from_bytes([11u8; 32]);
         let server_pub = server_priv.public_key();
@@ -3025,8 +3028,8 @@ mod tests {
         device.up().unwrap();
 
         let now = Instant::now();
-        // Force under_load_until active directly via is_under_load to verify the
-        // disable_cookies guard bypasses both cookie verification and rate limiting.
+        // Force under_load_until active directly via is_under_load: disable_cookies=true
+        // bypasses MAC2/cookie replies while keeping the per-IP rate limiter active.
         device.handshake_backlog = QUEUE_HANDSHAKE_SIZE / 8;
         assert!(device.is_under_load(now));
         device.handshake_backlog = 0;
@@ -3042,8 +3045,8 @@ mod tests {
             peers.push((peer_priv, peer_pub));
         }
 
-        // Send 8 initiations (without MAC2!) from the same IP in the same instant;
-        // with disable_cookies=true, all 8 bypass MAC2 and rate limiting.
+        // Send 8 valid-MAC1 initiations (without MAC2) from the same IP in one instant:
+        // the first PACKETS_BURSTABLE (5) bypass MAC2 and succeed; the 6th..8th are dropped.
         for (i, (peer_priv, _)) in peers.iter().enumerate() {
             let mut cookie_gen = CookieGenerator::new(&server_pub);
             let packet = build_signed_initiation(
@@ -3058,17 +3061,38 @@ mod tests {
 
         for (i, (_, peer_pub)) in peers.iter().enumerate() {
             let peer = device.lookup_peer(peer_pub).unwrap();
-            assert!(
-                peer.keypairs().incoming().is_some(),
-                "peer {i} should succeed when disable_cookies=true"
-            );
-            assert_eq!(peer.rx_bytes(), MESSAGE_INITIATION_SIZE as u64);
+            if i < PACKETS_BURSTABLE as usize {
+                assert!(
+                    peer.keypairs().incoming().is_some(),
+                    "burst peer {i} should succeed when disable_cookies=true"
+                );
+                assert_eq!(peer.rx_bytes(), MESSAGE_INITIATION_SIZE as u64);
+            } else {
+                assert!(
+                    peer.keypairs().incoming().is_none(),
+                    "peer {i} beyond PACKETS_BURSTABLE must be rate-limited under load"
+                );
+                assert_eq!(peer.rx_bytes(), 0);
+            }
         }
-        assert_eq!(
-            device.ratelimiter().len(),
-            0,
-            "rate limiter must not be consulted when disable_cookies=true"
+        assert_eq!(device.ratelimiter().len(), 1);
+        assert!(
+            device.cookie_ratelimiter().is_empty(),
+            "disable_cookies=true must not send cookie replies"
         );
+
+        // After 50 ms, 1 token refills and the next valid-MAC1 initiation succeeds.
+        let later = now + Duration::from_millis(50);
+        let mut cookie_gen = CookieGenerator::new(&server_pub);
+        let retry_pkt =
+            build_signed_initiation(&peers[5].0, &server_pub, 305, &mut cookie_gen, later);
+        device.handle_udp_packet(&retry_pkt, flood_ep, later);
+        assert!(device
+            .lookup_peer(&peers[5].1)
+            .unwrap()
+            .keypairs()
+            .incoming()
+            .is_some());
     }
 
     #[test]
@@ -3494,6 +3518,137 @@ mod tests {
         // Unauthenticated cookie replies must not pollute the valid-MAC2 rate limiter.
         assert_eq!(device.ratelimiter().len(), 0);
         assert_eq!(device.cookie_ratelimiter().len(), 1);
+    }
+
+    #[test]
+    fn cookie_replies_work_when_s3_exceeds_s1_plus_84_and_large_s3_floods_stay_bounded() {
+        use crate::crypto::PrivateKey;
+        use crate::device::cookie::CookieGenerator;
+        use crate::device::device::QUEUE_HANDSHAKE_SIZE;
+        use crate::device::ratelimiter::GLOBAL_COOKIE_BURST_BYTES;
+        use std::net::UdpSocket;
+
+        // 1. Valid s1=0, s3=100 profile (cookie reply 164 B > initiation 148 B)
+        //    must still emit cookie replies and let a client complete its handshake.
+        let (bind, port) = UdpBind::open(0).unwrap();
+        let mut device = Device::new(None, Some(bind), Logger::new());
+        let server_priv = PrivateKey::from_bytes([0x45u8; 32]);
+        let server_pub = server_priv.public_key();
+        let peer_priv = PrivateKey::from_bytes([0x46u8; 32]);
+        let peer_pub = peer_priv.public_key();
+        device.set_private_key(server_priv);
+        {
+            let p = device.params_mut();
+            p.s1 = 0;
+            p.s3 = 100;
+            p.random_trailers = false;
+            p.disable_cookies = false;
+        }
+        device.new_peer(peer_pub).unwrap();
+        device.start_peer(&peer_pub);
+        device.up().unwrap();
+
+        let now = Instant::now();
+        device.handshake_backlog = QUEUE_HANDSHAKE_SIZE / 8;
+        assert!(device.is_under_load(now));
+        device.handshake_backlog = 0;
+
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.connect(("127.0.0.1", port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let client_ep = Endpoint::parse(&client.local_addr().unwrap().to_string()).unwrap();
+
+        let mut cookie_gen = CookieGenerator::new(&server_pub);
+        let init1 = build_signed_initiation(&peer_priv, &server_pub, 401, &mut cookie_gen, now);
+        device.handle_udp_packet(&init1, client_ep.clone(), now);
+
+        let mut buf = [0u8; 512];
+        let n = client
+            .recv(&mut buf)
+            .expect("expected 164-byte cookie reply");
+        assert_eq!(n, 100 + MESSAGE_COOKIE_REPLY_SIZE);
+        let cookie_msg = MessageCookieReply::from_bytes(&buf[100..n]).unwrap();
+        assert!(cookie_gen.consume_reply(&cookie_msg, now));
+
+        let init2 = build_signed_initiation(&peer_priv, &server_pub, 402, &mut cookie_gen, now);
+        device.handle_udp_packet(&init2, client_ep, now);
+        assert!(device
+            .lookup_peer(&peer_pub)
+            .unwrap()
+            .keypairs()
+            .incoming()
+            .is_some());
+
+        // 2. Extreme valid s1=12, s3=65000 profile allows the first cookie reply
+        //    from a client and bounds subsequent per-IP and global reflected bytes
+        //    under spoofed bursts within GLOBAL_COOKIE_BURST_BYTES.
+        let (sink_bind, _sink_port) = UdpBind::open(0).unwrap();
+        let (rx_sock, rx_port) = UdpBind::open(0).unwrap();
+        let mut big_dev = Device::new(None, Some(sink_bind), Logger::new());
+        let big_priv = PrivateKey::from_bytes([0x47u8; 32]);
+        let big_pub = big_priv.public_key();
+        big_dev.set_private_key(big_priv);
+        {
+            let p = big_dev.params_mut();
+            p.s1 = 12;
+            p.s3 = 65_000;
+            p.random_trailers = false;
+            p.disable_cookies = false;
+        }
+        big_dev.up().unwrap();
+        big_dev.handshake_backlog = QUEUE_HANDSHAKE_SIZE / 8;
+        assert!(big_dev.is_under_load(now));
+        big_dev.handshake_backlog = 0;
+
+        let mut spoofed_msg = vec![0x66u8; MESSAGE_INITIATION_SIZE];
+        spoofed_msg[..4].copy_from_slice(&MESSAGE_INITIATION_TYPE.to_le_bytes());
+        spoofed_msg[4..8].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+        CookieGenerator::new(&big_pub)
+            .add_macs(&mut spoofed_msg, now)
+            .unwrap();
+        let mut spoofed_init = vec![0u8; 12];
+        spoofed_init.extend_from_slice(&spoofed_msg);
+
+        // Send 2 bursts from the same endpoint (127.0.0.1:rx_port): only the first
+        // 65,064-byte cookie reply is sent; the second is dropped by per-IP byte budget.
+        let ep_same = Endpoint::parse(&format!("127.0.0.1:{rx_port}")).unwrap();
+        big_dev.handle_udp_packet(&spoofed_init, ep_same.clone(), now);
+        big_dev.handle_udp_packet(&spoofed_init, ep_same, now);
+
+        let mut received = Vec::new();
+        for _ in 0..5 {
+            let mut batch = crate::conn::RecvBatch::default();
+            if let Ok(cnt) = rx_sock.recv_batch(crate::conn::IpFamily::V4, &mut batch) {
+                for idx in 0..cnt {
+                    if let Some((pkt, _)) = batch.slot(idx) {
+                        received.push(pkt.len());
+                    }
+                }
+            }
+            if !received.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(received, vec![65_000 + MESSAGE_COOKIE_REPLY_SIZE]);
+
+        // Also check global cap across 10 distinct spoofed source IPs at `now`:
+        // 1 already sent (65,064 B), so at most 3 more (4 * 65,064 = 260,256 B <= 256 KiB)
+        // can pass the global 256 KiB burst.
+        let reply_len = 65_000 + MESSAGE_COOKIE_REPLY_SIZE;
+        let mut total_allowed = reply_len;
+        for i in 1u8..=10 {
+            let ep = Endpoint::parse(&format!("198.51.100.{i}:51820")).unwrap();
+            let before = big_dev.cookie_byte_budget().len();
+            big_dev.handle_udp_packet(&spoofed_init, ep, now);
+            if big_dev.cookie_byte_budget().len() > before {
+                total_allowed += reply_len;
+            }
+        }
+        assert!(total_allowed as u64 <= GLOBAL_COOKIE_BURST_BYTES);
+        assert_eq!(big_dev.cookie_byte_budget().len(), 4);
     }
 
     #[test]

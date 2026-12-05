@@ -387,8 +387,9 @@ fn build_bytes(value: &str) -> Result<Box<dyn Obf>, String> {
 }
 
 /// The largest length a `<r>`/`<rc>`/`<rd>`/`<dz>` tag, or a whole chain, may
-/// produce: an I-packet is one datagram, and no UDP payload is larger.
-pub const MAX_OBF_LEN: usize = 65535;
+/// produce: an I-packet is one datagram, and no IPv4 UDP payload is larger
+/// (`65535 - 20 - 8 = 65507`).
+pub const MAX_OBF_LEN: usize = 65507;
 
 /// A tag's length argument: Go's `strconv.Atoi` grammar, then bounded to
 /// `0..=MAX_OBF_LEN` (R2, a deliberate deviation). Go stops at `Atoi`, so a
@@ -934,7 +935,7 @@ mod tests {
             "<rd -1>",
             "<dz -1>",
             "<r -5><r 10>",
-            "<r 65536>",
+            "<r 65508>",
             "<rc 1000000000>",
             "<rd 9223372036854775807>",
             "<dz -9223372036854775808>",
@@ -944,7 +945,7 @@ mod tests {
         }
 
         // The chain as a whole is bounded too.
-        for spec in ["<r 65535><t>", "<r 40000><rd 40000>", "<b 0x00><dz 65535>"] {
+        for spec in ["<r 65507><t>", "<r 40000><rd 40000>", "<b 0x00><dz 65507>"] {
             assert!(ObfChain::parse(spec).is_err(), "{spec} should be rejected");
         }
 
@@ -953,9 +954,9 @@ mod tests {
             ("<r 0>", 0),
             ("<r +5>", 5),
             ("<dz 4>", 4),
-            ("<r 65535>", 65535),
-            ("<r 65531><t>", 65535),
-            ("<b 0x0102><rc 65533>", 65535),
+            ("<r 65507>", 65507),
+            ("<r 65503><t>", 65507),
+            ("<b 0x0102><rc 65505>", 65507),
         ] {
             assert_eq!(chain(spec).obfuscated_len(0), len, "{spec}");
         }
