@@ -592,23 +592,34 @@ mod tests {
         device.bind.as_ref().unwrap().port()
     }
 
+    fn config_peer_prefix(
+        device: &mut Device,
+        peer_private: &PrivateKey,
+        endpoint: Endpoint,
+        allowed_prefix: IpPrefix,
+    ) -> PublicKey {
+        let peer_public = peer_private.public_key();
+        device.new_peer(peer_public).unwrap();
+        device.add_allowed_ip(&peer_public, allowed_prefix);
+        device
+            .lookup_peer(&peer_public)
+            .unwrap()
+            .set_endpoint(endpoint);
+        peer_public
+    }
+
     fn config_peer(
         device: &mut Device,
         peer_private: &PrivateKey,
         endpoint: Endpoint,
         allowed_ip: &str,
     ) -> PublicKey {
-        let peer_public = peer_private.public_key();
-        device.new_peer(peer_public).unwrap();
-        device.add_allowed_ip(
-            &peer_public,
+        config_peer_prefix(
+            device,
+            peer_private,
+            endpoint,
             IpPrefix::from_addr(allowed_ip.parse().unwrap(), 32),
-        );
-        device
-            .lookup_peer(&peer_public)
-            .unwrap()
-            .set_endpoint(endpoint);
-        peer_public
+        )
     }
 
     fn data_packet(src: [u8; 4], dst: [u8; 4], length: usize) -> Vec<u8> {
@@ -618,6 +629,18 @@ mod tests {
         packet[9] = 17;
         packet[12..16].copy_from_slice(&src);
         packet[16..20].copy_from_slice(&dst);
+        packet
+    }
+
+    fn data_packet_v6(src: std::net::Ipv6Addr, dst: std::net::Ipv6Addr, payload: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0u8; 40 + payload.len()];
+        packet[0] = 0x60;
+        packet[4..6].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+        packet[6] = 17;
+        packet[7] = 64;
+        packet[8..24].copy_from_slice(&src.octets());
+        packet[24..40].copy_from_slice(&dst.octets());
+        packet[40..].copy_from_slice(payload);
         packet
     }
 
@@ -777,6 +800,126 @@ mod tests {
         );
         assert_eq!(b.lookup_peer(&a_public).unwrap().udp_window(), 1024);
         assert_eq!(b.tun_writes.len(), writes_before + 1);
+    }
+
+    #[test]
+    fn in_process_ipv6_handshake_and_transport() {
+        use std::net::Ipv6Addr;
+
+        let a_private = PrivateKey::from_bytes([11u8; 32]);
+        let b_private = PrivateKey::from_bytes([22u8; 32]);
+        let a_public = a_private.public_key();
+        let b_public = b_private.public_key();
+
+        let mut a = loopback_device(a_private);
+        let mut b = loopback_device(b_private);
+        let a_port = bind_port(&a);
+        let b_port = bind_port(&b);
+
+        let src_a: Ipv6Addr = "fd00::1".parse().unwrap();
+        let dst_b: Ipv6Addr = "fd00::2".parse().unwrap();
+        let spoofed_src: Ipv6Addr = "fd00::99".parse().unwrap();
+
+        config_peer_prefix(
+            &mut a,
+            &b_private,
+            Endpoint::parse(&format!("127.0.0.1:{b_port}")).unwrap(),
+            IpPrefix::from_addr(dst_b.into(), 128),
+        );
+        config_peer_prefix(
+            &mut b,
+            &a_private,
+            Endpoint::parse(&format!("127.0.0.1:{a_port}")).unwrap(),
+            IpPrefix::from_addr(src_a.into(), 128),
+        );
+
+        a.up().unwrap();
+        b.up().unwrap();
+
+        a.send_handshake_initiation(&b_public, false);
+        assert!(
+            wait_until(
+                || {
+                    b.recv_from_bind(IpFamily::V4);
+                    b.lookup_peer(&a_public)
+                        .unwrap()
+                        .keypairs()
+                        .incoming()
+                        .is_some()
+                },
+                Duration::from_secs(2)
+            ),
+            "B did not derive the incoming keypair"
+        );
+        assert!(
+            wait_until(
+                || {
+                    a.recv_from_bind(IpFamily::V4);
+                    a.lookup_peer(&b_public)
+                        .unwrap()
+                        .keypairs()
+                        .current()
+                        .is_some()
+                },
+                Duration::from_secs(2)
+            ),
+            "A did not derive the current keypair"
+        );
+        assert!(
+            wait_until(
+                || {
+                    b.recv_from_bind(IpFamily::V4);
+                    b.lookup_peer(&a_public)
+                        .unwrap()
+                        .keypairs()
+                        .current()
+                        .is_some()
+                },
+                Duration::from_secs(2)
+            ),
+            "B did not promote the incoming keypair"
+        );
+
+        // Allowed inner IPv6 packet round-trip from A (`fd00::1`) to B (`fd00::2`).
+        let payload = b"ipv6-tunnel-round-trip-payload";
+        let pkt = data_packet_v6(src_a, dst_b, payload);
+        let before = b.lookup_peer(&a_public).unwrap().rx_bytes();
+        a.handle_tun_packet(&pkt);
+        assert!(
+            wait_until(
+                || {
+                    b.recv_from_bind(IpFamily::V4);
+                    b.lookup_peer(&a_public).unwrap().rx_bytes() > before
+                },
+                Duration::from_secs(2)
+            ),
+            "B did not receive the IPv6 transport packet"
+        );
+        assert_eq!(b.tun_writes.len(), 1);
+        assert_eq!(b.tun_writes[0], pkt);
+        assert_eq!(&b.tun_writes[0][40..], payload);
+
+        // Disallowed inner IPv6 source (`fd00::99` outside `fd00::1/128`) must
+        // decrypt at B (rx_bytes grows) and be dropped before writing to TUN.
+        let writes_before = b.tun_writes.len();
+        let rx_before = b.lookup_peer(&a_public).unwrap().rx_bytes();
+        let bad_pkt = data_packet_v6(spoofed_src, dst_b, b"disallowed-ipv6-source");
+        a.handle_tun_packet(&bad_pkt);
+        assert!(
+            wait_until(
+                || {
+                    b.recv_from_bind(IpFamily::V4);
+                    b.lookup_peer(&a_public).unwrap().rx_bytes() > rx_before
+                },
+                Duration::from_secs(2)
+            ),
+            "B did not process the disallowed-source IPv6 packet"
+        );
+        assert_eq!(
+            b.tun_writes.len(),
+            writes_before,
+            "disallowed IPv6 source must not be written to the TUN"
+        );
     }
 
     /// Replies leave from the address a peer wrote to. B knows A as

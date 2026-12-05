@@ -710,8 +710,20 @@ fn non_default_awg_full_roundtrip_with_hp_trailers_and_multitag_i1() {
             .is_none(),
         "under-load dev_b must still reject MAC2-less initiation from A"
     );
-    std::thread::sleep(Duration::from_millis(2));
-    dev_a.recv_from_bind(IpFamily::V4);
+    let cookie_deadline = Instant::now() + Duration::from_secs(2);
+    while !dev_a
+        .lookup_peer(&b_pub)
+        .unwrap()
+        .cookie_generator()
+        .has_cookie()
+    {
+        assert!(
+            Instant::now() < cookie_deadline,
+            "A did not consume cookie reply from B"
+        );
+        dev_a.recv_from_bind(IpFamily::V4);
+        std::thread::sleep(Duration::from_millis(1));
+    }
 
     // 3. Rewind A's rekey-min-timeout stamp and retry initiation to spy so we
     //    verify the retry carries a non-zero MAC2 derived from the cookie reply.

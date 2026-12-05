@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 #
-# Host-netns soak + behaviour harness for the Rust `amnezia-rs` against the Go
-# `ref-amneziawg` server (T4.2).
+# Host-netns soak + behaviour harness for Rust `amnezia-rs` against Go
+# `ref-amneziawg` (T4.2).
 #
 # For real client/server deployments, see `docs/docker.md` and
 # `docs/mikrotik-routeros.md`. This harness exercises the same protocol paths
-# end to end on the loopback host using the Go reference daemon as the server.
+# end to end on the loopback host with `amnezia-rs` in either the initiator
+# (default: Go server + Rust client) or responder (Rust server + Go client) role.
 #
 # Scenarios (default: all — fast ones first, then the 10-minute soak):
 #
@@ -30,6 +31,8 @@
 #
 # Env:
 #   AWG_E2E_BIN / AWG_E2E_REF / AWG_E2E_WG   override artifact paths
+#   SOAK_ROLE          initiator (default: Go server + Rust client) or
+#                      responder (Rust server + Go client)
 #   SOAK_SECS          soak duration in seconds         (default 600)
 #   REKEY_SECS         rekey observation window          (default 90)
 #   IDLE_SECS          keepalive idle window             (default 120)
@@ -43,6 +46,7 @@
 #   SOAK_EVIDENCE_DIR  raw evidence directory
 #
 set -uo pipefail
+export LC_ALL=C
 
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 ROOT="$(cd "$(dirname "$SELF")/../.." && pwd)"
@@ -52,6 +56,12 @@ SCENARIO="${1:-all}"
 case "$SCENARIO" in
     keepalive|rekey|rebind|soak|all) ;;
     *) echo "usage: bash tests/e2e/soak.sh [keepalive|rekey|rebind|soak|all]" >&2; exit 2 ;;
+esac
+
+SOAK_ROLE="${SOAK_ROLE:-initiator}"
+case "$SOAK_ROLE" in
+    initiator|responder) ;;
+    *) echo "error: invalid SOAK_ROLE=$SOAK_ROLE (expected initiator or responder)" >&2; exit 2 ;;
 esac
 
 # ---------------------------------------------------------------------------
@@ -87,6 +97,7 @@ if [ "${AWG_SOAK_INNER:-0}" != "1" ]; then
     ENVV=(
         AWG_SOAK_INNER=1 AWG_E2E_BIN="$BIN" AWG_E2E_REF="$REF" AWG_E2E_WG="$WG"
         AWG_E2E_ROOT="$ROOT" AWG_E2E_FIXDIR="$FIXDIR"
+        SOAK_ROLE="$SOAK_ROLE"
         SOAK_SECS="${SOAK_SECS:-600}" REKEY_SECS="${REKEY_SECS:-90}"
         IDLE_SECS="${IDLE_SECS:-120}" KEEPALIVE_SECS="${KEEPALIVE_SECS:-20}"
         REBIND_WINDOW="${REBIND_WINDOW:-60}" IPERF_INTERVAL="${IPERF_INTERVAL:-60}"
@@ -109,6 +120,14 @@ fi
 # Inner stage: (mapped) root inside fresh user/mount/net/pid namespaces.
 # ---------------------------------------------------------------------------
 BIN="${AWG_E2E_BIN:?}"; REF="${AWG_E2E_REF:?}"; WG="${AWG_E2E_WG:?}"
+SOAK_ROLE="${SOAK_ROLE:-initiator}"
+if [ "$SOAK_ROLE" = "responder" ]; then
+    SRV_BIN="$BIN"; SRV_NAME="Rust server"
+    CLI_BIN="$REF"; CLI_NAME="Go client"
+else
+    SRV_BIN="$REF"; SRV_NAME="Go server"
+    CLI_BIN="$BIN"; CLI_NAME="Rust client"
+fi
 SOAK_SECS="${SOAK_SECS:-600}"; REKEY_SECS="${REKEY_SECS:-90}"
 IDLE_SECS="${IDLE_SECS:-120}"; KEEPALIVE_SECS="${KEEPALIVE_SECS:-20}"
 REBIND_WINDOW="${REBIND_WINDOW:-60}"; IPERF_INTERVAL="${IPERF_INTERVAL:-60}"
@@ -239,15 +258,15 @@ setup_cell() {
     return 1
 }
 
-start_server() { # starts the Go ref in NS_A -> SERVER_PID
-    ip netns exec "$NS_A" env LOG_LEVEL=verbose "$REF" -f awgsrv >>"$LOG_A" 2>&1 &
+start_server() { # starts the server daemon in NS_A -> SERVER_PID
+    ip netns exec "$NS_A" env LOG_LEVEL=verbose "$SRV_BIN" -f awgsrv >>"$LOG_A" 2>&1 &
     SERVER_PID=$!
     PIDS+=("$SERVER_PID")
     wait_sock awgsrv && wait_link "$NS_A" awgsrv
 }
 
-start_client() { # starts the Rust client in NS_B -> CLIENT_PID
-    ip netns exec "$NS_B" env LOG_LEVEL=verbose "$BIN" -f awgcli >>"$LOG_B" 2>&1 &
+start_client() { # starts the client daemon in NS_B -> CLIENT_PID
+    ip netns exec "$NS_B" env LOG_LEVEL=verbose "$CLI_BIN" -f awgcli >>"$LOG_B" 2>&1 &
     CLIENT_PID=$!
     PIDS+=("$CLIENT_PID")
     wait_sock awgcli && wait_link "$NS_B" awgcli
@@ -313,8 +332,8 @@ up_tun() {
 bring_up() { # server_ka client_ka
     local server_ka="$1" client_ka="$2" i a b
     : >"$LOG_A"; : >"$LOG_B"
-    start_server || { bad "Go ref server did not start"; return 1; }
-    start_client || { bad "Rust client did not start"; return 1; }
+    start_server || { bad "$SRV_NAME did not start"; return 1; }
+    start_client || { bad "$CLI_NAME did not start"; return 1; }
     up_tun
     local srv_priv_b64 cli_priv_b64 srv_pub_b64 cli_pub_b64
     srv_priv_b64="$(newkey)"; srv_pub_b64="$(pub_of "$srv_priv_b64")"
@@ -352,7 +371,17 @@ warmup_ping() {
 
 ping_zero_loss() { # stdin -> returns 0 iff ping transmitted >=1 and received == transmitted with 0% loss
     awk '/packets transmitted/ && /received/ && /0(\.0+)?% packet loss/ {
-        tx = $1 + 0; rx = $4 + 0
+        tx = 0; rx = -1
+        if (match($0, /[0-9]+ packets transmitted/)) {
+            s = substr($0, RSTART, RLENGTH)
+            sub(/ packets transmitted$/, "", s)
+            tx = s + 0
+        }
+        if (match($0, /[0-9]+ (packets )?received/)) {
+            s = substr($0, RSTART, RLENGTH)
+            sub(/ (packets )?received$/, "", s)
+            rx = s + 0
+        }
         if (tx > 0 && rx == tx) ok = 1
     } END { exit !ok }'
 }
@@ -651,9 +680,9 @@ run_scenario() { # name
     return "$rc"
 }
 
-info "T4.2 soak harness"
-info "Rust client : $BIN"
-info "Go server   : $REF"
+info "T4.2 soak harness (role=$SOAK_ROLE)"
+info "$SRV_NAME : $SRV_BIN"
+info "$CLI_NAME : $CLI_BIN"
 info "keytool     : $WG"
 info "evidence    : $EVIDENCE_DIR"
 info "isolation   : unshare -Urmnp (user+mount+net+pid), tmpfs on /run"

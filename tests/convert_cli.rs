@@ -84,6 +84,58 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+fn expected_awg_client_uapi() -> String {
+    // Deterministic synthetic fixture keys from tests/fixtures/amnezia_awg_client.json
+    // (documented in tests/fixtures/README.md).
+    let priv_hex: String = [
+        0xa0u8, 0xb1, 0xc2, 0xd3, 0xe4, 0xf5, 0x06, 0x17, 0x28, 0x39, 0x4a, 0x5b, 0x6c, 0x7d, 0x8e,
+        0x9f, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+        0xee, 0x5f,
+    ]
+    .iter()
+    .map(|b| format!("{b:02x}"))
+    .collect();
+    let hpk_hex: String = (0u8..16)
+        .cycle()
+        .take(32)
+        .map(|n| format!("{n:x}{n:x}"))
+        .collect();
+    let server_pub_hex = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
+    let psk_hex = "22".repeat(32);
+    format!(
+        "mtu=1280\n\
+private_key={priv_hex}\n\
+jc=5\n\
+jmin=500\n\
+jmax=1000\n\
+s1=15\n\
+s2=18\n\
+s3=20\n\
+s4=25\n\
+h1=123456-123500\n\
+h2=67543-67550\n\
+h3=123123-123200\n\
+h4=32345-32350\n\
+i1=<b 0xf6ab3267fa>\n\
+i2=<r 10>\n\
+header_protection_key={hpk_hex}\n\
+content_padding_addition=10-20\n\
+rekey_after_time=100-200\n\
+rekey_timeout=5-10\n\
+reject_after_time=180-200\n\
+keepalive_timeout=10-15\n\
+max_handshake_attempts=18\n\
+random_trailers=true\n\
+disable_cookies=true\n\
+public_key={server_pub_hex}\n\
+preshared_key={psk_hex}\n\
+endpoint=192.0.2.1:51820\n\
+persistent_keepalive_interval=25\n\
+allowed_ip=0.0.0.0/0\n\
+allowed_ip=::/0\n"
+    )
+}
+
 #[test]
 fn writes_the_profile_and_the_addresses_with_mode_0600() {
     let dir = scratch("files");
@@ -102,9 +154,10 @@ fn writes_the_profile_and_the_addresses_with_mode_0600() {
         None,
     );
     assert!(output.status.success(), "{}", stderr(&output));
-    assert!(std::fs::read_to_string(&out)
-        .unwrap()
-        .starts_with("mtu=1280\nprivate_key="));
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        expected_awg_client_uapi()
+    );
     assert_eq!(std::fs::read_to_string(&addr).unwrap(), "10.8.1.2/32\n");
     assert_eq!((mode(&out), mode(&addr)), (0o600, 0o600));
     assert_eq!(stderr(&output), "note: input: Amnezia JSON export\n");
@@ -127,10 +180,9 @@ fn no_mtu_leaves_the_line_out_and_says_so() {
     );
     assert!(output.status.success(), "{}", stderr(&output));
     let text = std::fs::read_to_string(&out).unwrap();
-    assert!(
-        text.starts_with("private_key=") && !text.contains("mtu="),
-        "{text}"
-    );
+    let expected = expected_awg_client_uapi();
+    let expected = expected.strip_prefix("mtu=1280\n").unwrap();
+    assert_eq!(text, expected);
     assert_eq!(
         stderr(&output),
         "note: input: Amnezia JSON export\nnote: mtu 1280 from the profile left out\n"
@@ -143,7 +195,10 @@ fn reads_standard_input_for_a_dash() {
     let text = std::fs::read_to_string(fixture("amnezia_awg_client.json")).unwrap();
     let output = run(&["-"], Some(&text));
     assert!(output.status.success(), "{}", stderr(&output));
-    assert!(String::from_utf8_lossy(&output.stdout).starts_with("mtu=1280\nprivate_key="));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        expected_awg_client_uapi()
+    );
 }
 
 #[test]

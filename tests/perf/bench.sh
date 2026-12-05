@@ -14,6 +14,8 @@
 # Matrix (server is peer A / responder, client is peer B / initiator):
 #   rust-go-pure   server=Go   client=Rust   no AWG params
 #   rust-go-awg    server=Go   client=Rust   full AWG set (awg-config.{a,b})
+#   go-rust-awg    server=Rust client=Go     full AWG set (awg-config.{a,b})
+#   rust-rust-awg  server=Rust client=Rust   full AWG set (awg-config.{a,b})
 #   go-go-pure     server=Go   client=Go     no AWG params   (reference)
 #   go-go-awg      server=Go   client=Go     full AWG set
 #
@@ -29,11 +31,13 @@
 #   AWG_PERF_RUNS=3                             runs per (config,proto,dir)
 #   AWG_PERF_UDP_BW=1G                          UDP offered rate
 #   AWG_PERF_TCP_STREAMS=1                      TCP parallel streams
-#   AWG_PERF_CONFIGS="rust-go-pure rust-go-awg go-go-pure go-go-awg"
-#                     also: rust-rust-awg, go-rust-awg, rust-rust-pure, go-rust-pure (cell = client-server)
+#   WG_MTU=1420                                 TUN MTU for both peers (default 1420)
+#   AWG_PERF_CONFIGS="rust-go-pure rust-go-awg go-rust-awg rust-rust-awg go-go-pure go-go-awg"
+#                     also: rust-rust-pure, go-rust-pure (cell = client-server)
 #   AWG_PERF_OUT=${TMPDIR:-/tmp}/amnezia-rs-perf-<ts>  raw logs + results.tsv
 #
 set -uo pipefail
+export LC_ALL=C
 
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 ROOT="$(cd "$(dirname "$SELF")/../.." && pwd)"
@@ -78,8 +82,8 @@ if [ "${AWG_PERF_INNER:-0}" != "1" ]; then
         AWG_PERF_RUNS="${AWG_PERF_RUNS:-3}"
         AWG_PERF_UDP_BW="${AWG_PERF_UDP_BW:-1G}"
         AWG_PERF_TCP_STREAMS="${AWG_PERF_TCP_STREAMS:-1}"
-        AWG_PERF_CONFIGS="${AWG_PERF_CONFIGS:-rust-go-pure rust-go-awg go-go-pure go-go-awg}"
-        ${WG_MTU:+WG_MTU="$WG_MTU"}
+        AWG_PERF_CONFIGS="${AWG_PERF_CONFIGS:-rust-go-pure rust-go-awg go-rust-awg rust-rust-awg go-go-pure go-go-awg}"
+        WG_MTU="${WG_MTU:-1420}"
     )
 
     if unshare -Urmnp --fork --mount-proc --map-root-user true >/dev/null 2>&1; then
@@ -101,7 +105,9 @@ DURATION="${AWG_PERF_DURATION:-10}"
 RUNS="${AWG_PERF_RUNS:-3}"
 UDP_BW="${AWG_PERF_UDP_BW:-1G}"
 TCP_STREAMS="${AWG_PERF_TCP_STREAMS:-1}"
-CONFIGS="${AWG_PERF_CONFIGS:-rust-go-pure rust-go-awg go-go-pure go-go-awg}"
+CONFIGS="${AWG_PERF_CONFIGS:-rust-go-pure rust-go-awg go-rust-awg rust-rust-awg go-go-pure go-go-awg}"
+WG_MTU="${WG_MTU:-1420}"
+export WG_MTU
 HZ="$(getconf CLK_TCK 2>/dev/null || echo 100)"
 
 NS_A="awgperf-a"          # peer A (responder / "server")
@@ -296,16 +302,22 @@ end = d.get("end")
 if not isinstance(end, dict):
     print("ERR 0 0 0"); sys.exit(0)
 r = end.get("sum_received")
+if not isinstance(r, dict) or not r:
+    r = end.get("sum")
 if not isinstance(r, dict):
     print("ERR 0 0 0"); sys.exit(0)
 bps = r.get("bits_per_second")
-if not is_num(bps) or bps < 0:
+if not is_num(bps) or bps <= 0:
     print("ERR 0 0 0"); sys.exit(0)
 if proto == "tcp":
     print("OK %.2f 0 0" % (bps / 1e6))
 else:
     # For UDP, sum_sent is the offered rate; sum_received is what actually
-    # arrived at the far TUN, which is the comparable throughput number.
+    # arrived at the far TUN, which is the comparable throughput number
+    # (falling back to end["sum"] when sum_received is absent).
+    packets = r.get("packets")
+    if isinstance(packets, bool) or not isinstance(packets, int) or packets <= 0:
+        print("ERR 0 0 0"); sys.exit(0)
     lost_pct = r.get("lost_percent", 100.0)
     jitter = r.get("jitter_ms", 0.0)
     if not is_num(lost_pct) or lost_pct < 0 or not is_num(jitter) or jitter < 0:
@@ -398,9 +410,9 @@ run_config() { # slug srv_impl cli_impl cfg_srv cfg_cli cfg_label
     fi
 
     ip netns exec "$NS_A" ip addr add "$WG_A/24" dev awgsrv
-    ip netns exec "$NS_A" ip link set awgsrv up
+    ip netns exec "$NS_A" ip link set awgsrv mtu "$WG_MTU" up
     ip netns exec "$NS_B" ip addr add "$WG_B/24" dev awgcli
-    ip netns exec "$NS_B" ip link set awgcli up
+    ip netns exec "$NS_B" ip link set awgcli mtu "$WG_MTU" up
 
     A_PRIV="$(newkey)"; A_PUB="$(pub_of "$A_PRIV")"
     B_PRIV="$(newkey)"; B_PUB="$(pub_of "$B_PRIV")"
@@ -494,7 +506,7 @@ info "Rust     : $BIN"
 info "Go ref   : $REF"
 info "keytool  : $WG"
 info "iperf3   : $($IPERF3 --version 2>&1 | head -1)"
-info "duration : ${DURATION}s/proto/dir, runs=$RUNS, UDP offered $UDP_BW, TCP streams $TCP_STREAMS"
+info "duration : ${DURATION}s/proto/dir, runs=$RUNS, UDP offered $UDP_BW, TCP streams $TCP_STREAMS, TUN MTU $WG_MTU"
 info "output   : $OUTDIR"
 
 for slug in $CONFIGS; do

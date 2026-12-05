@@ -2329,6 +2329,63 @@ mod tests {
     }
 
     #[test]
+    fn ip_src_and_len_parses_valid_ipv6() {
+        let src = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+        let dst = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+        let payload_len = 24usize;
+        let mut pkt = vec![0u8; IPV6_HEADER_LEN + payload_len];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&(payload_len as u16).to_be_bytes());
+        pkt[6] = 17;
+        pkt[7] = 64;
+        pkt[8..24].copy_from_slice(&src.octets());
+        pkt[24..40].copy_from_slice(&dst.octets());
+        assert_eq!(
+            ip_src_and_len(&pkt),
+            Some((IpAddr::V6(src), IPV6_HEADER_LEN + payload_len))
+        );
+
+        // Trailing transport padding beyond 40 + payload_len still reports the IP length.
+        pkt.extend_from_slice(&[0u8; 16]);
+        assert_eq!(
+            ip_src_and_len(&pkt),
+            Some((IpAddr::V6(src), IPV6_HEADER_LEN + payload_len))
+        );
+    }
+
+    #[test]
+    fn ip_src_and_len_rejects_truncated_ipv6() {
+        let mut truncated = vec![0u8; IPV6_HEADER_LEN - 1];
+        truncated[0] = 0x60;
+        assert_eq!(ip_src_and_len(&truncated), None);
+        assert_eq!(ip_src_and_len(&[0x60]), None);
+    }
+
+    #[test]
+    fn ip_src_and_len_rejects_ipv6_payload_overflow() {
+        let mut pkt = vec![0u8; IPV6_HEADER_LEN];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&1u16.to_be_bytes());
+        assert_eq!(ip_src_and_len(&pkt), None);
+
+        let mut pkt_with_room = vec![0u8; IPV6_HEADER_LEN + 10];
+        pkt_with_room[0] = 0x60;
+        pkt_with_room[4..6].copy_from_slice(&11u16.to_be_bytes());
+        assert_eq!(ip_src_and_len(&pkt_with_room), None);
+    }
+
+    #[test]
+    fn ip_src_and_len_rejects_unknown_ip_version() {
+        assert_eq!(ip_src_and_len(&[]), None);
+        let mut v5 = vec![0u8; IPV6_HEADER_LEN];
+        v5[0] = 0x50;
+        assert_eq!(ip_src_and_len(&v5), None);
+        let mut v0 = vec![0u8; IPV6_HEADER_LEN];
+        v0[0] = 0x05;
+        assert_eq!(ip_src_and_len(&v0), None);
+    }
+
+    #[test]
     fn determine_standard_plain_wireguard() {
         let params = AwgParams::default();
         for (msg_size, msg_type, ty) in [
