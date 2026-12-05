@@ -12,12 +12,15 @@ use std::fmt;
 pub enum IndexTableError {
     /// The operating system random source could not be read.
     Randomness,
+    /// Too many consecutive draws collided with existing entries or `0`.
+    TableFull,
 }
 
 impl fmt::Display for IndexTableError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             IndexTableError::Randomness => f.write_str("failed to gather randomness"),
+            IndexTableError::TableFull => f.write_str("index table exhausted"),
         }
     }
 }
@@ -62,6 +65,9 @@ impl<T> IndexTable<T> {
     /// datagrams in that case.
     pub const MAX_AVOID_DRAWS: usize = 64;
 
+    /// Maximum total random draws before giving up on finding an unused index.
+    pub const MAX_TOTAL_DRAWS: usize = 1024;
+
     /// Inserts `entry` under a freshly generated, unused random index and
     /// returns that index (`NewIndexForHandshake`).
     ///
@@ -94,7 +100,7 @@ impl<T> IndexTable<T> {
         mut next_rand: impl FnMut() -> Result<u32, IndexTableError>,
         avoid: impl Fn(u32) -> bool,
     ) -> Result<u32, IndexTableError> {
-        for draws in 0usize.. {
+        for draws in 0..Self::MAX_TOTAL_DRAWS {
             let index = next_rand()?;
             if index == 0 {
                 continue;
@@ -108,7 +114,7 @@ impl<T> IndexTable<T> {
                 return Ok(index);
             }
         }
-        unreachable!()
+        Err(IndexTableError::TableFull)
     }
 
     /// Looks up the entry stored under `index`, if any (`Lookup`).
@@ -253,5 +259,43 @@ mod tests {
             .unwrap();
         assert_eq!(calls, IndexTable::<u32>::MAX_AVOID_DRAWS + 1);
         assert_eq!(index, (IndexTable::<u32>::MAX_AVOID_DRAWS + 1) as u32);
+    }
+
+    #[test]
+    fn new_index_for_handshake_returns_table_full_on_bounded_collisions() {
+        let mut table = IndexTable::new();
+        let occupied = table
+            .new_index_for_handshake_with(1u32, || Ok(42), |_| false)
+            .unwrap();
+        assert_eq!(occupied, 42);
+
+        let mut collision_draws = 0usize;
+        let err = table
+            .new_index_for_handshake_with(
+                2u32,
+                || {
+                    collision_draws += 1;
+                    Ok(42)
+                },
+                |_| false,
+            )
+            .unwrap_err();
+        assert_eq!(err, IndexTableError::TableFull);
+        assert_eq!(err.to_string(), "index table exhausted");
+        assert_eq!(collision_draws, IndexTable::<u32>::MAX_TOTAL_DRAWS);
+
+        let mut zero_draws = 0usize;
+        let err = table
+            .new_index_for_handshake_with(
+                3u32,
+                || {
+                    zero_draws += 1;
+                    Ok(0)
+                },
+                |_| false,
+            )
+            .unwrap_err();
+        assert_eq!(err, IndexTableError::TableFull);
+        assert_eq!(zero_draws, IndexTable::<u32>::MAX_TOTAL_DRAWS);
     }
 }

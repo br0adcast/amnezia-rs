@@ -749,9 +749,15 @@ check_lacks "case-insensitive + dummy peer: drops case-insensitive removed peer"
 check_lacks "case-insensitive + dummy peer: drops self-key dummy 0.0.0.0/0" "0.0.0.0/0" "$FLOW_DIR/routes.case_dummy"
 
 printf 'private_key=x\r\npublic_key=y\r\nallowed_ip=192.0.2.0/24\r\n' > "$FLOW_DIR/crlf.conf"
-start crlf_uapi AWG_CONF="$FLOW_DIR/crlf.conf"
-check_has "CRLF raw UAPI: FATAL" "FATAL:" "$FLOW_DIR/crlf_uapi"
-check_has "CRLF raw UAPI: exit code" "rc=1" "$FLOW_DIR/crlf_uapi"
+: > "$FLOW_DIR/routes.crlf"
+start crlf_uapi AWG_CONF="$FLOW_DIR/crlf.conf" FLOW_ROUTES="$FLOW_DIR/routes.crlf"
+check_has "CRLF raw UAPI: exit code" "rc=0" "$FLOW_DIR/crlf_uapi"
+check_has "CRLF raw UAPI: installs route" "route replace 192.0.2.0/24 dev awgflow0" "$FLOW_DIR/routes.crlf"
+
+printf 'private_key=x\rfoo\npublic_key=y\nallowed_ip=192.0.2.0/24\n' > "$FLOW_DIR/bare_cr.conf"
+start bare_cr_uapi AWG_CONF="$FLOW_DIR/bare_cr.conf"
+check_has "bare CR raw UAPI: FATAL" "FATAL:" "$FLOW_DIR/bare_cr_uapi"
+check_has "bare CR raw UAPI: exit code" "rc=1" "$FLOW_DIR/bare_cr_uapi"
 
 flow_v4=1
 flow_v6=1

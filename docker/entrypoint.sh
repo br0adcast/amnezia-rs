@@ -7,7 +7,7 @@
 #      after conversion), a single file in /config (raw UAPI used directly, or
 #      .conf/JSON/vpn:// converted with umask 077 into /dev/shm), or a baked
 #      /etc/amneziawg/<iface>.conf.
-#   3. Analyzes the UAPI config (CRLF check, trailing-content check, active
+#   3. Analyzes the UAPI config (bare CR check, trailing-content check, active
 #      peer allowed_ip & endpoint state with case-insensitive public_key= and
 #      self-key dummy-peer filtering, split-default & endpoint-overlap
 #      detection), computes/validates the tunnel MTU (select_mtu), and exports
@@ -261,24 +261,24 @@ parse_mtu() {
 
 # Prints the first `mtu=` line of `$1` below its first line (refused by daemon).
 late_mtu_line() {
-    sed -n '2,${/^mtu=/p;}' "$1" | head -n 1
+    awk 'NR >= 2 { sub(/\r$/, ""); if (/^mtu=/) { print; exit } }' "$1"
 }
 
 # Prints lines of `$1` up to (not including) the first blank line, matching
 # Device::ipc_set_operation's UAPI blank-line terminator.
 uapi_active_lines() {
-    awk '/^$/ { exit } { print }' "$1"
+    awk '{ sub(/\r$/, ""); if (/^$/) exit; print }' "$1"
 }
 
-# Prints the 1-based line number of the first line containing CR (`\r`) in `$1`.
+# Prints the 1-based line number of the first line containing bare mid-line CR (`\r`) in `$1`.
 uapi_cr_line() {
-    awk 'index($0, "\r") > 0 { print NR; exit }' "$1"
+    awk '{ sub(/\r$/, ""); if (index($0, "\r") > 0) { print NR; exit } }' "$1"
 }
 
 # Prints the 1-based line number of the first non-empty line after a blank line
 # in `$1`, if any (never prints raw line text so secrets cannot leak into logs).
 uapi_trailing_content() {
-    awk 'seen && length($0) > 0 { print NR; exit } /^$/ { seen = 1 }' "$1"
+    awk '{ sub(/\r$/, ""); if (seen && length($0) > 0) { print NR; exit } if (/^$/) seen = 1 }' "$1"
 }
 
 # Analyzes the active UAPI block (before the first blank line) in a single
@@ -770,6 +770,7 @@ uapi_analyze() {
         BEGIN {
             s1 = "0"; s2 = "0"; s3 = "0"; s4 = "0"; pad = "0"; rt = "false"
         }
+        { sub(/\r$/, "") }
         /^$/ { exit }
         /^private_key=/ {
             if (!seen_peer) {
@@ -1458,7 +1459,7 @@ set +f
 
 cr_line_num=$(uapi_cr_line "$CONF")
 if [ -n "$cr_line_num" ]; then
-    log "FATAL: $CONF contains CR (CRLF line endings at line $cr_line_num); raw UAPI requires Unix LF line endings"
+    log "FATAL: $CONF contains bare CR at line $cr_line_num; only LF or CRLF line endings are supported"
     exit 1
 fi
 
@@ -1689,7 +1690,7 @@ else
 fi
 
 env_mtu="${WG_MTU:-}"
-profile_line=$(sed -n '1{/^mtu=/p;}' "$CONF")
+profile_line=$(awk 'NR == 1 { sub(/\r$/, ""); if (/^mtu=/) print; exit }' "$CONF")
 late_line=$(late_mtu_line "$CONF")
 if [ -n "$late_line" ]; then
     log "FATAL: $late_line is not the first line of $CONF; the daemon takes a"

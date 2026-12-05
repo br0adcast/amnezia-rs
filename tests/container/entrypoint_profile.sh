@@ -268,8 +268,8 @@ check "badkey_clean: no leftover .conf" no "$([ -e "$T/run/awgflow0.conf" ] && e
 check "badkey_clean: no leftover .addr" no "$([ -e "$T/run/awgflow0.addr" ] && echo yes || echo no)"
 check "badkey_clean: no leftover convert.*.log" "" "$(ls "$T/run"/convert*.log 2>/dev/null || true)"
 
-# P2 #41: Raw UAPI in /config clears ADDR_FILE so no stale/baked .addr is inherited,
-# and CRLF raw UAPI fails closed cleanly without calling convert or daemon.
+# P2 #41 / #82: Raw UAPI in /config clears ADDR_FILE so no stale/baked .addr is inherited,
+# CRLF raw UAPI starts cleanly without calling convert, and bare mid-line CR fails closed.
 raw_noaddr_dir="$T/config_raw_noaddr"
 mkdir "$raw_noaddr_dir"
 printf 'private_key=x\nendpoint=198.51.100.7:51820\nallowed_ip=192.0.2.0/24\n' > "$raw_noaddr_dir/awg0.conf"
@@ -285,13 +285,23 @@ check "raw UAPI clears ADDR_FILE" "ADDR_FILE=" "$(cat "$T/raw_clears_addr")"
 
 raw_crlf_dir="$T/config_raw_crlf"
 mkdir "$raw_crlf_dir"
-printf 'private_key=x\r\nendpoint=198.51.100.7:51820\r\nallowed_ip=192.0.2.0/24\r\n' > "$raw_crlf_dir/awg0.conf"
-before_crlf=$(starts)
+printf 'mtu=1380\r\nprivate_key=x\r\nendpoint=198.51.100.7:51820\r\nallowed_ip=192.0.2.0/24\r\n' > "$raw_crlf_dir/awg0.conf"
+: > "$T/converts"
 start raw_crlf "AWG_CONFIG_DIR=$raw_crlf_dir" AWG_ADDR="10.8.1.2/32"
-check_has "raw CRLF: FATAL" "FATAL:" "$T/raw_crlf"
-check_has "raw CRLF: mentions CR" "CRLF" "$T/raw_crlf"
-check_has "raw CRLF: exit code" "rc=1" "$T/raw_crlf"
-check "raw CRLF: daemon not started" "$before_crlf" "$(starts)"
+check_has "raw CRLF: source" "profile: raw UAPI $raw_crlf_dir/awg0.conf" "$T/raw_crlf"
+check_has "raw CRLF: exit code" "rc=0" "$T/raw_crlf"
+check "raw CRLF: no convert" 0 "$(wc -l < "$T/converts" | tr -d ' ')"
+check "raw CRLF: daemon config and mtu" "WG_MTU=1380 -f awgflow0 --config $raw_crlf_dir/awg0.conf" "$(tail -n 1 "$T/daemon")"
+
+raw_bare_cr_dir="$T/config_raw_bare_cr"
+mkdir "$raw_bare_cr_dir"
+printf 'private_key=x\rfoo\nendpoint=198.51.100.7:51820\nallowed_ip=192.0.2.0/24\n' > "$raw_bare_cr_dir/awg0.conf"
+before_bare_cr=$(starts)
+start raw_bare_cr "AWG_CONFIG_DIR=$raw_bare_cr_dir" AWG_ADDR="10.8.1.2/32"
+check_has "raw bare CR: FATAL" "FATAL:" "$T/raw_bare_cr"
+check_has "raw bare CR: mentions bare CR" "bare CR" "$T/raw_bare_cr"
+check_has "raw bare CR: exit code" "rc=1" "$T/raw_bare_cr"
+check "raw bare CR: daemon not started" "$before_bare_cr" "$(starts)"
 
 # P2 #39: Invalid IFACE with path traversal fails before convert/file creation.
 before_iface=$(starts)

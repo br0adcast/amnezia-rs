@@ -398,7 +398,8 @@ impl Device {
         let mut device_config = true;
         let mut current: Option<StagedPeer> = None;
 
-        for (line_idx, line) in text.split('\n').enumerate() {
+        for (line_idx, raw_line) in text.split('\n').enumerate() {
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
             let line_no = line_idx + 1;
             if line.is_empty() {
                 // Blank line terminates the operation (`uapi.go:252-260`).
@@ -777,14 +778,17 @@ impl Stage {
         //    before it starts the last block's peer (`uapi.go:252-258`).
         let count = self.peers.len();
         let mut peer_result = Ok(());
+        let mut flush_staged = Vec::new();
         for (index, peer) in self.peers.drain(..).enumerate() {
             match apply_peer(device, peer) {
-                Ok(start) => {
+                Ok(action) => {
                     if index + 1 == count {
                         log_merge(logger);
                     }
-                    if let Some(key) = start {
-                        device.start_peer(&key);
+                    match action {
+                        PeerPostAction::None => {}
+                        PeerPostAction::Start(key) => device.start_peer(&key),
+                        PeerPostAction::FlushStaged(key) => flush_staged.push(key),
                     }
                 }
                 Err(err) => {
@@ -799,6 +803,11 @@ impl Stage {
         device.publish_snapshot();
         if rebound {
             device.register_device_fds();
+        }
+        if peer_result.is_ok() {
+            for key in flush_staged {
+                device.send_staged_packets(&key);
+            }
         }
         peer_result
     }
@@ -874,20 +883,25 @@ fn log_peer_notes(logger: Logger, peer: &StagedPeer, notes: &[(bool, &'static st
     }
 }
 
+enum PeerPostAction {
+    None,
+    Start(PublicKey),
+    FlushStaged(PublicKey),
+}
+
 /// Applies one staged peer block (the peer lines, logged as Go logs them) and
-/// returns the peer to start when it is new on a running device: Go starts it
-/// in `handlePostConfig` (`uapi.go:561-575`), and the caller does so after the
-/// merge for the last block, as Go does.
-fn apply_peer(device: &mut Device, mut peer: StagedPeer) -> Result<Option<PublicKey>, IpcError> {
+/// returns whether the peer should be started (new on a running device) or have
+/// any staged packets flushed (existing peer updated on a running device).
+fn apply_peer(device: &mut Device, mut peer: StagedPeer) -> Result<PeerPostAction, IpcError> {
     let logger = device.logger();
     if peer.dummy {
         log_peer_notes(logger, &peer, &peer.notes);
-        return Ok(None);
+        return Ok(PeerPostAction::None);
     }
     if peer.update_only && !peer.exists {
         // Go removes the just-created placeholder and marks it dummy.
         log_peer_notes(logger, &peer, &peer.notes);
-        return Ok(None);
+        return Ok(PeerPostAction::None);
     }
     if peer.removed {
         // Go removes the peer on its `remove=true` line (`uapi.go:630-640`), so
@@ -898,7 +912,7 @@ fn apply_peer(device: &mut Device, mut peer: StagedPeer) -> Result<Option<Public
         log_peer_notes(logger, &peer, before);
         device.remove_peer(&peer.public_key);
         log_peer_notes(logger, &peer, after);
-        return Ok(None);
+        return Ok(PeerPostAction::None);
     }
 
     let newly_created = device.lookup_peer(&peer.public_key).is_none();
@@ -942,7 +956,13 @@ fn apply_peer(device: &mut Device, mut peer: StagedPeer) -> Result<Option<Public
         }
     }
 
-    Ok((newly_created && device.is_up()).then_some(peer.public_key))
+    if !device.is_up() {
+        Ok(PeerPostAction::None)
+    } else if newly_created {
+        Ok(PeerPostAction::Start(peer.public_key))
+    } else {
+        Ok(PeerPostAction::FlushStaged(peer.public_key))
+    }
 }
 
 /// `handleDeviceLine` (`uapi.go:305-551`), validation only. A key that Go logs
@@ -2101,10 +2121,10 @@ impl UapiConn {
         let header = &self.in_buf[start..newline];
 
         if header == b"set=1" {
-            // The body ends at its first empty line: the first "\n\n"
-            // from the header's own newline on.
+            // The body ends at its first empty line (`"\n\n"` or `"\n\r\n"`)
+            // from the header's own newline on, or at EOF once read-closed.
             let from = self.scanned.max(newline);
-            let end = find_double_newline(&self.in_buf, from);
+            let end = find_set_body_end(&self.in_buf, from);
             #[cfg(test)]
             {
                 self.examined += end.unwrap_or(self.in_buf.len()) - from;
@@ -2116,9 +2136,16 @@ impl UapiConn {
                     self.scanned = end;
                     Some(ParsedUapiRequest::Set(newline + 1..end))
                 }
+                None if self.read_closed => {
+                    let end = self.in_buf.len();
+                    self.in_pos = end;
+                    self.line_scanned = end;
+                    self.scanned = end;
+                    Some(ParsedUapiRequest::Set(newline + 1..end))
+                }
                 None => {
-                    // The last byte may be the first half of the "\n\n".
-                    self.scanned = self.in_buf.len() - 1;
+                    // The last 2 bytes may be the start of `"\n\n"` or `"\n\r\n"`.
+                    self.scanned = self.in_buf.len().saturating_sub(2).max(newline);
                     None
                 }
             }
@@ -2344,13 +2371,23 @@ impl Drop for UapiRequest {
     }
 }
 
-/// The end (exclusive) of the first `"\n\n"` in `buf` at or after `from`, or
-/// `None` if there is none yet.
-fn find_double_newline(buf: &[u8], from: usize) -> Option<usize> {
-    buf.get(from..)?
-        .windows(2)
-        .position(|pair| pair == b"\n\n")
-        .map(|index| from + index + 2)
+/// The end (exclusive) of the first terminating blank line (`"\n\n"` or
+/// `"\n\r\n"`) in `buf` at or after `from`, or `None` if there is none yet.
+fn find_set_body_end(buf: &[u8], from: usize) -> Option<usize> {
+    let tail = buf.get(from..)?;
+    for (index, &byte) in tail.iter().enumerate() {
+        if byte != b'\n' {
+            continue;
+        }
+        match tail.get(index + 1) {
+            Some(&b'\n') => return Some(from + index + 2),
+            Some(&b'\r') if tail.get(index + 2) == Some(&b'\n') => {
+                return Some(from + index + 3);
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// A byte as Go's `%q` prints it (`fmt` hands the byte's code point to
@@ -3343,8 +3380,9 @@ mod tests {
     fn junk_count_and_size_have_upper_bounds() {
         let mut device = device();
         for lines in [
-            &["jc=1", "jmax=70000"][..],
-            &["jmin=65536", "jmax=65536", "jc=1"],
+            &["jc=1", "jmax=65508"][..],
+            &["jc=1", "jmax=70000"],
+            &["jmin=65508", "jmax=65508", "jc=1"],
             &["jc=129"],
             &["jc=4294967295"],
         ] {
@@ -3364,7 +3402,7 @@ mod tests {
         );
 
         device
-            .ipc_set(&body(&["jc=128", "jmin=65535", "jmax=65535"]))
+            .ipc_set(&body(&["jc=128", "jmin=65507", "jmax=65507"]))
             .unwrap();
         assert_eq!(
             (
@@ -3372,7 +3410,7 @@ mod tests {
                 device.params().jmin,
                 device.params().jmax
             ),
-            (128, 65535, 65535)
+            (128, 65507, 65507)
         );
     }
 
@@ -4174,7 +4212,7 @@ mod tests {
             "<rd -1>",
             "<dz -1>",
             "<r -5><r 10>",
-            "<r 65536>",
+            "<r 65508>",
             "<r 1000000000>",
             "<r 40000><r 40000>",
         ] {
@@ -4191,7 +4229,7 @@ mod tests {
     fn obf_chain_accepts_valid_builder_arguments() {
         let mut device = device();
         // Valid per tag: `b` even hex (with/without 0x), `r`/`rc`/`rd`/`dz`
-        // a decimal length in Go's `Atoi` grammar within 0..=65535, `t`/`d`/`ds`
+        // a decimal length in Go's `Atoi` grammar within 0..=65507, `t`/`d`/`ds`
         // ignore the argument. An empty spec means "no chain" (Go `nil`).
         for spec in [
             "<b 0xab>",
@@ -4202,7 +4240,7 @@ mod tests {
             "<r 10>",
             "<r 0>",
             "<r +5>",
-            "<r 65535>",
+            "<r 65507>",
             "<rc 4>",
             "<rd 4>",
             "<d>",
@@ -5636,5 +5674,190 @@ mod tests {
 
         drop(client);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uapi_socket_rejects_crlf_operation_headers_and_accepts_crlf_set_bodies() {
+        // 1. CRLF operation headers (`set=1\r\n`, `get=1\r\n`) are rejected as
+        //    InvalidOperation with no response and the connection closed.
+        for bad_req in [
+            b"set=1\r\ns1=16\r\n\r\n".as_slice(),
+            b"get=1\r\n\r\n".as_slice(),
+        ] {
+            let dir = temp_dir("crlf-hdr");
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut dev = device();
+            dev.bind_uapi("crlfh0", &dir).unwrap();
+            let mut client = UnixStream::connect(dir.join("crlfh0.sock")).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let conn = dev.uapi_listener.as_ref().unwrap().accept().unwrap();
+            let fd = conn.fd();
+            dev.uapi_clients.insert(fd, conn);
+
+            client.write_all(bad_req).unwrap();
+            dev.service_uapi_client(fd);
+            let mut buf = [0u8; 64];
+            let n = client.read(&mut buf).unwrap_or(0);
+            assert_eq!(n, 0, "expected no reply for {bad_req:?}");
+            assert!(!dev.uapi_clients.contains_key(&fd));
+
+            drop(client);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 2. CRLF `set=1` body (including byte-by-byte arrival across reads) is
+        //    accepted and commits with `errno=0\n\n`.
+        let crlf_stream = format!("set=1\nprivate_key={PRIVATE_HEX}\r\ns1=16\r\n\r\n");
+        let mut whole = test_conn();
+        whole.in_buf.extend_from_slice(crlf_stream.as_bytes());
+        let expected = describe(&whole.parse_requests());
+        assert_eq!(expected.len(), 1);
+
+        let mut split = test_conn();
+        let mut got = Vec::new();
+        for &byte in crlf_stream.as_bytes() {
+            split.in_buf.push(byte);
+            got.extend(describe(&split.parse_requests()));
+        }
+        assert_eq!(got, expected);
+        assert!(split.in_buf.is_empty());
+
+        let dir = temp_dir("crlf-body");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut dev = device();
+        dev.bind_uapi("crlfb0", &dir).unwrap();
+        let path = dir.join("crlfb0.sock");
+        let reply = run_with_client(&mut dev, &path, move |path| {
+            let mut client = UnixStream::connect(path).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            for byte in crlf_stream.as_bytes() {
+                client.write_all(&[*byte]).unwrap();
+            }
+            read_reply(&mut client)
+        });
+        assert_eq!(reply, "errno=0\n\n");
+        assert_eq!(dev.params().s1, 16);
+        assert_eq!(
+            dev.device_public_key(),
+            PrivateKey::from_maybe_zero_hex(PRIVATE_HEX)
+                .unwrap()
+                .public_key()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 3. Bare mid-line `\r` inside a `set=1` body is rejected cleanly.
+        let mut dev_bad = device();
+        let err = dev_bad
+            .ipc_set(&format!("private_key={PRIVATE_HEX}\ns1=1\r2\n\n"))
+            .unwrap_err();
+        assert_eq!(err.code(), IpcError::INVALID);
+        assert_eq!(dev_bad.params().s1, 0);
+    }
+
+    #[test]
+    fn uapi_socket_eof_terminated_set_commits_on_write_shutdown() {
+        for (label, payload, expected_s1) in [
+            (
+                "trailing-lf",
+                format!("set=1\nprivate_key={PRIVATE_HEX}\ns1=16\n"),
+                16u32,
+            ),
+            (
+                "no-trailing-lf",
+                format!("set=1\nprivate_key={PRIVATE_HEX}\ns1=24"),
+                24u32,
+            ),
+        ] {
+            let dir = temp_dir(&format!("eof-set-{label}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut dev = device();
+            dev.bind_uapi("eofset0", &dir).unwrap();
+            let path = dir.join("eofset0.sock");
+
+            let reply = run_with_client(&mut dev, &path, move |path| {
+                let mut client = UnixStream::connect(path).unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                client.write_all(payload.as_bytes()).unwrap();
+                client.shutdown(std::net::Shutdown::Write).unwrap();
+
+                let mut all = String::new();
+                client.read_to_string(&mut all).unwrap();
+                all
+            });
+
+            assert_eq!(reply, "errno=0\n\n", "{label}");
+            assert_eq!(dev.params().s1, expected_s1, "{label}");
+            assert_eq!(
+                dev.device_public_key(),
+                PrivateKey::from_maybe_zero_hex(PRIVATE_HEX)
+                    .unwrap()
+                    .public_key(),
+                "{label}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn ipc_set_flushes_staged_packets_when_updating_existing_running_peer() {
+        use crate::conn::UdpBind;
+        use crate::device::noise::DerivedKeypair;
+        use crate::device::peer::Keypair;
+        use std::net::UdpSocket;
+        use std::time::Instant;
+
+        let (bind, _port) = UdpBind::open(0).unwrap();
+        let rx_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx_sock
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let rx_port = rx_sock.local_addr().unwrap().port();
+
+        let mut dev = Device::new(None, Some(bind), Logger::new());
+        let peer_pub = public_key(1);
+        dev.new_peer(peer_pub).unwrap();
+        dev.up().unwrap();
+        dev.start_peer(&peer_pub);
+
+        dev.lookup_peer(&peer_pub).unwrap().keypairs_mut().rotate(
+            Keypair::from_derived(
+                &DerivedKeypair {
+                    send_key: [0x11u8; 32],
+                    recv_key: [0x22u8; 32],
+                    is_initiator: true,
+                },
+                Instant::now(),
+                1,
+                2,
+            ),
+            true,
+        );
+
+        // Stage a packet before the peer has an endpoint.
+        dev.stage_packets(&peer_pub, vec![vec![0x45u8; 20]]);
+        assert!(!dev.lookup_peer(&peer_pub).unwrap().staged_is_empty());
+
+        // Updating the existing peer's endpoint via ipc_set must flush staged packets.
+        dev.ipc_set(&format!(
+            "public_key={}\nendpoint=127.0.0.1:{rx_port}\n\n",
+            peer_pub.to_hex()
+        ))
+        .unwrap();
+
+        assert!(
+            dev.lookup_peer(&peer_pub).unwrap().staged_is_empty(),
+            "updating existing running peer should flush staged packets"
+        );
+        let mut buf = [0u8; 256];
+        let n = rx_sock
+            .recv(&mut buf)
+            .expect("expected flushed encrypted packet on UDP socket");
+        assert!(n > 0);
     }
 }

@@ -14,6 +14,20 @@ pub const GARBAGE_COLLECT_TIME: Duration = Duration::from_secs(1);
 /// spoofed/distributed floods.
 pub const MAX_ENTRIES: usize = 8192;
 
+/// Sustained cookie-reply egress rate allowed globally across all sources.
+pub const GLOBAL_COOKIE_BYTES_PER_SEC: u64 = 256 * 1024;
+/// Maximum immediate global cookie-reply burst allowed across all sources.
+pub const GLOBAL_COOKIE_BURST_BYTES: u64 = 256 * 1024;
+/// Sustained cookie-reply egress rate allowed per source IPv4 `/32` or IPv6 `/64`.
+pub const PER_IP_COOKIE_BYTES_PER_SEC: u64 = 16 * 1024;
+/// Maximum immediate cookie-reply burst allowed per source IPv4 `/32` or IPv6 `/64`.
+pub const PER_IP_COOKIE_BURST_BYTES: u64 = 16 * 1024;
+/// Idle entry eviction timeout for [`CookieByteBudget`] (exceeds the ~4 s
+/// refill window of a max-sized 65 KiB cookie reply at 16 KiB/s).
+pub const COOKIE_BYTE_GC_TIME: Duration = Duration::from_secs(5);
+
+const NS_PER_SEC: u128 = 1_000_000_000;
+
 /// Minimum spacing between emergency GC sweeps triggered when the bucket table
 /// is at [`MAX_ENTRIES`], preventing per-packet `O(MAX_ENTRIES)` scans under a
 /// sustained flood of fresh sources.
@@ -195,6 +209,182 @@ impl RateLimiter {
         // timeout fires once entries are strictly beyond `GARBAGE_COLLECT_TIME`.
         self.last_gc
             .and_then(|last| last.checked_add(GARBAGE_COLLECT_TIME + Duration::from_millis(2)))
+    }
+
+    /// Number of tracked source IP buckets.
+    pub fn len(&self) -> usize {
+        self.buckets.len()
+    }
+
+    /// Whether no source IP buckets are currently tracked.
+    pub fn is_empty(&self) -> bool {
+        self.buckets.is_empty()
+    }
+}
+
+/// Dual per-source and global byte-rate token bucket governing outbound
+/// unauthenticated cookie replies.
+///
+/// Caps per-source cookie-reply egress to [`PER_IP_COOKIE_BYTES_PER_SEC`]
+/// (burst [`PER_IP_COOKIE_BURST_BYTES`], or `reply_len` for the first reply so
+/// even extreme valid `s3` profiles complete a single client handshake) and
+/// caps aggregate cookie-reply egress across all sources to
+/// [`GLOBAL_COOKIE_BYTES_PER_SEC`] (burst [`GLOBAL_COOKIE_BURST_BYTES`]).
+#[derive(Debug)]
+pub struct CookieByteBudget {
+    global_tokens: u64,
+    global_last_time: Option<Instant>,
+    buckets: HashMap<RateLimitKey, Bucket>,
+    last_gc: Option<Instant>,
+    max_entries: usize,
+}
+
+impl Default for CookieByteBudget {
+    fn default() -> Self {
+        Self {
+            global_tokens: (GLOBAL_COOKIE_BURST_BYTES as u128 * NS_PER_SEC) as u64,
+            global_last_time: None,
+            buckets: HashMap::new(),
+            last_gc: None,
+            max_entries: MAX_ENTRIES,
+        }
+    }
+}
+
+impl CookieByteBudget {
+    /// Creates a new cookie byte budget capped at [`MAX_ENTRIES`] per-source buckets.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_max_entries(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            ..Self::default()
+        }
+    }
+
+    /// Charges `reply_len` bytes against both the per-source bucket for `ip` and
+    /// the global cookie-reply bucket atomically. Returns `false` (without
+    /// debiting either bucket) if either limit would be exceeded or the per-IP
+    /// table is full after GC.
+    pub fn allow_bytes(&mut self, ip: IpAddr, reply_len: usize, now: Instant) -> bool {
+        match self.last_gc {
+            Some(last) if now.saturating_duration_since(last) >= COOKIE_BYTE_GC_TIME => {
+                self.gc(now);
+            }
+            None => {
+                self.last_gc = Some(now);
+            }
+            _ => {}
+        }
+
+        let cost = (reply_len as u64).max(1);
+        let cost_scaled = (cost as u128).saturating_mul(NS_PER_SEC);
+
+        let global_cap_scaled = (GLOBAL_COOKIE_BURST_BYTES as u128) * NS_PER_SEC;
+        let global_avail = match self.global_last_time {
+            Some(last) => {
+                let elapsed = now.saturating_duration_since(last);
+                let added = elapsed
+                    .as_nanos()
+                    .saturating_mul(GLOBAL_COOKIE_BYTES_PER_SEC as u128);
+                (self.global_tokens as u128)
+                    .saturating_add(added)
+                    .min(global_cap_scaled)
+            }
+            None => global_cap_scaled,
+        };
+        if global_avail < cost_scaled {
+            return false;
+        }
+
+        let key = RateLimitKey::from_ip(ip);
+        let ip_cap_bytes = PER_IP_COOKIE_BURST_BYTES.max(cost);
+        let ip_cap_scaled = (ip_cap_bytes as u128).saturating_mul(NS_PER_SEC);
+        match self.buckets.get_mut(&key) {
+            Some(bucket) => {
+                let elapsed = now.saturating_duration_since(bucket.last_time);
+                let added = elapsed
+                    .as_nanos()
+                    .saturating_mul(PER_IP_COOKIE_BYTES_PER_SEC as u128);
+                let avail = (bucket.tokens as u128)
+                    .saturating_add(added)
+                    .min(ip_cap_scaled);
+                if avail < cost_scaled {
+                    return false;
+                }
+                bucket.tokens = u64::try_from(avail - cost_scaled).unwrap_or(u64::MAX);
+                if now > bucket.last_time {
+                    bucket.last_time = now;
+                }
+            }
+            None => {
+                if self.buckets.len() >= self.max_entries {
+                    let can_sweep = self.last_gc.is_none_or(|last| {
+                        now.saturating_duration_since(last) >= EMERGENCY_GC_INTERVAL
+                    });
+                    if can_sweep {
+                        self.gc(now);
+                    }
+                    if self.buckets.len() >= self.max_entries {
+                        return false;
+                    }
+                }
+                let initial_tokens = u64::try_from(ip_cap_scaled - cost_scaled).unwrap_or(u64::MAX);
+                self.buckets.insert(
+                    key,
+                    Bucket {
+                        last_time: now,
+                        tokens: initial_tokens,
+                    },
+                );
+            }
+        }
+
+        self.global_tokens = u64::try_from(global_avail - cost_scaled).unwrap_or(u64::MAX);
+        self.global_last_time = Some(self.global_last_time.map_or(now, |prev| prev.max(now)));
+        true
+    }
+
+    /// Evicts per-source entries that have been idle beyond [`COOKIE_BYTE_GC_TIME`].
+    pub fn gc(&mut self, now: Instant) {
+        self.last_gc = Some(self.last_gc.map_or(now, |prev| prev.max(now)));
+        if self.buckets.is_empty() {
+            return;
+        }
+        self.buckets.retain(|_, bucket| {
+            now.saturating_duration_since(bucket.last_time) <= COOKIE_BYTE_GC_TIME
+        });
+        if self.buckets.is_empty() && self.buckets.capacity() > 64 {
+            self.buckets.shrink_to(0);
+        } else if self.buckets.capacity() > 1024 && self.buckets.len() * 4 < self.buckets.capacity()
+        {
+            self.buckets.shrink_to(self.buckets.len().max(64));
+        }
+    }
+
+    /// Runs [`CookieByteBudget::gc`] if the table is non-empty and at least
+    /// [`COOKIE_BYTE_GC_TIME`] has elapsed since the previous sweep.
+    pub(super) fn gc_if_due(&mut self, now: Instant) {
+        if !self.buckets.is_empty()
+            && self
+                .last_gc
+                .is_some_and(|last| now.saturating_duration_since(last) >= COOKIE_BYTE_GC_TIME)
+        {
+            self.gc(now);
+        }
+    }
+
+    /// Next housekeeping deadline when the table is non-empty, or `None` when
+    /// idle so the epoll loop needs no periodic wakeup.
+    pub(super) fn next_gc_deadline(&self) -> Option<Instant> {
+        if self.buckets.is_empty() {
+            return None;
+        }
+        self.last_gc
+            .and_then(|last| last.checked_add(COOKIE_BYTE_GC_TIME + Duration::from_millis(2)))
     }
 
     /// Number of tracked source IP buckets.
@@ -439,5 +629,96 @@ mod tests {
             limiter.is_empty(),
             "rejected packets must not refresh bucket.last_time past GC eviction"
         );
+    }
+
+    #[test]
+    fn cookie_byte_budget_allows_large_single_reply_and_limits_repeat_and_global_floods() {
+        let mut budget = CookieByteBudget::new();
+        let now = Instant::now();
+        let client_ip = v4("198.51.100.10");
+
+        // Extreme valid S3=65000 => reply_len=65064: first reply succeeds so a
+        // legitimate client can still complete its cookie handshake.
+        let large_reply = 65_064usize;
+        assert!(budget.allow_bytes(client_ip, large_reply, now));
+        // Second immediate large reply from the same IP is rejected (0 tokens left).
+        assert!(!budget.allow_bytes(client_ip, large_reply, now));
+        // After 2 s (~32 KiB refilled at 16 KiB/s), still insufficient for 65,064 B.
+        assert!(!budget.allow_bytes(client_ip, large_reply, now + Duration::from_secs(2)));
+        // After 4 s (64 KiB refilled? 4 * 16384 = 65536 >= 65064), next reply succeeds.
+        assert!(budget.allow_bytes(client_ip, large_reply, now + Duration::from_secs(4)));
+
+        // Fresh budget: across many spoofed /24 IPs sending 65,064-byte replies at
+        // the same instant, total allowed bytes never exceed GLOBAL_COOKIE_BURST_BYTES (256 KiB).
+        let mut flood_budget = CookieByteBudget::new();
+        let mut allowed_bytes = 0usize;
+        for i in 1u8..=20 {
+            let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, i));
+            if flood_budget.allow_bytes(ip, large_reply, now) {
+                allowed_bytes += large_reply;
+            }
+        }
+        assert_eq!(allowed_bytes, 4 * large_reply);
+        assert!(allowed_bytes as u64 <= GLOBAL_COOKIE_BURST_BYTES);
+
+        // Smaller legitimate S3=100 (reply_len=164) allows sustained bursts within
+        // 16 KiB/s per-IP and 256 KiB/s global.
+        let mut small_budget = CookieByteBudget::new();
+        for i in 0..5 {
+            assert!(
+                small_budget.allow_bytes(client_ip, 164, now),
+                "reply {i} within 16 KiB burst should be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn cookie_byte_budget_checks_per_ip_and_global_atomically_and_bounds_entries() {
+        // 1. When global bucket rejects, per-IP bucket is neither created nor debited.
+        let mut budget = CookieByteBudget::new();
+        let now = Instant::now();
+        for i in 1u8..=16 {
+            let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, i));
+            assert!(budget.allow_bytes(ip, 16 * 1024, now));
+        }
+        // Global 256 KiB burst is now exhausted (16 * 16 KiB = 256 KiB).
+        let fresh_ip = v4("198.51.100.99");
+        assert!(!budget.allow_bytes(fresh_ip, 164, now));
+        assert_eq!(budget.len(), 16, "rejected global check must not insert IP");
+
+        // Once global refills (100 ms -> 25.6 KiB), fresh_ip still has its full 16 KiB burst.
+        let later = now + Duration::from_millis(100);
+        assert!(budget.allow_bytes(fresh_ip, 16 * 1024, later));
+
+        // 2. When per-IP rejects, global bucket is NOT debited.
+        let mut atomic = CookieByteBudget::new();
+        let saturated_ip = v4("198.51.100.1");
+        assert!(atomic.allow_bytes(saturated_ip, 16 * 1024, now));
+        // Repeated rejections on saturated_ip must not drain the global 256 KiB bucket.
+        for _ in 0..50 {
+            assert!(!atomic.allow_bytes(saturated_ip, 16 * 1024, now));
+        }
+        // Another 15 IPs can still consume the remaining 240 KiB of the global 256 KiB burst.
+        for i in 2u8..=16 {
+            let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, i));
+            assert!(
+                atomic.allow_bytes(ip, 16 * 1024, now),
+                "per-IP rejections must not debit global bucket (ip {i})"
+            );
+        }
+
+        // 3. Table capacity cap fails closed without debiting global.
+        let mut capped = CookieByteBudget::with_max_entries(2);
+        assert!(capped.allow_bytes(v4("198.51.100.1"), 164, now));
+        assert!(capped.allow_bytes(v4("198.51.100.2"), 164, now));
+        assert!(!capped.allow_bytes(v4("198.51.100.3"), 164, now));
+        assert_eq!(capped.len(), 2);
+        capped.gc(now + COOKIE_BYTE_GC_TIME + Duration::from_millis(1));
+        assert!(capped.is_empty());
+        assert!(capped.allow_bytes(
+            v4("198.51.100.3"),
+            164,
+            now + COOKIE_BYTE_GC_TIME + Duration::from_millis(2)
+        ));
     }
 }

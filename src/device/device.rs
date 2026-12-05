@@ -30,7 +30,7 @@ use super::peer::{
     REJECT_AFTER_TIME_SECS, REKEY_AFTER_TIME_SECS, REKEY_TIMEOUT_SECS,
 };
 use super::queue::{event_channel, Event, EventQueue, EventSender};
-use super::ratelimiter::RateLimiter;
+use super::ratelimiter::{CookieByteBudget, RateLimiter};
 use super::timers::Timers;
 
 /// The live AmneziaWG obfuscation parameters (`device.go:93-131`).
@@ -875,6 +875,9 @@ pub struct Device {
     /// emission so spoofed MAC1-valid floods cannot amplify traffic or starve
     /// legitimate peers' valid-MAC2 rate-limit buckets.
     pub(super) cookie_ratelimiter: RateLimiter,
+    /// Per-source and global byte-rate token bucket capping outbound cookie
+    /// reply bandwidth across arbitrary valid `S3` sizes.
+    pub(super) cookie_byte_budget: CookieByteBudget,
     pub(super) params: AwgParams,
     under_load_until: Option<Instant>,
     event_tx: EventSender,
@@ -973,6 +976,7 @@ impl Device {
             cookie_checker: CookieChecker::new(&public_key),
             ratelimiter: RateLimiter::new(),
             cookie_ratelimiter: RateLimiter::new(),
+            cookie_byte_budget: CookieByteBudget::new(),
             params: AwgParams::default(),
             under_load_until: None,
             event_tx,
@@ -1417,21 +1421,28 @@ impl Device {
         &self.cookie_ratelimiter
     }
 
+    /// The per-source and global byte budget governing unauthenticated cookie replies.
+    pub fn cookie_byte_budget(&self) -> &CookieByteBudget {
+        &self.cookie_byte_budget
+    }
+
     /// Runs periodic rate-limiter garbage collection if due.
     pub(super) fn gc_ratelimiter_if_due(&mut self, now: Instant) {
         self.ratelimiter.gc_if_due(now);
         self.cookie_ratelimiter.gc_if_due(now);
+        self.cookie_byte_budget.gc_if_due(now);
     }
 
     /// Next rate-limiter garbage-collection deadline, or `None` when empty.
     pub(super) fn next_ratelimiter_gc_deadline(&self) -> Option<Instant> {
-        match (
+        [
             self.ratelimiter.next_gc_deadline(),
             self.cookie_ratelimiter.next_gc_deadline(),
-        ) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+            self.cookie_byte_budget.next_gc_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// The MTU the data path pads to, if a TUN device is attached: the TUN's,
@@ -2180,31 +2191,36 @@ mod tests {
         assert_eq!(datagrams_back(&sender), 0, "no cookie was asked for");
     }
 
-    /// With cookies disabled the load check is skipped altogether (b5928ef),
-    /// on the inline path as on the data threads'.
+    /// With cookies disabled, `is_under_load` still activates under backlog in
+    /// both inline and data-thread modes so the per-IP rate limiter protects
+    /// handshake CPU, while no cookie replies are emitted.
     #[test]
-    fn disabled_cookies_skip_the_load_check_in_both_modes() {
+    fn disabled_cookies_tracks_load_without_sending_cookies_in_both_modes() {
         let (mut device, sender, public_key, endpoint) = listening_device(true);
         let message = junk_initiation(&public_key);
         for _ in 0..QUEUE_HANDSHAKE_SIZE / 8 {
             sender.send(&message).unwrap();
         }
         device.recv_from_bind(IpFamily::V4);
-        assert!(!device.is_under_load_at(Instant::now()), "inline");
+        assert!(device.is_under_load_at(Instant::now()), "inline");
+        assert_eq!(datagrams_back(&sender), 0);
 
+        let (mut device_mt, sender_mt, public_key_mt, endpoint_mt) = listening_device(true);
+        let message_mt = junk_initiation(&public_key_mt);
         for _ in 0..=QUEUE_HANDSHAKE_SIZE / 8 {
-            assert!(device.data.admit_handshake());
+            assert!(device_mt.data.admit_handshake());
         }
-        let wire_len = message.len();
-        device.apply_data_event(DataEvent::HandshakeMessage {
+        let wire_len = message_mt.len();
+        device_mt.apply_data_event(DataEvent::HandshakeMessage {
             msg_type: MESSAGE_INITIATION_TYPE,
-            packet: message,
+            packet: message_mt,
             wire_len,
-            endpoint,
+            endpoint: endpoint_mt,
             now: Instant::now(),
         });
-        assert!(!device.is_under_load_at(Instant::now()), "data threads");
-        assert_eq!(datagrams_back(&sender), 0);
+        assert!(device_mt.is_under_load_at(Instant::now()), "data threads");
+        assert_eq!(datagrams_back(&sender_mt), 0);
+        let _ = endpoint;
     }
 
     /// With data threads, a handshake message's backlog is how many of those
