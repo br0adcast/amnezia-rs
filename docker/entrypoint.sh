@@ -53,6 +53,14 @@ endpoint_host() {
 
 is_ipv6() { case "$1" in *:*) return 0 ;; *) return 1 ;; esac; }
 
+is_ipv4() {
+    case "$1" in
+        ''|*[!0-9.]*) return 1 ;;
+        *.*.*.*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 # The outer IP and UDP headers in front of every datagram sent to endpoint
 # host `$1`: 28 bytes to an IPv4 address, 48 to an IPv6 one, and 48 to a name,
 # whose family is only known once it resolves (or empty in server mode).
@@ -443,10 +451,15 @@ for a in $addrs; do
 done
 ip -o addr show "$IFACE"
 
+have_v4=0
+if ip -4 addr show dev "$IFACE" scope global 2>/dev/null | grep -q "inet "; then
+    have_v4=1
+fi
 have_v6=0
 if ip -6 addr show dev "$IFACE" scope global 2>/dev/null | grep -q "inet6"; then
     have_v6=1
 fi
+log "tunnel IPv4: $([ "$have_v4" = 1 ] && echo "address present" || echo "no IPv4 address in this profile")"
 log "tunnel IPv6: $([ "$have_v6" = 1 ] && echo "address present" || echo "no global address in this profile")"
 
 if [ "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null)" = 1 ]; then
@@ -584,35 +597,48 @@ fail_route() {
     exit 1
 }
 
-# Full-tunnel (default) allowed_ip in client mode: pin the endpoint to the
-# current default gateway before routing the default out $IFACE.
+# Full-tunnel (default) allowed_ip in client mode: evaluate tunnel address
+# family and endpoint pinning independently. If the tunnel has no address in
+# the requested family, skip that family's default route with a warning; if it
+# does and the endpoint belongs to that family, pin the endpoint to the current
+# default gateway or fail closed so traffic never silently falls back to the
+# underlay.
 pin_default() {
     case "$1" in
         0.0.0.0/0)
-            if [ -n "$endpoint_ip" ] && ! is_ipv6 "$endpoint_ip"; then
-                gw=$(ip route show default | awk '{print $3; exit}')
-                [ -n "$gw" ] || { log "WARN: no IPv4 default gateway to pin $endpoint_ip"; return 1; }
+            if [ "$have_v4" != 1 ]; then
+                log "WARN: 0.0.0.0/0 requested but $IFACE has no IPv4 address, so the"
+                log "      server would drop forwarded IPv4; leaving 0.0.0.0/0 off the tunnel."
+                log "      Add the profile's IPv4 address to /etc/amneziawg/${IFACE}.addr (or AWG_ADDR) to enable it."
+                return 1
+            fi
+            if is_ipv4 "$endpoint_ip"; then
+                gw=$(ip route show default | awk '{for (i = 1; i < NF; i++) if ($i == "via") { print $(i + 1); exit } }')
+                [ -n "$gw" ] || fail_route "no IPv4 default gateway to pin endpoint $endpoint_ip for 0.0.0.0/0"
                 log "default $1: pinning endpoint $endpoint_ip via $gw"
                 ip route replace "$endpoint_ip/32" via "$gw" || fail_route "could not pin endpoint $endpoint_ip"
+            elif is_ipv6 "$endpoint_ip"; then
+                log "default $1: endpoint $endpoint_ip is IPv6; the underlay needs no IPv4 pin"
             else
-                log "WARN: 0.0.0.0/0 requires an IPv4 endpoint (got ${endpoint_ip:-none}); skipping default"
-                return 1
+                fail_route "0.0.0.0/0 requires a numeric peer endpoint (got ${endpoint_ip:-none})"
             fi
             ;;
         ::/0)
             if [ "$have_v6" != 1 ]; then
                 log "WARN: ::/0 requested but $IFACE has no global IPv6 address, so the"
                 log "      server would drop forwarded IPv6; leaving ::/0 off the tunnel."
-                log "      Add the profile's IPv6 address to /etc/amneziawg/${IFACE}.addr to enable it."
+                log "      Add the profile's IPv6 address to /etc/amneziawg/${IFACE}.addr (or AWG_ADDR) to enable it."
                 return 1
             fi
-            if [ -n "$endpoint_ip" ] && is_ipv6 "$endpoint_ip"; then
-                gw=$(ip -6 route show default | awk '{print $3; exit}')
-                [ -n "$gw" ] || { log "WARN: no IPv6 default gateway to pin $endpoint_ip"; return 1; }
+            if is_ipv6 "$endpoint_ip"; then
+                gw=$(ip -6 route show default | awk '{for (i = 1; i < NF; i++) if ($i == "via") { print $(i + 1); exit } }')
+                [ -n "$gw" ] || fail_route "no IPv6 default gateway to pin endpoint $endpoint_ip for ::/0"
                 log "default $1: pinning endpoint $endpoint_ip via $gw"
                 ip -6 route replace "$endpoint_ip/128" via "$gw" || fail_route "could not pin endpoint $endpoint_ip"
+            elif is_ipv4 "$endpoint_ip"; then
+                log "default $1: endpoint $endpoint_ip is IPv4; the underlay needs no IPv6 pin"
             else
-                log "default $1: endpoint ${endpoint_ip:-none} is IPv4; the underlay needs no IPv6 pin"
+                fail_route "::/0 requires a numeric peer endpoint (got ${endpoint_ip:-none})"
             fi
             ;;
     esac
