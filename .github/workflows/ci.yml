@@ -45,3 +45,16 @@ jobs:
 
       - name: Cross-arch static musl binaries
         run: bash tools/release/build-binaries.sh "$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+
+  docker-source-build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build default source-build Docker stage
+        run: docker build -t amnezia-rs:ci-source .
+
+      - name: Smoke-test source-built container image
+        run: |
+          docker run --rm amnezia-rs:ci-source amnezia-rs --version
+          docker run --rm amnezia-rs:ci-source sh -c 'test -x /entrypoint.sh && test -L /amnezia-rs && test -f /usr/share/doc/amnezia-rs/LICENSE && test -f /usr/share/doc/amnezia-rs/THIRD-PARTY-NOTICES'
