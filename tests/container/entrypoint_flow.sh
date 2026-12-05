@@ -234,5 +234,44 @@ check_has "v6-only tunnel: exit code" "rc=0" "$FLOW_DIR/v6only"
 check "v6-only tunnel: skips 0.0.0.0/0" 0 "$(grep -c '0.0.0.0/0' "$FLOW_DIR/routes.v6only" || true)"
 check_has "v6-only tunnel: installs ::/0" "route replace ::/0 dev awgflow0" "$FLOW_DIR/routes.v6only"
 
+# Issue #6: Raw UAPI blank-line framing must match daemon UAPI (stops at first
+# blank line). Trailing empty terminator lines are valid; non-empty lines after
+# a blank line must fail before starting the daemon or installing routes.
+flow_v4=1
+flow_v6=0
+printf 'private_key=x\npublic_key=y\nendpoint=198.51.100.7:51820\nallowed_ip=192.0.2.0/24\n\n' \
+    > "$FLOW_DIR/uapi_term.conf"
+: > "$FLOW_DIR/routes.uapi_term"
+start uapi_term AWG_CONF="$FLOW_DIR/uapi_term.conf" FLOW_ROUTES="$FLOW_DIR/routes.uapi_term"
+check_has "uapi trailing blank terminator: exit code" "rc=0" "$FLOW_DIR/uapi_term"
+check_has "uapi trailing blank terminator: route" "route replace 192.0.2.0/24 dev awgflow0" "$FLOW_DIR/routes.uapi_term"
+
+before_blank=$(grep -c '' "$FLOW_DIR/daemon")
+printf 'private_key=x\n\npublic_key=y\nendpoint=198.51.100.7:51820\nallowed_ip=192.0.2.0/24\n' \
+    > "$FLOW_DIR/uapi_blank_before_peer.conf"
+: > "$FLOW_DIR/routes.uapi_blank_before"
+start uapi_blank_before AWG_CONF="$FLOW_DIR/uapi_blank_before_peer.conf" FLOW_ROUTES="$FLOW_DIR/routes.uapi_blank_before"
+check_has "uapi blank before peer: FATAL" "FATAL:" "$FLOW_DIR/uapi_blank_before"
+check_has "uapi blank before peer: exit code" "rc=1" "$FLOW_DIR/uapi_blank_before"
+check "uapi blank before peer: no routes installed" 0 "$(grep -c 'route replace' "$FLOW_DIR/routes.uapi_blank_before" || true)"
+
+printf 'private_key=x\npublic_key=p1\nendpoint=198.51.100.7:51820\nallowed_ip=192.0.2.0/24\n\npublic_key=p2\nallowed_ip=203.0.113.0/24\n' \
+    > "$FLOW_DIR/uapi_blank_between_peers.conf"
+: > "$FLOW_DIR/routes.uapi_blank_between"
+start uapi_blank_between AWG_CONF="$FLOW_DIR/uapi_blank_between_peers.conf" FLOW_ROUTES="$FLOW_DIR/routes.uapi_blank_between"
+check_has "uapi blank between peers: FATAL" "FATAL:" "$FLOW_DIR/uapi_blank_between"
+check_has "uapi blank between peers: exit code" "rc=1" "$FLOW_DIR/uapi_blank_between"
+check "uapi blank between peers: no routes installed" 0 "$(grep -c 'route replace' "$FLOW_DIR/routes.uapi_blank_between" || true)"
+check "uapi blank-line errors did not start daemon" "$before_blank" "$(grep -c '' "$FLOW_DIR/daemon")"
+
+# Peer marked remove=true must not get routes installed.
+printf 'private_key=x\npublic_key=p1\nendpoint=198.51.100.7:51820\nallowed_ip=192.0.2.0/24\npublic_key=p2\nremove=true\nallowed_ip=203.0.113.0/24\n' \
+    > "$FLOW_DIR/uapi_removed_peer.conf"
+: > "$FLOW_DIR/routes.uapi_removed"
+start uapi_removed AWG_CONF="$FLOW_DIR/uapi_removed_peer.conf" FLOW_ROUTES="$FLOW_DIR/routes.uapi_removed"
+check_has "uapi removed peer: exit code" "rc=0" "$FLOW_DIR/uapi_removed"
+check_has "uapi removed peer: active peer route" "route replace 192.0.2.0/24 dev awgflow0" "$FLOW_DIR/routes.uapi_removed"
+check "uapi removed peer: removed peer route skipped" 0 "$(grep -c '203.0.113.0/24' "$FLOW_DIR/routes.uapi_removed" || true)"
+
 rm -rf "$FLOW_DIR"
 exit "$failed"
