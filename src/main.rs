@@ -353,16 +353,41 @@ fn run_convert(cli: &ConvertCli) -> i32 {
                 .to_string(),
         );
     }
-    let written = match &cli.out {
-        Some(path) => write_private(path, &conversion.config),
-        None => write_stdout(&conversion.config),
+    if let (Some(out), Some(addr_out)) = (&cli.out, &cli.address_out) {
+        if same_destination(out, addr_out) {
+            return fail(format!(
+                "--out ({}) and --address-out ({}) refer to the same destination",
+                out.display(),
+                addr_out.display()
+            ));
+        }
+    }
+    let staged_out = match &cli.out {
+        Some(path) => match stage_private(path, &conversion.config) {
+            Ok(staged) => Some(staged),
+            Err(message) => return fail(message),
+        },
+        None => None,
     };
-    if let Err(message) = written {
+    let staged_addr = match &cli.address_out {
+        Some(path) => {
+            let text = format!("{}\n", conversion.addresses.join(" "));
+            match stage_private(path, &text) {
+                Ok(staged) => Some(staged),
+                Err(message) => return fail(message),
+            }
+        }
+        None => None,
+    };
+    if let Some(staged) = staged_out {
+        if let Err(message) = staged.commit() {
+            return fail(message);
+        }
+    } else if let Err(message) = write_stdout(&conversion.config) {
         return fail(message);
     }
-    if let Some(path) = &cli.address_out {
-        if let Err(message) = write_private(path, &format!("{}\n", conversion.addresses.join(" ")))
-        {
+    if let Some(staged) = staged_addr {
+        if let Err(message) = staged.commit() {
             return fail(message);
         }
     }
@@ -371,6 +396,128 @@ fn run_convert(cli: &ConvertCli) -> i32 {
         eprintln!("note: mtu {mtu} from the profile left out");
     }
     EXIT_SETUP_SUCCESS
+}
+
+/// Returns whether two output paths resolve to the same file or directory entry
+/// (catching identical paths, relative aliases like `dir/./f`, symlinks, and
+/// hardlinks).
+fn same_destination(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if a == b {
+        return true;
+    }
+    if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+        if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+            return true;
+        }
+    }
+    match (resolve_destination(a), resolve_destination(b)) {
+        (Some(ra), Some(rb)) => ra == rb,
+        _ => false,
+    }
+}
+
+/// Canonicalizes an existing path or its existing parent directory joined with
+/// its final file name.
+fn resolve_destination(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let name = path.file_name()?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let canon_parent = std::fs::canonicalize(parent).ok()?;
+    Some(canon_parent.join(name))
+}
+
+/// A mode-`0600` temporary file staged in the destination's directory, cleaned
+/// up automatically on drop unless [`StagedPrivateFile::commit`] renames it
+/// atomically into place.
+struct StagedPrivateFile {
+    temp_path: PathBuf,
+    dest_path: PathBuf,
+    committed: bool,
+}
+
+impl Drop for StagedPrivateFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.temp_path);
+        }
+    }
+}
+
+impl StagedPrivateFile {
+    fn commit(mut self) -> Result<(), String> {
+        std::fs::rename(&self.temp_path, &self.dest_path)
+            .map_err(|err| format!("failed to write {}: {err}", self.dest_path.display()))?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+/// Stages `text` into a fresh `0600` sibling file without truncating an
+/// existing destination or leaving a permission window.
+fn stage_private(path: &Path, text: &str) -> Result<StagedPrivateFile, String> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let file_name = path.file_name().ok_or_else(|| {
+        format!(
+            "failed to write {}: invalid destination path",
+            path.display()
+        )
+    })?;
+    if path.is_dir() {
+        return Err(format!(
+            "failed to write {}: Is a directory",
+            path.display()
+        ));
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let pid = std::process::id();
+
+    for _ in 0..64 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_name = format!(
+            ".{}.amnezia-rs-tmp.{pid}.{seq}",
+            file_name.to_string_lossy()
+        );
+        let temp_path = parent.join(temp_name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp_path)
+        {
+            Ok(mut file) => {
+                let staged = StagedPrivateFile {
+                    temp_path,
+                    dest_path: path.to_path_buf(),
+                    committed: false,
+                };
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .and_then(|()| file.write_all(text.as_bytes()))
+                    .and_then(|()| file.flush())
+                    .map_err(|err| format!("failed to write {}: {err}", path.display()))?;
+                return Ok(staged);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("failed to write {}: {err}", path.display())),
+        }
+    }
+    Err(format!(
+        "failed to write {}: could not allocate temporary file",
+        path.display()
+    ))
 }
 
 /// The input file, or standard input for `-`, read up to one byte past
@@ -393,24 +540,6 @@ fn read_convert_input(path: &Path) -> Result<String, String> {
     };
     result.map_err(|err| format!("failed to read {name}: {err}"))?;
     String::from_utf8(bytes).map_err(|_| format!("{name} is not UTF-8 text"))
-}
-
-/// Writes `text` to `path`, readable by its owner only (mode 0600), also when
-/// the file exists already.
-fn write_private(path: &Path, text: &str) -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .and_then(|mut file| {
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            file.write_all(text.as_bytes())
-        })
-        .map_err(|err| format!("failed to write {}: {err}", path.display()))
 }
 
 /// Writes `text` to standard output.
