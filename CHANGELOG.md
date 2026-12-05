@@ -4,6 +4,22 @@ All notable changes to `amnezia-rs` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-05
+
+### Security
+- **Handshake DoS, rate limiter, and key zeroization (#47, #61):** Keyed `RateLimiter` by IPv6 `/64` prefix with an `8,192`-entry fail-closed cap, eliminated duplicate X25519 work on invalid initiations, added bounded/throttled cookie replies with uniform random-trailer sampling, bounded `peer.udp_window`, enabled crate `zeroize` features and immediate `Snapshot` clearing on `Device::close()` / `params_mut()`, capped `ObfChain` length and tag counts, and hardened pre-`MAC1` RX filtering with atomic `snapshot_gen`.
+- **UAPI, CLI, and socket lifecycle hardening (#45, #61, #66, #71, #79):** Redacted secret values on malformed UAPI and `--config` errors, enforced atomic `Device::ipc_set` capacity validation with live-bind rollback on `listen_port`/`fwmark` failure, staged `--config` across `daemonize()` via `memfd` with `setsid()` + `FD_CLOEXEC`, validated inherited `WG_UAPI_FD` descriptors (`S_IFSOCK`, `AF_UNIX`, `SOCK_STREAM`, `SO_ACCEPTCONN`, `getsockname` path matching) while preserving bind-time `(st_dev, st_ino)` ownership across `daemonize()` (`WG_UAPI_FILE_ID`) and avoiding speculative `unlink` in standalone `UapiListener::from_fd`, and enforced UAPI UTF-8, idle-timeout, buffer, `EMFILE`, and `MSG_NOSIGNAL` bounds.
+- **Fail-closed container routing and secret cleanup (#30, #49, #62, #65, #72):** Overhauled `docker/entrypoint.sh` to block unrouted address families by default (`AWG_BLOCK_UNROUTED_FAMILY=on`, opt-out `off`), pin peer endpoints and flush underlay defaults *before* daemon launch, fail closed on early daemon exit, TUN wait timeout, and pre-daemon validation errors (without disrupting an already-running `$IFACE` tunnel), handle split defaults, endpoint overlaps, P2P/`onlink`/multi-peer/mapped-IPv4/scoped-IPv6 endpoints, `WG_MTU < 1280` / `disable_ipv6=1`, and clean converted secrets immediately after `$IFACE` appears.
+- **Supply chain, notices, and archive validation (#11, #14, #50, #62, #67):** Pinned all GitHub Actions to 40-char commit SHAs, split `release.yml` into least-privilege jobs validating `CHANGELOG.md` before publishing, enforced pure-Rust dependencies in `deny.toml` and `check-pure-rust.py`, updated `THIRD-PARTY-NOTICES` with BoringSSL/CloudFlare/ring Apache-2.0 attribution and `NOTICE*` files, and hardened `check-archive.py` with two-pass OCI whiteout semantics and FIFO/traversal/binary-parity checks.
+
+### Fixed
+- **Dataplane correctness and concurrency (#8, #9, #48, #61):** Fixed inverted TCP GSO `CWR` flag (now set on segment `0` only) and IPv4 `ihl`/`DF=0` checks, synchronized `Device::up()` with `Down`-configured `listen_port`/`fwmark`, prevented control-thread TX stalls via non-blocking UDP sends + `tx_wake_fd`, unmapped IPv4-mapped IPv6 endpoints, serialized `Peer::clear_src_on_tx`, coalesced `HandshakeNeeded`, disambiguated exact-size/trailed handshakes under `random_trailers`, reset `udp_window` on partial-batch and handshake `EMSGSIZE`, and aligned `S1`–`S4` / `UintRange` / CIDR prefix-length validation.
+- **Profile converter (`amnezia-rs convert`) reliability (#7, #31, #38, #46, #61):** Made output staging atomic with safe backup/rollback and `0600` permissions, added `.conf` `FwMark` support, enforced fail-closed unknown key/section and strict RFC 4648 base64 / RFC 8259 JSON / toggle validation, fixed JSON `lookup()` fallback on empty/`null` values, alias precedence, and `allowed_ips: []`, and bounded input size before UTF-8 decoding.
+- **Container & test-suite reliability (#10, #51, #77):** Added real-kernel `unshare` netns tests (including Alpine 3.24 BusyBox in CI), fixed exact zero-loss assertions and namespace isolation in interop/soak harnesses, and fixed test-harness races in `CloseGuard::drop` and `entrypoint_profile.sh`.
+
+### Changed
+- **Documentation and release notes (#12, #13, #15, #52):** Aligned `README.md`, `docs/docker.md`, `docs/mikrotik-routeros.md`, `docs/architecture.md`, and `docs/testing-and-benchmarking.md` with current container, MTU, NAT, bare-metal, and security behavior, and wired `CHANGELOG.md` extraction into GitHub Release notes.
+
 ## [0.1.1] - 2026-12-04
 
 ### Fixed
