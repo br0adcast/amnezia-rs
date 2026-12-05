@@ -14,7 +14,7 @@ Thank you for helping improve `amnezia-rs`. See [`AGENTS.md`](AGENTS.md) for rep
   ```sh
   bash tools/bootstrap-refs.sh
   ```
-  *(Clones pinned `amneziawg-go` and `amneziawg-tools` into gitignored `third_party/`. Requires `go`, `iproute2`, `ping`, `socat`, `unshare`, `xxd`, `base64`, `python3`, `timeout`, and `iperf3`.)*
+  *(Clones pinned `amneziawg-go` and `amneziawg-tools` into gitignored `third_party/`. Requires `go`, `iproute2`, `ping`, `socat`, `unshare`, `wireguard-tools` (`wg`, or built `third_party/amneziawg-tools/src/wg`), `xxd`, `base64`, `awk`, `python3`, `timeout`, and `iperf3`.)*
 
 ## 2. Project invariants
 
@@ -32,10 +32,16 @@ cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo deny check
-for t in tests/container/*.sh; do sh "$t" || exit 1; done
+python3 tools/release/check-pure-rust.py --self-test
+python3 tools/release/check-pure-rust.py
+for t in tests/container/*.sh; do AWG_REQUIRE_NETNS=1 sh "$t" || exit 1; done
 bash tools/release/test-check-archive.sh
+python3 tools/release/notices.py --self-test
+python3 tools/release/release-notes.py --self-test
 bash tools/release/notices.sh --check
 ```
+
+*(Note: `tests/container/entrypoint_sidecar_netns.sh` runs inside an isolated `unshare` network namespace with a `sudo -n unshare` fallback; setting `AWG_REQUIRE_NETNS=1` fails closed instead of skipping if namespaces cannot be created.)*
 
 If you changed dependencies in `Cargo.toml` / `Cargo.lock`, regenerate `THIRD-PARTY-NOTICES` with:
 

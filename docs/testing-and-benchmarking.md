@@ -19,10 +19,10 @@ What this covers:
 
 ### Privileged kernel TUN tests (`--ignored`)
 
-Tests that create real `/dev/net/tun` interfaces or spawn privileged child processes are marked `#[ignore]`. Run them with `CAP_NET_ADMIN` inside an isolated network namespace or as root:
+Tests that create real `/dev/net/tun` interfaces, configure loopback MTU behavior, or spawn privileged child processes are marked `#[ignore]`. Run them with `CAP_NET_ADMIN` inside an isolated network namespace with `lo` brought up at MTU `1280` (required by `conn::tests::oversized_segments_fall_back_to_plain_sends`, since bare `unshare -Urn` leaves `lo` down at MTU `65536`):
 
 ```sh
-unshare -Urn cargo test --locked -- --ignored
+unshare -Urn sh -c 'ip link set lo mtu 1280 up && cargo test --locked -- --ignored'
 ```
 
 ---
@@ -37,30 +37,34 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo deny check
 python3 tools/release/check-pure-rust.py --self-test
 python3 tools/release/check-pure-rust.py
-bash tools/release/notices.sh --check
 bash tools/release/test-check-archive.sh
+python3 tools/release/notices.py --self-test
+python3 tools/release/release-notes.py --self-test
+bash tools/release/notices.sh --check
 ```
 
 - `cargo deny check` enforces [`deny.toml`](../deny.toml) (approved OSS licenses, crates.io-only sources, and explicit bans on native build crates such as `cc`, `cmake`, `pkg-config`, `bindgen`, `cxx`, `cxx-build`, `autotools`, `meson`, `nasm-rs`, `clang-sys`, and `vcpkg`).
-- `tools/release/check-pure-rust.py` inspects `cargo metadata --locked --filter-platform` across all three Linux musl targets (`x86_64`, `aarch64`, `armv7`) and fails if any resolved crate declares a native `links` library, ends with `-sys`, or appears in the banned native-build helper list.
-- `tools/release/notices.sh` regenerates `THIRD-PARTY-NOTICES` from `cargo metadata --locked` across `x86_64`, `aarch64`, and `armv7` musl targets (`--check` fails if out of date).
-- `tools/release/test-check-archive.sh` tests [`tools/release/check-archive.py`](../tools/release/check-archive.py) against synthetic valid and malformed OCI tarballs (wrong arch, missing `manifest.json`, non-empty `Entrypoint`, nested BuildKit attestation index).
+- `tools/release/check-pure-rust.py` inspects `cargo metadata --locked --filter-platform` across all three Linux musl targets (`x86_64`, `aarch64`, `armv7`) and fails if any resolved crate declares a native `links` library, ends with `-sys`, appears in the banned native-build helper list (`cc`, `gcc`, `cmake`, `pkg-config`, `bindgen`, `cbindgen`, `cxx`, `cxx-build`, `autocxx`, `autocxx-build`, `autotools`, `meson`, `nasm-rs`, `clang-sys`, `vcpkg`, `system-deps`, `link-cplusplus`, `libloading`), or defines a `custom-build` (`build.rs`) target outside the audited pure-Rust allowlist.
+- `tools/release/notices.sh` / [`tools/release/notices.py`](../tools/release/notices.py) regenerates `THIRD-PARTY-NOTICES` from `cargo metadata --locked` across `x86_64`, `aarch64`, and `armv7` musl targets, including crate `NOTICE*` files and the vendored Apache-2.0 attribution for `src/crypto/stitched/` (`--check` fails if out of date; `--self-test` verifies license/notice selection and vendored assembly checks).
+- `tools/release/release-notes.py --self-test` validates Keep-a-Changelog section extraction from `CHANGELOG.md` and container tag formatting (including prerelease tags).
+- `tools/release/test-check-archive.sh` tests [`tools/release/check-archive.py`](../tools/release/check-archive.py) against synthetic valid and malformed OCI tarballs (wrong arch, missing `manifest.json`, non-empty `Entrypoint`, nested BuildKit attestation index, path traversal, digest mismatches, missing required container files).
 
 ---
 
 ## 3. Container entrypoint tests
 
-Non-root POSIX shell tests exercise [`docker/entrypoint.sh`](../docker/entrypoint.sh) using lightweight stand-ins for `amnezia-rs`, `ip`, `iptables-legacy`, and `ip6tables-legacy`:
+POSIX shell tests exercise [`docker/entrypoint.sh`](../docker/entrypoint.sh) using lightweight stand-ins for `amnezia-rs`, `ip`, `iptables-legacy`, and `ip6tables-legacy`, plus a real-kernel isolated network-namespace suite:
 
 ```sh
-for t in tests/container/*.sh; do sh "$t" || exit 1; done
+for t in tests/container/*.sh; do AWG_REQUIRE_NETNS=1 sh "$t" || exit 1; done
 ```
 
 Suites:
-- `tests/container/entrypoint_flow.sh` — client startup flow, `WG_MTU` precedence, `AWG_NAT=off`, MSS rule cleanup/re-clamping, error exits.
-- `tests/container/entrypoint_mtu.sh` — MTU overhead arithmetic (`derive_mtu`, `select_mtu`), IPv4/IPv6 limits, validation errors.
-- `tests/container/entrypoint_profile.sh` — `AWG_KEY`, `/config` single-file detection, raw UAPI bypass, invalid `AWG_MODE`/`AWG_NAT`, baked fallback.
-- `tests/container/entrypoint_server.sh` — `AWG_MODE=server`, multi-peer `.conf`, egress `MASQUERADE`, `AWG_NAT=off`, ignoring `0.0.0.0/0` and `::/0`, IPv6 egress NAT + MSS6.
+- `tests/container/entrypoint_flow.sh` — client startup flow, `WG_MTU` precedence, `AWG_NAT=auto|on|off`, independent `mangle` MSS clamping and stale rule cleanup, split-default and endpoint-overlap pinning, `AWG_BLOCK_UNROUTED_FAMILY`, secret cleanup, signal/error exits.
+- `tests/container/entrypoint_mtu.sh` — MTU overhead arithmetic (`derive_mtu`, `select_mtu`), leading-zero decimal handling, handshake-collision boundary tightening, IPv4/IPv6 limits, validation errors.
+- `tests/container/entrypoint_profile.sh` — `AWG_KEY` (`unset` after conversion), `/config` single-file detection, raw UAPI bypass (LF/blank-line checks and no baked `.addr` inheritance), invalid `AWG_IFACE`/`AWG_MODE`/`AWG_NAT`/`AWG_BLOCK_UNROUTED_FAMILY`, baked fallback.
+- `tests/container/entrypoint_server.sh` — `AWG_MODE=server`, multi-peer `.conf`, egress `MASQUERADE`, `AWG_NAT=on|off`, ignoring `0.0.0.0/0`, `::/0`, and default-covering split prefixes, IPv6 egress NAT + MSS6.
+- `tests/container/entrypoint_sidecar_netns.sh` — real kernel route selection (`ip route get` / `ip -6 route get`) inside an isolated `unshare` namespace (with `sudo -n unshare` fallback; fails closed when `AWG_REQUIRE_NETNS=1` or `CI=true` if namespaces are unavailable), verifying multi-metric default flushing, single-family unrouted-family blocking, P2P/`onlink`/multi-peer/restart endpoint pinning, and fail-closed tunnel loss in a surviving sidecar namespace.
 
 ---
 
@@ -72,7 +76,7 @@ The live netns interop, soak, and performance scripts test `amnezia-rs` against 
 bash tools/bootstrap-refs.sh
 ```
 
-Requirements for E2E harnesses: `go`, `ip` (`iproute2`), `ping`, `socat`, `unshare`, `xxd`, `base64`, `awk`, `python3`, `timeout`, plus `iperf3` (required by `soak.sh` and `bench.sh`; optional in `awg_e2e.sh`). Each script runs inside a fresh `unshare -Urmnp --fork --mount-proc --map-root-user` namespace (or passwordless `sudo` fallback) with a private `tmpfs` over `/run` so nothing touches host interfaces, `/var/run/amneziawg`, or system processes.
+Requirements for E2E harnesses: `go`, `ip` (`iproute2`), `ping`, `socat`, `unshare`, `wireguard-tools` (`wg`, or a built `third_party/amneziawg-tools/src/wg`), `xxd`, `base64`, `awk`, `python3`, `timeout`, plus `iperf3` (required by `soak.sh` and `bench.sh`; optional in `awg_e2e.sh`). Each script runs inside a fresh `unshare -Urmnp --fork --mount-proc --map-root-user` namespace (or passwordless `sudo` fallback) with a private `tmpfs` over `/run` so nothing touches host interfaces, `/var/run/amneziawg`, or system processes.
 
 Build the static `x86_64` musl binary beforehand (or let the scripts build it automatically):
 
@@ -139,10 +143,11 @@ cargo bench --bench dataplane
 
 ### Isolated namespace throughput & CPU benchmark (`tests/perf/bench.sh`)
 
-Measures TCP (`-P 1` or `-P 4`) and 1 Gbit/s UDP throughput, packet loss, and summed per-thread daemon CPU across selectable pairs:
+Measures TCP (`-P 1` or `-P 4`) and 1 Gbit/s UDP throughput, packet loss, and summed per-thread daemon CPU across selectable pairs. Pass `WG_MTU=1420` to reproduce the `README.md` benchmark table (otherwise `amnezia-rs` defaults to `WG_MTU=1280`):
 
 ```sh
-# Full AWG 4-stream TCP + 1G UDP comparison (3 runs per cell, 5s each)
+# Full AWG 4-stream TCP + 1G UDP comparison (3 runs per cell, 5s each, tunnel MTU 1420)
+WG_MTU=1420 \
 AWG_PERF_CONFIGS="go-go-awg rust-go-awg go-rust-awg rust-rust-awg" \
 AWG_PERF_TCP_STREAMS=4 \
 AWG_PERF_DURATION=5 \
@@ -150,7 +155,8 @@ AWG_PERF_RUNS=3 \
 AWG_PERF_UDP_BW=1G \
   bash tests/perf/bench.sh
 
-# Pure WireGuard 1-stream comparison
+# Pure WireGuard 1-stream comparison (tunnel MTU 1420)
+WG_MTU=1420 \
 AWG_PERF_CONFIGS="go-go-pure rust-go-pure go-rust-pure rust-rust-pure" \
 AWG_PERF_TCP_STREAMS=1 \
 AWG_PERF_DURATION=5 \

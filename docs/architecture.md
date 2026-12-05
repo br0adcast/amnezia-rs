@@ -23,11 +23,11 @@ When `WG_WORKERS == 1`, `Device::run` polls the TUN, UDP IPv4/IPv6, netlink, UAP
    ┌───────────────────────────┴───────────────────────────────┐
    │                                                           │
    ▼                                                           ▼
-┌──────────────────────┐    SealWork    ┌──────────────────────────────┐
-│ awg-tun (TX reader)  │───────────────►│ awg-crypto-0 .. awg-crypto-N │
-│ TUN batch read +     │                │ Shared Pool (AEAD seal/open) │
-│ GSO split_into +     │◄───────────────┤ (sender/writer also help     │
-│ AllowedIPs + Header  │    outbox      │  drain queued jobs inline)   │
+┌──────────────────────┐    SealJob     ┌──────────────────────────────┐
+│ awg-tun (TX reader)  │───────────────►│ awg-crypto-0..N-1            │
+│ TUN batch read +     │                │ Shared Pool (SealJob /       │
+│ GSO split_into +     │◄───────────────┤ OpenJob: headers/HP/AEAD;    │
+│ AllowedIPs + SealPlan│    outbox      │ tun/udp/writer also help)    │
 └──────────┬───────────┘                └──────────────▲───────────────┘
            │ sendmmsg (GSO)                            │ OpenJob
            ▼                                           │
@@ -50,21 +50,21 @@ When `WG_WORKERS == 1`, `Device::run` polls the TUN, UDP IPv4/IPv6, netlink, UAP
 ### Thread responsibilities
 
 1. **Control thread (`Device::run` in `src/device/run.rs`, `src/device/device.rs`):**
-   - Owns `Device` exclusively; executes UAPI `get`/`set` atomically (`src/ipc.rs`), Noise-IK handshake initiation/response (`src/device/noise.rs`), cookie MAC1/MAC2 verification (`src/device/cookie.rs`), under-load `RateLimiter` (`src/device/ratelimiter.rs`), timer heap (`src/device/timers.rs`), and netlink link-MTU / route watches (`src/device/link.rs`, `src/device/route.rs`).
-   - Publishes immutable routing/peer views as `Arc<Snapshot>` via `DataShared` (`src/device/snapshot.rs`, `src/device/dataplane.rs`). Data threads only touch `DataShared` or send batched events (`WorkerSink` folding keepalive/data timers over `ACTIVITY_INTERVAL = 1 ms`) back through `EventSender` + `eventfd`.
+   - Owns `Device` exclusively; executes UAPI `get`/`set` atomically (`src/ipc.rs`), Noise-IK handshake initiation/response (`src/device/noise.rs`), cookie MAC1/MAC2 verification (`src/device/cookie.rs`), under-load `RateLimiter` (`src/device/ratelimiter.rs`), ordered timer set (`BTreeSet<Deadline>` + `HashMap` in `src/device/timers.rs`), and netlink link-MTU / route watches (`src/device/link.rs`, `src/device/route.rs`).
+   - Publishes immutable routing/peer views as `Arc<Snapshot>` via `DataShared` (`src/device/snapshot.rs`, `src/device/dataplane.rs`, guarded by an atomic `snapshot_gen` to avoid mutex contention on unknown-receiver floods). Data threads only touch `DataShared` or send batched events (`WorkerSink` folding keepalive/data timers over `ACTIVITY_INTERVAL = 1 ms`) back through `EventSender` + `eventfd`.
 2. **`awg-tun` (TX reader, `src/device/send.rs`):**
    - Drains up to `128` packets/super-packets per wake from `/dev/net/tun` (`TunDrain::stage_read`), splitting kernel `IFF_VNET_HDR` TCP GSO super-packets directly into `Pipeline` buffers via `gso::split_into` with zero intermediate packet-body copy.
-   - Looks up peers in `AllowedIPs`, appends `S4` + content padding + random trailer + 16-byte header + header protection, and queues `SealWork` onto `Pool`.
-   - `Pipeline` preserves strict per-peer nonce transmission ordering and drains sealed containers via `sendmmsg` grouped by `(Endpoint, Source, segment_size)` (`UdpBind::send_grouped`).
+   - Looks up peers in `AllowedIPs`, prepares a `SealPlan` (reserving the active keypair and contiguous nonces), and queues `SealJob`s onto `Pool`. Inside `SealJob::seal` (executed on `Pool` workers or inline when helping), each transport datagram prepends `S4` random bytes before the 16-byte header, adds content padding (`content_padding_addition`, or zeroed content padding inside the AEAD payload when `random_trailers` is enabled, or WireGuard 16-byte multiple padding, plus handshake-size collision avoidance), seals the payload with AEAD, and applies raw ChaCha20 header protection over the 16-byte header.
+   - `Pipeline` preserves strict per-peer nonce transmission ordering (including control-thread staged-packet drains woken via a dedicated `eventfd` in worker mode) and drains sealed containers via `sendmmsg` grouped by `(Endpoint, Source, segment_size)` (`UdpBind::send_grouped`).
 3. **`awg-udp` (RX reader, `src/device/receive.rs`):**
-   - Drains up to `128` datagrams per wake via `recvmmsg` (`RECV_BATCH`), recording `IP_PKTINFO`/`IPV6_PKTINFO` sticky `Source` and `UDP_GRO` segment strides (`src/conn/cmsg.rs`).
-   - Runs `unmask`: derives the raw ChaCha20 header-protection keystream from `packet[..12]`, classifies `H1`–`H4` types and strips `S1`–`S4` padding + random trailers.
-   - Routes handshake/cookie messages to the control thread (`admit_handshake`, bounded by `QUEUE_HANDSHAKE_SIZE = 1024`).
+   - Drains up to `UDP_RECV_BATCH = 128` datagrams per wake by looping `recvmmsg` calls of `RECV_BATCH = 8` datagrams each (`src/conn.rs`, `src/device/receive.rs`), recording `IP_PKTINFO`/`IPV6_PKTINFO` sticky `Source` and `UDP_GRO` segment strides (`src/conn/cmsg.rs`).
+   - Runs `unmask`: derives the raw ChaCha20 header-protection keystream from `packet[..12]`, classifies `H1`–`H4` types, strips `S1`–`S4` prefix padding, and strips unencrypted random trailers on handshake/cookie messages (for transport packets, `random_trailers` adds zeroed content padding inside the AEAD payload rather than an unencrypted trailer).
+   - Pre-filters handshakes/cookies on the RX thread in worker mode (`MAC1` check via `Snapshot::mac1_key` for initiations/responses; `index_table` receiver lookup for cookies) before admitting them to the control thread (`admit_handshake`, bounded by `QUEUE_HANDSHAKE_SIZE = 1024`).
    - Resolves transport sessions once per unique `receiver` index per batch (`SessionEntry` lookup table), and pushes jobs onto `RxLine` (capped at `RX_BATCHES = 8` in-flight batches). Batches up to `RX_JOB_ITEMS` (`16`) transport items use `OpenBatch::Inline`, avoiding per-job `Arc`/`Mutex` wrapping.
 4. **`awg-tun-write` (RX writer, `src/device/receive.rs`):**
-   - Pulls ordered batches from `RxLine`, awaits `OpenJob`s (using conditional Dekker `SeqCst` `.unpark()` to avoid unnecessary wakeups), locks `Keypair::replay_filter()` once per contiguous same-session run, validates RFC 6479 replay windows and `AllowedIPs` source prefixes, and passes decrypted TCP streams through `Coalescer` into `/dev/net/tun`.
+   - Pulls ordered batches from `RxLine`, awaits `OpenJob`s (using conditional Dekker `SeqCst` `.unpark()` to avoid unnecessary wakeups), locks `Keypair::replay_filter()` once per contiguous same-session run, validates RFC 6479 replay windows (8,128-packet `128 × 64-bit` ring with 64-bit counters) and `AllowedIPs` source prefixes, and passes decrypted TCP streams through `Coalescer` into `/dev/net/tun`.
 5. **`awg-crypto-0..N-1` (`src/device/pool.rs`):**
-   - Work-stealing / shared-queue crypto workers sealing outbound `SealWork` and opening inbound `OpenJob` batches. `awg-tun` and `awg-tun-write` also help execute queued jobs on their own threads if waiting on a head job.
+   - Shared-queue crypto workers (`Mutex<VecDeque<Task>>` + `Condvar`) sealing outbound `SealJob`s and opening inbound `OpenJob` batches. `awg-tun`, `awg-udp`, and `awg-tun-write` all help execute queued tasks inline via `pool.run_one()` whenever waiting on a head job or a recycled RX batch.
 
 ---
 
@@ -79,8 +79,8 @@ When `WG_WORKERS == 1`, `Device::run` polls the TUN, UDP IPv4/IPv6, netlink, UAP
 ## 3. Cryptography, memory safety & CSPRNG
 
 - **Pure-Rust crate graph (`Cargo.toml`, `deny.toml`):** Zero C/C++ crates and zero `cc` build scripts.
-- **Stitched ChaCha20-Poly1305 (`src/crypto/stitched.rs`, `src/crypto/stitched/`):** Pregenerated BoringSSL assembly (`x86_64` SSE4.1/AVX2 and `aarch64` NEON) assembled directly by `rustc` via `core::arch::global_asm!`, with a portable fallback via `chacha20poly1305` and a 3-limb 64-bit Poly1305 implementation (`src/crypto/poly1305.rs`). `Keypair` caches pre-built `send_cipher` and `recv_cipher` instances at handshake completion.
-- **Key types & comparisons (`src/crypto.rs`):** `PrivateKey`, `PresharedKey`, and `HeaderCipherKey` use `constant_time_eq` and `volatile_zero` wiping; `HeaderCipherKey` caches `!is_zero` at construction; `PublicKey` uses fast slice equality (eliminating constant-time overhead on peer-map lookups).
+- **Stitched ChaCha20-Poly1305 (`src/crypto/stitched.rs`, `src/crypto/stitched/`):** Pregenerated BoringSSL assembly (`x86_64` SSE4.1/AVX2 and `aarch64` NEON) assembled directly by `rustc` via `core::arch::global_asm!`, with a pure-Rust portable fallback using the `chacha20` crate and a 3-limb 64-bit Poly1305 implementation (`src/crypto/poly1305.rs`). The `chacha20poly1305` crate is used for XChaCha20-Poly1305 cookie encryption (`XChaCha20Poly1305Cipher`). `Keypair` caches pre-built `send_cipher` and `recv_cipher` instances at handshake completion.
+- **Key types, zeroization & comparisons (`src/crypto.rs`):** `PrivateKey`, `PresharedKey`, and `HeaderCipherKey` use `constant_time_eq`, redacted `Debug`, and explicit `volatile_zero` wiping; `HeaderCipherKey` caches `!is_zero` at construction; `PublicKey` uses fast slice equality (eliminating constant-time overhead on peer-map lookups). The RustCrypto crates (`chacha20`, `chacha20poly1305`, `poly1305`, `blake2`) enable their `zeroize` features, and secret containers (`ConfigFile`, `Stage`, `StagedPeer`, `UapiConn`, `UapiRequest`, `Conversion`, `NativeInterface`, `NativePeer`, `AwgParams`, `Keypair`, `Handshake`, `CookieChecker`, `CookieGenerator`, `ChaCha20Poly1305Cipher`) wipe secret fields on `Drop` or `Device::close()` (with startup `ConfigFile` dropped before `device.run()`). Note that `PrivateKey`/`PresharedKey`/`HeaderCipherKey` remain `Copy` value types, and the vendored `x86_64` stitched assembly epilogue does not zero its 320-byte stack spill frame.
 - **Fast-key-erasure CSPRNG (`src/util.rs`):** `CryptoReserve` maintains a thread-local 4 KiB ChaCha20 CSPRNG seeded from OS `getrandom`, rotating its 256-bit key on every 4 KiB refill (`write_keystream` + `write_volatile` state wipe), re-seeding from OS `getrandom` every 4096 refills (`16 MiB`), wiping handed-out slices immediately, and zeroing state on `Drop`.
 - **Allocator (`src/lib.rs`):** Uses `dlmalloc::GlobalDlmalloc` to avoid musl `mallocng` `mmap`/`munmap` churn on transient packet buffers.
 
@@ -88,7 +88,7 @@ When `WG_WORKERS == 1`, `Device::run` polls the TUN, UDP IPv4/IPv6, netlink, UAP
 
 ## 4. Rate limiter, sticky sockets & radix trie
 
-- **Per-source handshake rate limiter (`src/device/ratelimiter.rs`):** Token bucket per source `IpAddr` allowing `20` packets/sec and bursts of `5` with `1s` idle eviction (`RateLimiter::gc`, scheduled via `next_gc_deadline` only when non-empty). Applied when `!disable_cookies && device.is_under_load(now)` (`handshake_backlog >= QUEUE_HANDSHAKE_SIZE / 8`, held for `1s`) after MAC2 verification.
+- **Per-source handshake rate limiter (`src/device/ratelimiter.rs`):** Token bucket per source IPv4 `/32` or IPv6 `/64` prefix (unmapping IPv4-mapped IPv6) allowing `20` packets/sec and bursts of `5` with `1s` idle eviction (`RateLimiter::gc`, scheduled via `next_gc_deadline` only when non-empty) and a hard `MAX_ENTRIES = 8192` bucket cap (emergency GC sweep and fail-closed rejection when full). Applied when `!disable_cookies && device.is_under_load(now)` (`handshake_backlog >= QUEUE_HANDSHAKE_SIZE / 8`, held for `1s`) after MAC2 verification; a separate `RateLimiter` also throttles cookie replies.
 - **Sticky sockets (`src/conn.rs`, `src/device/peer.rs`):** Captures `IP_PKTINFO`/`IPV6_PKTINFO` `Source { addr, ifindex }` per received datagram and passes it back via `cmsg` on reply; cleared automatically on route change (`route.rs`), handshake retry, new handshake, socket rebind/fwmark change, or kernel send refusal. `Peer::set_endpoint_ref` checks under a read lock first to avoid write-lock contention or `Endpoint` cloning when the peer address is unchanged.
 - **`AllowedIPs` radix trie (`src/device/allowedips.rs`):** Dual IPv4/IPv6 arena-indexed binary radix tries (`Vec<Option<Node<T>>>` + free list) reproducing Go's longest-prefix lookup and path-compression removal without raw pointers.
 

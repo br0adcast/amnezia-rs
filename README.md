@@ -19,9 +19,9 @@ It is published as open source under the [MIT License](LICENSE) with no warranty
 - **Client and multi-peer server modes:** Runs both as a client and as a multi-peer responder (`ListenPort`, `0..N` peers, dynamic endpoint learning). The universal Alpine container handles `AWG_MODE=client` and `AWG_MODE=server`, NAT, bidirectional TCP MSS clamping, and routing automatically.
 - **Built-in profile converter (`amnezia-rs convert`):** Converts AmneziaWG client or server `.conf` files, Amnezia JSON exports, and `vpn://` keys into validated daemon `--config` files and tunnel address lists.
 - **Multi-threaded Linux dataplane:** Separates TUN reads (`awg-tun`), UDP socket reads (`awg-udp`), TUN writes (`awg-tun-write`), and crypto workers (`awg-crypto-N`), with `sendmmsg`/`recvmmsg` batching, `IFF_VNET_HDR` + UDP GSO/GRO + userspace TCP coalescing, and Linux sticky sockets (`IP_PKTINFO`/`IPV6_PKTINFO`).
-- **Under-load handshake rate limiter:** Enforces a per-source IP token bucket (`20 pkt/s`, burst `5`, `1s` idle eviction) under handshake load after MAC2 verification, matching `amneziawg-go` (`disable_cookies` bypasses it when configured).
-- **Pure-Rust crate policy & stitched assembly:** [`deny.toml`](deny.toml) bans native C/C++ build helpers (`cc`, `cmake`, `pkg-config`, `bindgen`, `cxx`, etc.), and CI runs [`tools/release/check-pure-rust.py`](tools/release/check-pure-rust.py) across all three Linux musl targets to reject any `*-sys` crate or native `links` attribute. ChaCha20-Poly1305 uses pregenerated BoringSSL stitched assembly (`x86_64` SSE4.1/AVX2 and `aarch64` NEON via `core::arch::global_asm!`) with a pure-Rust portable fallback.
-- **Small static footprint:** Compiles to a stripped static-pie musl binary (~`1.22 MiB` on `x86_64`) and RouterOS-compatible OCI image tarballs for `amd64`, `arm64`, and `armv7`.
+- **Under-load handshake rate limiter:** Enforces a per-source token bucket (IPv4 `/32` or IPv6 `/64` prefix, `20 pkt/s`, burst `5`, `1s` idle eviction, bounded at `8,192` entries) under handshake load after MAC2 verification (`disable_cookies` bypasses it when configured).
+- **Pure-Rust crate policy & stitched assembly:** [`deny.toml`](deny.toml) bans native C/C++ build helpers (`cc`, `cmake`, `pkg-config`, `bindgen`, `cxx`, etc.), and CI runs [`tools/release/check-pure-rust.py`](tools/release/check-pure-rust.py) across all three Linux musl targets to reject any `*-sys` crate, native `links` attribute, or unaudited `build.rs`. ChaCha20-Poly1305 uses pregenerated BoringSSL stitched assembly (`x86_64` SSE4.1/AVX2 and `aarch64` NEON via `core::arch::global_asm!`) with a pure-Rust portable fallback.
+- **Small static footprint:** Compiles to a stripped static-pie musl binary (~`1.3 MiB` on `x86_64`) and RouterOS-compatible OCI image tarballs for `amd64`, `arm64`, and `armv7`.
 
 ## Performance
 
@@ -38,7 +38,7 @@ Measured on a virtualized Linux host across isolated `unshare` network namespace
 
 - **~37% higher TCP 4-stream throughput** at **~34% lower CPU per Gbit/s**, and **~2.3x lower CPU on 1 Gbit/s UDP** with `0.000%` loss compared to `amneziawg-go` in the same full-AWG test harness.
 - Mixed pairs (`amnezia-rs <-> amneziawg-go`) reach `11.0–12.5 Gbit/s` TCP across both initiator and responder roles.
-- Static-pie musl `x86_64` release binary size: **`1,283,896` bytes (`1.22 MiB`)**.
+- Static-pie musl `x86_64` release binary size: **~`1.3 MiB`** (`1,341,240` bytes).
 
 See [`docs/testing-and-benchmarking.md`](docs/testing-and-benchmarking.md) for microbenchmark (`cargo bench --bench dataplane`) and `tests/perf/bench.sh` instructions.
 
@@ -128,7 +128,7 @@ amnezia-rs --help
 | `WG_WORKERS` | `min(cpus, 2)` | Crypto pool threads (`1..=64`). `1` runs the dataplane inline on the control thread. |
 | `WG_UDP_OFFLOAD` | `1` | `1` enables kernel UDP GSO/GRO offloads when supported; `0` disables them. |
 
-Container-specific variables (`AWG_MODE`, `AWG_KEY`, `AWG_NAT`, `AWG_IFACE`, `AWG_ADDR`) are documented in [`docs/docker.md`](docs/docker.md).
+Container-specific variables (`AWG_MODE`, `AWG_KEY`, `AWG_NAT`, `AWG_BLOCK_UNROUTED_FAMILY`, `AWG_IFACE`, `AWG_ADDR`) are documented in [`docs/docker.md`](docs/docker.md).
 
 ### `convert` inputs & `--config` format
 
