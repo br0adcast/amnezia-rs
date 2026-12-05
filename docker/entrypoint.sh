@@ -1339,6 +1339,7 @@ stop_exit_rc=143
 daemon_pid=""
 daemon_reaped=0
 daemon_rc=0
+phase1_started=0
 
 forward_stop() {
     _fs_sig=${1:-TERM}
@@ -1375,8 +1376,12 @@ wait_daemon() {
 abort_if_stopping() {
     [ "$stop_requested" = 1 ] || return 0
     log "aborting setup because stop was requested"
-    if [ "${client_full_tunnel:-0}" = 1 ] && command -v block_full_tunnel_defaults >/dev/null 2>&1; then
-        block_full_tunnel_defaults
+    if [ "${client_full_tunnel:-0}" = 1 ]; then
+        if [ "${phase1_started:-0}" = 1 ]; then
+            block_full_tunnel_defaults
+        elif command -v block_full_tunnel_defaults_if_safe >/dev/null 2>&1; then
+            block_full_tunnel_defaults_if_safe
+        fi
     fi
     if [ -n "${daemon_pid:-}" ]; then
         kill -TERM "$daemon_pid" 2>/dev/null
@@ -1528,23 +1533,86 @@ done <<EOF
 $uapi_summary
 EOF
 
+client_full_tunnel=0
+if [ "$AWG_MODE" = client ] && { [ "$full_v4" = 1 ] || [ "$full_v6" = 1 ]; }; then
+    client_full_tunnel=1
+fi
+
+# --- Fail-closed routing helpers (defined as soon as full-tunnel intent is known) ---
+
+# Best-effort default flush used during fail-closed teardown on setup errors.
+flush_default_routes_best_effort() {
+    _fb_tries=0
+    while [ "$_fb_tries" -lt 32 ]; do
+        _fb_has=$(ip $1 route show default 2>/dev/null | awk '$1 == "default" { print 1; exit }')
+        [ "$_fb_has" = 1 ] || break
+        ip $1 route del default 2>/dev/null || break
+        _fb_tries=$((_fb_tries + 1))
+    done
+}
+
+# Flushes underlay defaults and installs `unreachable` guards for full-tunnel
+# client families so a surviving sidecar namespace never falls back to underlay.
+block_full_tunnel_defaults() {
+    [ "${client_full_tunnel:-0}" = 1 ] || return 0
+    if [ "$full_v4" = 1 ] || [ "$AWG_BLOCK_UNROUTED_FAMILY" = on ]; then
+        flush_default_routes_best_effort ""
+        ip route replace unreachable 0.0.0.0/0 2>/dev/null || true
+    fi
+    if ! ipv6_disabled_in_kernel; then
+        if [ "$full_v6" = 1 ] || [ "$AWG_BLOCK_UNROUTED_FAMILY" = on ]; then
+            flush_default_routes_best_effort "-6"
+            ip -6 route replace unreachable ::/0 2>/dev/null || true
+        fi
+    fi
+}
+
+# Pre-daemon fail-closed guard for validation failures after full-tunnel intent
+# is known: blocks underlay defaults unless $IFACE already exists (preserving
+# any live tunnel or other daemon already owning $IFACE).
+block_full_tunnel_defaults_if_safe() {
+    [ "${client_full_tunnel:-0}" = 1 ] || return 0
+    if ip link show "$IFACE" >/dev/null 2>&1; then
+        return 0
+    fi
+    block_full_tunnel_defaults
+}
+
+# Fatal network/routing error handler: in client full-tunnel mode, ensure
+# underlay default routes are flushed and blocked so a shared sidecar netns
+# never fails open after an error, then stop and reap the daemon.
+fail_setup() {
+    _fs_rc=${2:-1}
+    log "FATAL: $1"
+    block_full_tunnel_defaults
+    if [ -n "${daemon_pid:-}" ] && [ "$daemon_reaped" = 0 ]; then
+        kill -TERM "$daemon_pid" 2>/dev/null
+        wait "$daemon_pid" 2>/dev/null
+        daemon_reaped=1
+    fi
+    exit "$_fs_rc"
+}
+
+fail_route() { fail_setup "$1"; }
+
 if [ -n "$exact_ep_conflict" ]; then
     _ec_pfx=${exact_ep_conflict%% *}
     _ec_ep=${exact_ep_conflict#* }
     log "FATAL: allowed_ip $_ec_pfx matches active peer endpoint $_ec_ep (would loop outer UDP into $IFACE)"
+    block_full_tunnel_defaults_if_safe
     exit 1
 fi
 
-client_full_tunnel=0
-if [ "$AWG_MODE" = client ] && { [ "$full_v4" = 1 ] || [ "$full_v6" = 1 ]; }; then
-    client_full_tunnel=1
+if [ "$client_full_tunnel" = 1 ]; then
     if [ -n "$endpoints_other" ]; then
         _bad_ep=${endpoints_other%% *}
         log "FATAL: full-tunnel routing requires numeric peer endpoints (got $_bad_ep)"
+        block_full_tunnel_defaults_if_safe
         exit 1
     fi
     if [ -z "$endpoints_v4" ] && [ -z "$endpoints_v6" ]; then
         log "FATAL: full-tunnel routing requires a numeric peer endpoint (got none)"
+        block_full_tunnel_defaults_if_safe
         exit 1
     fi
 fi
@@ -1614,6 +1682,7 @@ late_line=$(late_mtu_line "$CONF")
 if [ -n "$late_line" ]; then
     log "FATAL: $late_line is not the first line of $CONF; the daemon takes a"
     log "       mtu= line only there"
+    block_full_tunnel_defaults_if_safe
     exit 1
 fi
 read -r WG_MTU verdict fit <<EOF
@@ -1622,11 +1691,13 @@ EOF
 case "$verdict" in
     bad-environment)
         log "FATAL: WG_MTU=$env_mtu is not an MTU: expected an integer from 68 to 65535"
+        block_full_tunnel_defaults_if_safe
         exit 1
         ;;
     bad-profile)
         log "FATAL: $CONF starts with $profile_line, which is not an MTU:"
         log "       expected an integer from 68 to 65535"
+        block_full_tunnel_defaults_if_safe
         exit 1
         ;;
 esac
@@ -1635,56 +1706,12 @@ detail="underlay $underlay, outer headers $outer, s4 $s4, max content padding $p
 log_mtu "$WG_MTU" "$verdict" "$fit" "$underlay" "$detail" "$tunnel_v6"
 
 # Refuse to proceed if $IFACE already exists (stale link or another daemon).
+# Do not flush/block routes here so an existing live tunnel is not disrupted.
 if ip link show "$IFACE" >/dev/null 2>&1; then
     log "FATAL: $IFACE already exists before daemon start"
     exit 1
 fi
-
-# --- Fail-closed routing helpers (installed BEFORE daemon launch) ---
-
-# Best-effort default flush used during fail-closed teardown on setup errors.
-flush_default_routes_best_effort() {
-    _fb_tries=0
-    while [ "$_fb_tries" -lt 32 ]; do
-        _fb_has=$(ip $1 route show default 2>/dev/null | awk '$1 == "default" { print 1; exit }')
-        [ "$_fb_has" = 1 ] || break
-        ip $1 route del default 2>/dev/null || break
-        _fb_tries=$((_fb_tries + 1))
-    done
-}
-
-# Flushes underlay defaults and installs `unreachable` guards for full-tunnel
-# client families so a surviving sidecar namespace never falls back to underlay.
-block_full_tunnel_defaults() {
-    [ "${client_full_tunnel:-0}" = 1 ] || return 0
-    if [ "$full_v4" = 1 ] || [ "$AWG_BLOCK_UNROUTED_FAMILY" = on ]; then
-        flush_default_routes_best_effort ""
-        ip route replace unreachable 0.0.0.0/0 2>/dev/null || true
-    fi
-    if ! ipv6_disabled_in_kernel; then
-        if [ "$full_v6" = 1 ] || [ "$AWG_BLOCK_UNROUTED_FAMILY" = on ]; then
-            flush_default_routes_best_effort "-6"
-            ip -6 route replace unreachable ::/0 2>/dev/null || true
-        fi
-    fi
-}
-
-# Fatal network/routing error handler: in client full-tunnel mode, ensure
-# underlay default routes are flushed and blocked so a shared sidecar netns
-# never fails open after an error, then stop and reap the daemon.
-fail_setup() {
-    _fs_rc=${2:-1}
-    log "FATAL: $1"
-    block_full_tunnel_defaults
-    if [ -n "${daemon_pid:-}" ] && [ "$daemon_reaped" = 0 ]; then
-        kill -TERM "$daemon_pid" 2>/dev/null
-        wait "$daemon_pid" 2>/dev/null
-        daemon_reaped=1
-    fi
-    exit "$_fs_rc"
-}
-
-fail_route() { fail_setup "$1"; }
+phase1_started=1
 
 # Extracts "<gw>|<dev>|<onlink>" from the first default route for family `$1`
 # ("" or "-6"). Filters `$1 == "default"` because BusyBox `ip route show default`

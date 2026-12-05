@@ -69,13 +69,15 @@ if [ "$1" = convert ]; then
     esac
     exit 0
 fi
-# Record interface creation, env visibility of AWG_KEY, and config mode while alive.
-: > "$T/link.$2"
+# Record env visibility of AWG_KEY, config mode, and invocation BEFORE creating
+# the link marker (matching the real daemon, which reads `--config` before
+# creating the TUN device, after which entrypoint.sh removes runtime secrets).
 echo "AWG_KEY=${AWG_KEY:-unset}" >> "$T/daemon_env"
 if [ -n "${4:-}" ] && [ -e "$4" ]; then
     stat -c %a "$4" >> "$T/daemon_conf_mode"
 fi
 echo "WG_MTU=${WG_MTU:-unset} $*" >> "$T/daemon"
+: > "$T/link.$2"
 if [ "${PROFILE_DAEMON_LIVE:-0}" = 1 ]; then
     # Stay alive after creating $IFACE and verify entrypoint removes converted
     # runtime secrets (.conf and .addr) while the daemon is still running.
