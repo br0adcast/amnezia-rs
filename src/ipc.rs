@@ -25,7 +25,7 @@ use std::io;
 use std::net::IpAddr;
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
@@ -1488,6 +1488,53 @@ fn verify_bound_socket_path(fd: RawFd, path: &Path) -> io::Result<(u64, u64)> {
     Ok(supplied_id)
 }
 
+/// Validates that `dir` is an existing directory (not a symlink) owned by the
+/// current effective user and not group- or world-writable.
+fn validate_uapi_dir(dir: &Path) -> io::Result<()> {
+    let raw = dir.as_os_str().as_bytes();
+    let trimmed = if raw.iter().all(|&b| b == b'/') && !raw.is_empty() {
+        &raw[..1]
+    } else {
+        let mut end = raw.len();
+        while end > 0 && raw[end - 1] == b'/' {
+            end -= 1;
+        }
+        &raw[..end]
+    };
+    let leaf = Path::new(OsStr::from_bytes(trimmed));
+    let meta = std::fs::symlink_metadata(leaf)?;
+    if !meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "UAPI socket directory must be a directory (not a symlink or file)",
+        ));
+    }
+    if (meta.mode() & 0o022) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "UAPI socket directory must not be group- or world-writable",
+        ));
+    }
+    // SAFETY: `geteuid` has no preconditions and always succeeds.
+    if meta.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "UAPI socket directory is not owned by the current user",
+        ));
+    }
+    Ok(())
+}
+
+/// Creates `dir` recursively with mode `0o755` and validates its ownership and
+/// permissions with [`validate_uapi_dir`].
+fn create_uapi_dir(dir: &Path) -> io::Result<()> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(dir)?;
+    validate_uapi_dir(dir)
+}
+
 impl UapiListener {
     /// The UAPI socket path for `iface` under `dir` (`sockPath`, `uapi_unix.go:31`).
     pub fn socket_path(iface: &str, dir: &Path) -> PathBuf {
@@ -1601,7 +1648,7 @@ impl UapiListener {
                 "invalid interface name",
             ));
         }
-        std::fs::create_dir_all(dir)?;
+        create_uapi_dir(dir)?;
         let path = UapiListener::socket_path(iface, dir);
         let path_bytes = path.as_os_str().as_bytes();
         if path_bytes.contains(&0) {
@@ -1669,7 +1716,13 @@ impl UapiListener {
             }
         }
         let file = if result.is_ok() {
-            socket_identity(&path).ok()
+            match socket_identity(&path) {
+                Ok(id) => Some(id),
+                Err(err) => {
+                    result = Err(err);
+                    None
+                }
+            }
         } else {
             None
         };
@@ -1844,7 +1897,7 @@ pub struct UapiConn {
     /// for, so that a large body arriving over many reads is scanned once
     /// rather than once per read.
     scanned: usize,
-    /// Last `parse_requests` call stopped at `MAX_UAPI_REQUESTS_PER_WAKE`.
+    /// Last parse batch stopped at `MAX_UAPI_REQUESTS_PER_WAKE`.
     parsed_capped: bool,
     /// Peer closed its write side; drain responses then close.
     read_closed: bool,
@@ -2030,105 +2083,79 @@ impl UapiConn {
         found.map(|index| from + index)
     }
 
-    /// Extracts up to [`MAX_UAPI_REQUESTS_PER_WAKE`] complete requests from the input buffer.
-    fn parse_requests(&mut self) -> Vec<UapiRequest> {
-        self.parsed_capped = false;
+    /// Parses the next complete UAPI request from `self.in_buf` without copying
+    /// `set=1` bodies. Call [`UapiConn::finish_parse_batch`] after draining a
+    /// wake's batch to wipe and compact consumed input bytes.
+    fn next_request(&mut self) -> Option<ParsedUapiRequest> {
         if self.closed || self.close_on_drain {
-            return Vec::new();
+            return None;
         }
-        let mut requests = Vec::new();
-        loop {
-            if requests.len() >= MAX_UAPI_REQUESTS_PER_WAKE {
-                self.parsed_capped = true;
-                break;
-            }
-            let start = self.in_pos;
-            // The first line, searched from where the last read left off.
-            let search_from = self.line_scanned.max(start);
-            let Some(newline) = self.find_newline(search_from) else {
-                self.line_scanned = self.in_buf.len();
-                break;
-            };
-            self.line_scanned = newline;
-            let header = &self.in_buf[start..newline];
+        let start = self.in_pos;
+        // The first line, searched from where the last read left off.
+        let search_from = self.line_scanned.max(start);
+        let Some(newline) = self.find_newline(search_from) else {
+            self.line_scanned = self.in_buf.len();
+            return None;
+        };
+        self.line_scanned = newline;
+        let header = &self.in_buf[start..newline];
 
-            if header == b"set=1" {
-                // The body ends at its first empty line: the first "\n\n"
-                // from the header's own newline on.
-                let from = self.scanned.max(newline);
-                let end = find_double_newline(&self.in_buf, from);
-                #[cfg(test)]
-                {
-                    self.examined += end.unwrap_or(self.in_buf.len()) - from;
-                }
-                match end {
-                    Some(end) => {
-                        let parsed = if start == 0 && end == self.in_buf.len() {
-                            // Single request spanning the whole buffer: take without cloning.
-                            let mut body = std::mem::take(&mut self.in_buf);
-                            let remaining = body.len() - (newline + 1);
-                            body.copy_within(newline + 1.., 0);
-                            crate::util::volatile_zero(&mut body[remaining..]);
-                            body.truncate(remaining);
-                            self.in_pos = 0;
-                            self.line_scanned = 0;
-                            self.scanned = 0;
-                            match String::from_utf8(body) {
-                                Ok(s) => Some(s),
-                                Err(err) => {
-                                    let mut raw = err.into_bytes();
-                                    crate::util::volatile_zero(&mut raw);
-                                    None
-                                }
-                            }
-                        } else {
-                            let body = std::str::from_utf8(&self.in_buf[newline + 1..end])
-                                .ok()
-                                .map(str::to_owned);
-                            self.in_pos = end;
-                            self.line_scanned = end;
-                            self.scanned = end;
-                            body
-                        };
-                        match parsed {
-                            Some(body) => requests.push(UapiRequest::Set(body)),
-                            None => requests.push(UapiRequest::InvalidSetUtf8),
-                        }
-                    }
-                    None => {
-                        // The last byte may be the first half of the "\n\n".
-                        self.scanned = self.in_buf.len() - 1;
-                        break;
-                    }
-                }
-            } else if header == b"get=1" {
-                if self.in_buf.len() < newline + 2 {
-                    break;
-                }
-                let next = self.in_buf[newline + 1];
-                self.in_pos = newline + 2;
-                self.line_scanned = self.in_pos;
-                self.scanned = self.in_pos;
-                if next != b'\n' {
-                    // `IpcHandle` reports a trailing byte as EINVAL and keeps
-                    // the connection open (`uapi.go:757-768`).
-                    requests.push(UapiRequest::InvalidGetTrailing(next));
-                } else {
-                    requests.push(UapiRequest::Get);
-                }
-            } else {
-                // Unknown operation: log without echoing raw bytes (a caller
-                // might accidentally pipe a config starting with `private_key=`)
-                // and close without a response (`uapi.go:770-772`).
-                requests.push(UapiRequest::InvalidOperation);
-                self.close_on_drain = true;
-                crate::util::volatile_zero(&mut self.in_buf);
-                self.in_buf = Vec::new();
-                self.in_pos = 0;
-                self.line_scanned = 0;
-                self.scanned = 0;
-                break;
+        if header == b"set=1" {
+            // The body ends at its first empty line: the first "\n\n"
+            // from the header's own newline on.
+            let from = self.scanned.max(newline);
+            let end = find_double_newline(&self.in_buf, from);
+            #[cfg(test)]
+            {
+                self.examined += end.unwrap_or(self.in_buf.len()) - from;
             }
+            match end {
+                Some(end) => {
+                    self.in_pos = end;
+                    self.line_scanned = end;
+                    self.scanned = end;
+                    Some(ParsedUapiRequest::Set(newline + 1..end))
+                }
+                None => {
+                    // The last byte may be the first half of the "\n\n".
+                    self.scanned = self.in_buf.len() - 1;
+                    None
+                }
+            }
+        } else if header == b"get=1" {
+            if self.in_buf.len() < newline + 2 {
+                return None;
+            }
+            let next = self.in_buf[newline + 1];
+            self.in_pos = newline + 2;
+            self.line_scanned = self.in_pos;
+            self.scanned = self.in_pos;
+            if next != b'\n' {
+                // `IpcHandle` reports a trailing byte as EINVAL and keeps
+                // the connection open (`uapi.go:757-768`).
+                Some(ParsedUapiRequest::InvalidGetTrailing(next))
+            } else {
+                Some(ParsedUapiRequest::Get)
+            }
+        } else {
+            // Unknown operation: log without echoing raw bytes (a caller
+            // might accidentally pipe a config starting with `private_key=`)
+            // and close without a response (`uapi.go:770-772`).
+            self.close_on_drain = true;
+            crate::util::volatile_zero(&mut self.in_buf);
+            self.in_buf = Vec::new();
+            self.in_pos = 0;
+            self.line_scanned = 0;
+            self.scanned = 0;
+            Some(ParsedUapiRequest::InvalidOperation)
+        }
+    }
+
+    /// Wipes and compacts or frees consumed bytes in `in_buf` at the end of a
+    /// parsing batch.
+    fn finish_parse_batch(&mut self) {
+        if self.closed {
+            return;
         }
         if self.in_pos >= self.in_buf.len() {
             // An idle connection holds no buffer.
@@ -2139,7 +2166,42 @@ impl UapiConn {
             self.scanned = 0;
         } else if self.in_pos >= self.in_buf.len() / 2 && self.in_pos > 4096 {
             self.compact_in_buf();
+        } else if self.in_pos > 0 {
+            crate::util::volatile_zero(&mut self.in_buf[..self.in_pos]);
         }
+    }
+
+    /// Extracts up to [`MAX_UAPI_REQUESTS_PER_WAKE`] complete requests from the input buffer.
+    #[cfg(test)]
+    fn parse_requests(&mut self) -> Vec<UapiRequest> {
+        self.parsed_capped = false;
+        if self.closed || self.close_on_drain {
+            return Vec::new();
+        }
+        let mut requests = Vec::new();
+        while requests.len() < MAX_UAPI_REQUESTS_PER_WAKE {
+            let Some(request) = self.next_request() else {
+                break;
+            };
+            let converted = match request {
+                ParsedUapiRequest::Set(range) => match std::str::from_utf8(&self.in_buf[range]) {
+                    Ok(body) => UapiRequest::Set(body.to_owned()),
+                    Err(_) => UapiRequest::InvalidSetUtf8,
+                },
+                ParsedUapiRequest::Get => UapiRequest::Get,
+                ParsedUapiRequest::InvalidGetTrailing(_) => UapiRequest::InvalidGetTrailing,
+                ParsedUapiRequest::InvalidOperation => UapiRequest::InvalidOperation,
+            };
+            requests.push(converted);
+        }
+        if requests.len() >= MAX_UAPI_REQUESTS_PER_WAKE
+            && !self.closed
+            && !self.close_on_drain
+            && self.in_pos < self.in_buf.len()
+        {
+            self.parsed_capped = true;
+        }
+        self.finish_parse_batch();
         requests
     }
 
@@ -2251,19 +2313,29 @@ impl Drop for UapiConn {
     }
 }
 
-/// One parsed UAPI operation. Wipes `Set` payloads on drop so keys do not
-/// linger in heap memory.
+/// Zero-copy parsed UAPI operation referencing `UapiConn::in_buf` for `Set`.
+enum ParsedUapiRequest {
+    Set(std::ops::Range<usize>),
+    Get,
+    InvalidGetTrailing(u8),
+    InvalidOperation,
+}
+
+/// One parsed UAPI operation (test helper). Wipes `Set` payloads on drop so
+/// keys do not linger in heap memory.
+#[cfg(test)]
 enum UapiRequest {
     Set(String),
     /// A `set=1` body containing invalid UTF-8 bytes.
     InvalidSetUtf8,
     Get,
-    /// A `get` followed by this byte instead of its blank line.
-    InvalidGetTrailing(u8),
+    /// A `get` followed by a trailing byte instead of its blank line.
+    InvalidGetTrailing,
     /// An operation line other than `get=1` or `set=1` (raw bytes omitted).
     InvalidOperation,
 }
 
+#[cfg(test)]
 impl Drop for UapiRequest {
     fn drop(&mut self) {
         if let UapiRequest::Set(body) = self {
@@ -2595,41 +2667,61 @@ impl Device {
             return;
         }
 
-        for request in conn.parse_requests() {
-            let mut response = match &request {
-                UapiRequest::Set(body) => match self.ipc_set(body) {
-                    Ok(()) => b"errno=0\n\n".to_vec(),
-                    Err(err) => self.ipc_error_response(&err),
-                },
-                UapiRequest::InvalidSetUtf8 => {
-                    let err = IpcError::invalid("invalid UTF-8 in UAPI set request");
-                    self.ipc_error_response(&err)
-                }
-                UapiRequest::Get => match self.ipc_get() {
-                    Ok(text) => {
-                        let mut response = text.into_bytes();
-                        response.extend_from_slice(b"errno=0\n\n");
-                        response
+        conn.parsed_capped = false;
+        if !conn.is_closed() && !conn.close_on_drain {
+            let mut processed = 0usize;
+            while processed < MAX_UAPI_REQUESTS_PER_WAKE {
+                let Some(request) = conn.next_request() else {
+                    break;
+                };
+                processed += 1;
+                let mut response = match request {
+                    ParsedUapiRequest::Set(range) => {
+                        match std::str::from_utf8(&conn.in_buf[range]) {
+                            Ok(body) => match self.ipc_set(body) {
+                                Ok(()) => b"errno=0\n\n".to_vec(),
+                                Err(err) => self.ipc_error_response(&err),
+                            },
+                            Err(_) => {
+                                let err = IpcError::invalid("invalid UTF-8 in UAPI set request");
+                                self.ipc_error_response(&err)
+                            }
+                        }
                     }
-                    Err(err) => self.ipc_error_response(&err),
-                },
-                UapiRequest::InvalidGetTrailing(byte) => {
-                    let err = IpcError::invalid(format!(
-                        "trailing character in UAPI get: {}",
-                        go_quote_byte(*byte)
-                    ));
-                    self.ipc_error_response(&err)
+                    ParsedUapiRequest::Get => match self.ipc_get() {
+                        Ok(text) => {
+                            let mut response = text.into_bytes();
+                            response.extend_from_slice(b"errno=0\n\n");
+                            response
+                        }
+                        Err(err) => self.ipc_error_response(&err),
+                    },
+                    ParsedUapiRequest::InvalidGetTrailing(byte) => {
+                        let err = IpcError::invalid(format!(
+                            "trailing character in UAPI get: {}",
+                            go_quote_byte(byte)
+                        ));
+                        self.ipc_error_response(&err)
+                    }
+                    ParsedUapiRequest::InvalidOperation => {
+                        self.logger().errorf(format_args!("invalid UAPI operation"));
+                        break;
+                    }
+                };
+                conn.push_response_with_budget(&response, conn_budget);
+                crate::util::volatile_zero(&mut response);
+                if conn.is_closed() {
+                    break;
                 }
-                UapiRequest::InvalidOperation => {
-                    self.logger().errorf(format_args!("invalid UAPI operation"));
-                    continue;
-                }
-            };
-            conn.push_response_with_budget(&response, conn_budget);
-            crate::util::volatile_zero(&mut response);
-            if conn.is_closed() {
-                break;
             }
+            if processed >= MAX_UAPI_REQUESTS_PER_WAKE
+                && !conn.is_closed()
+                && !conn.close_on_drain
+                && conn.in_pos < conn.in_buf.len()
+            {
+                conn.parsed_capped = true;
+            }
+            conn.finish_parse_batch();
         }
 
         if !conn.is_closed() {
@@ -3706,7 +3798,7 @@ mod tests {
                 UapiRequest::Set(body) => format!("set {body:?}"),
                 UapiRequest::InvalidSetUtf8 => "invalid set utf8".to_string(),
                 UapiRequest::Get => "get".to_string(),
-                UapiRequest::InvalidGetTrailing(_) => "get with a trailing byte".to_string(),
+                UapiRequest::InvalidGetTrailing => "get with a trailing byte".to_string(),
                 UapiRequest::InvalidOperation => "invalid op".to_string(),
             })
             .collect()
@@ -4654,7 +4746,11 @@ mod tests {
     fn uapi_listener_bind_refuses_to_unlink_regular_file_symlink_or_unprobeable_socket() {
         let dir = temp_dir("bind-safe");
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(&dir)
+            .unwrap();
 
         // 1. Regular file at <dir>/<iface>.sock must NEVER be unlinked.
         let regular_path = dir.join("reg0.sock");
@@ -5444,6 +5540,101 @@ mod tests {
             "owned listener B should unlink its own socket on Drop"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uapi_listener_bind_creates_0755_dir_under_zero_umask_and_rejects_unsafe_dirs() {
+        let dir = temp_dir("dir-perm-0755");
+        let _ = std::fs::remove_dir_all(&dir);
+        let nested = dir.join("sub");
+        {
+            let _umask = UmaskGuard::push(0o000);
+            create_uapi_dir(&nested).unwrap();
+            let dir_mode = std::fs::symlink_metadata(&dir).unwrap().mode() & 0o777;
+            let nested_mode = std::fs::symlink_metadata(&nested).unwrap().mode() & 0o777;
+            assert_eq!(dir_mode, 0o755);
+            assert_eq!(nested_mode, 0o755);
+        }
+        let listener = UapiListener::bind("perm0", &nested).unwrap();
+        let sock_mode = std::fs::symlink_metadata(listener.path()).unwrap().mode() & 0o777;
+        assert_eq!(sock_mode, 0o700);
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Reject group-writable (0775) and world-writable (0777) directories.
+        for bad_mode in [0o775, 0o777] {
+            let bad_dir = temp_dir(&format!("dir-bad-{bad_mode:o}"));
+            let _ = std::fs::remove_dir_all(&bad_dir);
+            std::fs::create_dir_all(&bad_dir).unwrap();
+            std::fs::set_permissions(&bad_dir, std::fs::Permissions::from_mode(bad_mode)).unwrap();
+            let err = UapiListener::bind("bad0", &bad_dir)
+                .err()
+                .expect("must fail");
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::PermissionDenied,
+                "mode {bad_mode:o}: {err}"
+            );
+            let _ = std::fs::remove_dir_all(&bad_dir);
+        }
+
+        // Reject symlink directory (even with trailing slash).
+        let base = temp_dir("dir-sym");
+        let _ = std::fs::remove_dir_all(&base);
+        let real_dir = base.join("real");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(&real_dir)
+            .unwrap();
+        let sym_dir = base.join("sym");
+        std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+        for candidate in [
+            sym_dir.clone(),
+            PathBuf::from(format!("{}/", sym_dir.display())),
+        ] {
+            let err = UapiListener::bind("symdir0", &candidate)
+                .err()
+                .expect("symlink dir must fail");
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pipelined_set_requests_execute_zero_copy_in_order_and_wipe_in_buf() {
+        let dir = temp_dir("pipelined-set");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut dev = device();
+        dev.bind_uapi("pset0", &dir).unwrap();
+        let mut client = UnixStream::connect(dir.join("pset0.sock")).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let conn = dev.uapi_listener.as_ref().unwrap().accept().unwrap();
+        let fd = conn.fd();
+        dev.uapi_clients.insert(fd, conn);
+
+        let batch = format!(
+            "set=1\nprivate_key={PRIVATE_HEX}\ns1=16\n\n\
+             set=1\ns1=24\npublic_key={PUBLIC_HEX}\n\n"
+        );
+        client.write_all(batch.as_bytes()).unwrap();
+        dev.service_uapi_client(fd);
+
+        let reply = read_reply(&mut client);
+        assert_eq!(reply, "errno=0\n\nerrno=0\n\n");
+        assert_eq!(dev.params().s1, 24);
+        assert!(dev
+            .lookup_peer(&PublicKey::from_hex(PUBLIC_HEX).unwrap())
+            .is_some());
+
+        let conn_after = dev.uapi_clients.get(&fd).unwrap();
+        assert!(conn_after.in_buf.is_empty());
+        assert_eq!(conn_after.in_pos, 0);
+
+        drop(client);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

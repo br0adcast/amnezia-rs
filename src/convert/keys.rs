@@ -3,23 +3,33 @@
 //! hex.
 
 use super::ConvertError;
-use crate::util::hex_encode;
+use crate::util::{hex_encode, ZeroizeGuard};
 
 /// Length of every WireGuard and AmneziaWG key.
 const KEY_BYTES: usize = 32;
 
-/// `value` as 64 lower-case hex digits. It may be hex, or base64 in the
+/// `value` as 64 lower-case hex digits, wrapped in [`ZeroizeGuard`] so the
+/// caller cannot forget to wipe it on drop. It may be hex, or base64 in the
 /// standard or the URL alphabet with or without `=` padding, and must hold
 /// 32 bytes. The error names the key (`what`, e.g. "the private key") and
 /// never its value.
-pub(crate) fn key_to_hex(value: &str, what: &str) -> Result<String, ConvertError> {
+pub(crate) fn key_to_hex(value: &str, what: &str) -> Result<ZeroizeGuard<String>, ConvertError> {
     let value = value.trim();
     if value.len() == 2 * KEY_BYTES && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Ok(value.to_ascii_lowercase());
+        return Ok(ZeroizeGuard::new(value.to_ascii_lowercase()));
     }
     match decode_base64(value) {
-        Some(bytes) if bytes.len() == KEY_BYTES => Ok(hex_encode(&bytes)),
-        _ => Err(ConvertError::Invalid(format!(
+        Some(bytes) => {
+            let bytes = ZeroizeGuard::new(bytes);
+            if bytes.len() == KEY_BYTES {
+                Ok(ZeroizeGuard::new(hex_encode(&bytes)))
+            } else {
+                Err(ConvertError::Invalid(format!(
+                    "{what} is not a 32-byte key in base64 or hex"
+                )))
+            }
+        }
+        None => Err(ConvertError::Invalid(format!(
             "{what} is not a 32-byte key in base64 or hex"
         ))),
     }
@@ -36,7 +46,7 @@ pub(crate) fn decode_base64(text: &str) -> Option<Vec<u8>> {
     if padding > 2 || (padding > 0 && !text.len().is_multiple_of(4)) || body.len() % 4 == 1 {
         return None;
     }
-    let mut out = Vec::with_capacity(body.len() / 4 * 3 + 2);
+    let mut out = ZeroizeGuard::new(Vec::with_capacity(body.len() / 4 * 3 + 2));
     let mut buffer: u32 = 0;
     let mut bits = 0u32;
     let mut saw_std = false;
@@ -78,7 +88,7 @@ pub(crate) fn decode_base64(text: &str) -> Option<Vec<u8>> {
     if buffer != 0 {
         return None;
     }
-    Some(out)
+    Some(out.into_inner())
 }
 
 #[cfg(test)]
@@ -89,9 +99,15 @@ mod tests {
 
     #[test]
     fn hex_keys_pass_in_lower_case() {
-        assert_eq!(key_to_hex(HEX, "k").unwrap(), HEX);
-        assert_eq!(key_to_hex(&HEX.to_ascii_uppercase(), "k").unwrap(), HEX);
-        assert_eq!(key_to_hex(&format!("  {HEX}\n"), "k").unwrap(), HEX);
+        assert_eq!(key_to_hex(HEX, "k").unwrap().as_str(), HEX);
+        assert_eq!(
+            key_to_hex(&HEX.to_ascii_uppercase(), "k").unwrap().as_str(),
+            HEX
+        );
+        assert_eq!(
+            key_to_hex(&format!("  {HEX}\n"), "k").unwrap().as_str(),
+            HEX
+        );
     }
 
     #[test]
@@ -100,7 +116,7 @@ mod tests {
             "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
             "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
         ] {
-            assert_eq!(key_to_hex(text, "k").unwrap(), HEX, "{text}");
+            assert_eq!(key_to_hex(text, "k").unwrap().as_str(), HEX, "{text}");
         }
     }
 
@@ -111,7 +127,7 @@ mod tests {
             "+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/s=",
             "-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s=",
         ] {
-            assert_eq!(key_to_hex(text, "k").unwrap(), hex, "{text}");
+            assert_eq!(key_to_hex(text, "k").unwrap().as_str(), hex, "{text}");
         }
     }
 
@@ -125,7 +141,10 @@ mod tests {
             long_hex.as_str(),
             "AAECAwQF!gcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
         ] {
-            let message = key_to_hex(text, "the private key").unwrap_err().to_string();
+            let message = key_to_hex(text, "the private key")
+                .err()
+                .unwrap()
+                .to_string();
             assert_eq!(
                 message,
                 "the private key is not a 32-byte key in base64 or hex"
@@ -184,7 +203,8 @@ mod tests {
             "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh/",
             "the private key",
         )
-        .unwrap_err()
+        .err()
+        .unwrap()
         .to_string();
         assert_eq!(err, "the private key is not a 32-byte key in base64 or hex");
     }
@@ -208,7 +228,8 @@ mod tests {
             "+/v7-_v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/s=",
             "the private key",
         )
-        .unwrap_err()
+        .err()
+        .unwrap()
         .to_string();
         assert_eq!(err, "the private key is not a 32-byte key in base64 or hex");
     }

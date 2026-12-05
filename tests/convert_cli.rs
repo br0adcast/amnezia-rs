@@ -607,3 +607,82 @@ fn cli_hardened_validation_rejects_malformed_profiles_and_preserves_fwmark_and_f
         );
     }
 }
+
+#[test]
+fn cli_warns_on_wg_quick_keys_and_omits_them_from_output() {
+    let priv_b64 = seq_b64(0x00);
+    let pub_b64 = seq_b64(0x20);
+    let conf = format!(
+        "[Interface]\n\
+         PrivateKey = {priv_b64}\n\
+         DNS = 1.1.1.1\n\
+         PostUp = echo hello\n\
+         [Peer]\n\
+         PublicKey = {pub_b64}\n\
+         Endpoint = 192.0.2.1:51820\n\
+         AllowedIPs = 0.0.0.0/0\n"
+    );
+    let output = run(&["-"], Some(&conf));
+    assert!(output.status.success(), "{}", stderr(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for forbidden in ["DNS", "PostUp", "1.1.1.1", "echo hello"] {
+        assert!(
+            !stdout.contains(forbidden),
+            "unexpected {forbidden:?}: {stdout}"
+        );
+    }
+    let err = stderr(&output);
+    assert!(
+        err.contains("warning: ignored wg-quick key DNS"),
+        "missing DNS warning in stderr: {err}"
+    );
+    assert!(
+        err.contains("warning: ignored wg-quick key PostUp"),
+        "missing PostUp warning in stderr: {err}"
+    );
+}
+
+#[test]
+fn cli_no_dns_and_dns_resolution_notes() {
+    let priv_b64 = seq_b64(0x00);
+    let pub_b64 = seq_b64(0x20);
+    let numeric_conf = format!(
+        "[Interface]\n\
+         PrivateKey = {priv_b64}\n\
+         [Peer]\n\
+         PublicKey = {pub_b64}\n\
+         Endpoint = 10.0.0.1:51820\n\
+         AllowedIPs = 0.0.0.0/0\n"
+    );
+    let ok_numeric = run(&["-", "--no-dns"], Some(&numeric_conf));
+    assert!(ok_numeric.status.success(), "{}", stderr(&ok_numeric));
+    assert!(
+        !stderr(&ok_numeric).contains("note: endpoint "),
+        "unexpected DNS note for numeric endpoint: {}",
+        stderr(&ok_numeric)
+    );
+
+    let host_conf = format!(
+        "[Interface]\n\
+         PrivateKey = {priv_b64}\n\
+         [Peer]\n\
+         PublicKey = {pub_b64}\n\
+         Endpoint = localhost:51820\n\
+         AllowedIPs = 0.0.0.0/0\n"
+    );
+    let denied_host = run(&["-", "--no-dns"], Some(&host_conf));
+    assert_eq!(denied_host.status.code(), Some(1));
+    assert!(
+        stderr(&denied_host).contains("--no-dns"),
+        "expected --no-dns error, got: {}",
+        stderr(&denied_host)
+    );
+
+    let resolved_host = run(&["-"], Some(&host_conf));
+    assert!(resolved_host.status.success(), "{}", stderr(&resolved_host));
+    assert!(
+        stderr(&resolved_host).contains("note: endpoint localhost:51820 -> "),
+        "missing DNS resolution note in stderr: {}",
+        stderr(&resolved_host)
+    );
+}

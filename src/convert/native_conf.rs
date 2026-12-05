@@ -50,6 +50,7 @@ pub(super) struct NativeInterface {
     pub addresses: Vec<String>,
     pub mtu: Option<String>,
     pub awg: Vec<(&'static str, String)>,
+    pub ignored_keys: Vec<&'static str>,
 }
 
 impl fmt::Debug for NativeInterface {
@@ -75,6 +76,7 @@ impl fmt::Debug for NativeInterface {
             .field("addresses", &self.addresses)
             .field("mtu", &self.mtu)
             .field("awg", &redacted_awg)
+            .field("ignored_keys", &self.ignored_keys)
             .finish()
     }
 }
@@ -161,6 +163,34 @@ pub(super) struct NativeConf {
 pub(super) fn is_native_conf(text: &str) -> bool {
     text.lines()
         .any(|line| line.trim().eq_ignore_ascii_case("[Interface]"))
+}
+
+/// Whether `text` appears to be a `.conf` file missing its `[Interface]`
+/// section header: contains a `[Peer]` header or a non-comment `key = value`
+/// line whose key matches any recognized `.conf` key (case-insensitively).
+pub(super) fn looks_like_conf_without_interface(text: &str) -> bool {
+    if is_native_conf(text) {
+        return false;
+    }
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.eq_ignore_ascii_case("[Peer]") {
+            return true;
+        }
+        if let Some((raw_key, _)) = line.split_once('=') {
+            let key = raw_key.trim();
+            if known_interface_key(key).is_some()
+                || ignored_interface_key(key).is_some()
+                || known_peer_key(key).is_some()
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Parses a native `.conf` file into [`NativeConf`].
@@ -268,7 +298,10 @@ fn apply_interface_key(
         }
         return Ok(());
     }
-    if is_ignored_interface_key(key) {
+    if let Some(name) = ignored_interface_key(key) {
+        if !value.is_empty() && !interface.ignored_keys.contains(&name) {
+            interface.ignored_keys.push(name);
+        }
         return Ok(());
     }
     Err(ConvertError::Invalid(format!(
@@ -310,11 +343,12 @@ fn known_interface_key(key: &str) -> Option<&'static str> {
         .find(|name| name.eq_ignore_ascii_case(key))
 }
 
-/// Whether `key` is an explicitly ignored `wg-quick`-only `[Interface]` key.
-fn is_ignored_interface_key(key: &str) -> bool {
+/// Canonical `wg-quick`-only `[Interface]` key in any ASCII case.
+fn ignored_interface_key(key: &str) -> Option<&'static str> {
     IGNORED_INTERFACE_KEYS
         .iter()
-        .any(|name| name.eq_ignore_ascii_case(key))
+        .copied()
+        .find(|name| name.eq_ignore_ascii_case(key))
 }
 
 /// Canonical `[Peer]` key in any ASCII case (`PreSharedKey` matches `PresharedKey`).
@@ -355,5 +389,54 @@ pub(super) fn with_port(endpoint: &str) -> String {
             endpoint.to_string()
         }
         _ => format!("{endpoint}:{DEFAULT_PORT}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_PRIV: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+
+    #[test]
+    fn ignored_keys_recorded_with_canonical_casing_deduped_and_nonempty() {
+        let conf = format!(
+            "[Interface]\n\
+             PrivateKey = {TEST_PRIV}\n\
+             dns = 1.1.1.1\n\
+             DNS = 9.9.9.9\n\
+             postup = echo one\n\
+             PostUp = echo two\n\
+             Table =\n\
+             PreDown =   \n\
+             saveconfig = true\n"
+        );
+        let parsed = read(&conf).unwrap();
+        assert_eq!(
+            parsed.interface.ignored_keys,
+            vec!["DNS", "PostUp", "SaveConfig"]
+        );
+        assert!(format!("{:?}", parsed.interface).contains("ignored_keys"));
+    }
+
+    #[test]
+    fn looks_like_conf_without_interface_detects_missing_header() {
+        assert!(looks_like_conf_without_interface(
+            "[Peer]\nPublicKey = abc\n"
+        ));
+        assert!(looks_like_conf_without_interface("[peer]\n"));
+        assert!(looks_like_conf_without_interface("PrivateKey = abc\n"));
+        assert!(looks_like_conf_without_interface("jc = 4\n"));
+        assert!(looks_like_conf_without_interface("dns = 1.1.1.1\n"));
+        assert!(looks_like_conf_without_interface(
+            "allowedips = 0.0.0.0/0\n"
+        ));
+
+        assert!(!looks_like_conf_without_interface(&format!(
+            "[Interface]\nPrivateKey = {TEST_PRIV}\n"
+        )));
+        assert!(!looks_like_conf_without_interface(
+            "# PrivateKey = abc\n; [Peer]\nhello world\nfoo = bar\n"
+        ));
     }
 }
