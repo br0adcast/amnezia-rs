@@ -5,11 +5,15 @@
 //! live `awg set` updates modify daemon state only.
 
 pub mod analyze;
+pub mod cmd;
 pub mod env;
+pub mod firewall;
 pub mod mtu;
 pub mod profile;
+pub mod route;
 
 use std::fmt;
+use std::path::PathBuf;
 
 /// Sink for `[entrypoint]` log messages.
 ///
@@ -80,6 +84,8 @@ pub enum ContainerError {
     },
     MissingFullTunnelEndpoint,
     InvalidMtu(String),
+    Route(String),
+    Firewall(String),
 }
 
 impl fmt::Display for ContainerError {
@@ -88,7 +94,9 @@ impl fmt::Display for ContainerError {
             ContainerError::InvalidConfig(msg)
             | ContainerError::Profile(msg)
             | ContainerError::Uapi(msg)
-            | ContainerError::InvalidMtu(msg) => f.write_str(msg),
+            | ContainerError::InvalidMtu(msg)
+            | ContainerError::Route(msg)
+            | ContainerError::Firewall(msg) => f.write_str(msg),
             ContainerError::ExactEndpointConflict {
                 prefix,
                 endpoint,
@@ -123,5 +131,38 @@ impl fmt::Display for AnalyzedError {
 impl std::error::Error for AnalyzedError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.error)
+    }
+}
+
+/// Combined ownership-tracked container state for routes, firewall rules, and
+/// forwarding sysctls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedState {
+    pub routes: route::AppliedRoutes,
+    pub firewall: firewall::AppliedFirewall,
+    pub sysctls: firewall::AppliedSysctls,
+}
+
+impl AppliedState {
+    pub fn new(proc_sys_ipv6: PathBuf) -> Self {
+        Self {
+            routes: route::AppliedRoutes::default(),
+            firewall: firewall::AppliedFirewall::default(),
+            sysctls: firewall::AppliedSysctls::new(proc_sys_ipv6),
+        }
+    }
+
+    /// Reverts container-owned sysctls, firewall rules, and non-guard routes.
+    pub fn teardown(
+        &mut self,
+        runner: &mut dyn cmd::CmdRunner,
+        sysfs: &mut dyn cmd::SysFs,
+        preserve_full_tunnel_guards: bool,
+        log: &mut dyn LogSink,
+    ) {
+        self.sysctls.teardown(sysfs, log);
+        self.firewall.teardown(runner, log);
+        self.routes
+            .teardown(runner, preserve_full_tunnel_guards, log);
     }
 }
