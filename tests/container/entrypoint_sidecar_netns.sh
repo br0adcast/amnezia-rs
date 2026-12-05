@@ -74,15 +74,18 @@ assert_route_blocked() { # label, ip_args, dst
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
-# Fake daemon: creates a real dummy interface named after the iface arg so
-# entrypoint.sh configures real kernel addresses and routes, then waits until
-# killed (deleting the link on exit to simulate tunnel disappearance).
+# Fake daemon: creates a real dummy interface named after the iface arg (and
+# applies WG_MTU so low-MTU kernel behavior is exercised faithfully), then waits
+# until killed (deleting the link on exit to simulate tunnel disappearance).
 cat > "$WORK/fake-daemon" <<'EOF'
 #!/bin/sh
 set -eu
 # Args: -f <iface> --config <conf>
 iface=$2
 ip link add "$iface" type dummy
+if [ -n "${WG_MTU:-}" ]; then
+    ip link set "$iface" mtu "$WG_MTU"
+fi
 trap 'ip link del "$iface" 2>/dev/null || true; exit 0' TERM INT
 while true; do sleep 0.1; done
 EOF
@@ -100,6 +103,7 @@ chmod +x "$WORK/bin/iptables-legacy" "$WORK/bin/ip6tables-legacy"
 PATH="$WORK/bin:$PATH"
 
 reset_netns() {
+    { echo 0 > /proc/sys/net/ipv6/conf/default/disable_ipv6; } 2>/dev/null || true
     ip link del awgsc0 2>/dev/null || true
     ip link del eth0 2>/dev/null || true
     ip link del ppp0 2>/dev/null || true
@@ -558,5 +562,226 @@ allowed_ip=::/0
     "10.8.1.2/32 fd00::2/128" \
     check_ipv6_disabled_netns \
     AWG_PROC_SYS_IPV6="$WORK/no_such_ipv6"
+
+# --- Issue #62 real-kernel netns regression scenarios ---
+
+# 11. Bug #1: Dual-stack profile with WG_MTU=1200 (< 1280). Linux drops IPv6
+#     from awgsc0 when MTU < 1280; entrypoint must skip IPv6 addr & non-default
+#     IPv6 routes with WARN, keep IPv4 working, and still block IPv6 underlay.
+check_dual_low_mtu() {
+    if ! grep -q "setup complete; waiting on daemon" "$3"; then
+        fail "$1: setup" "entrypoint did not complete: $(cat "$3")"
+        return
+    fi
+    if grep -q "WARN: skipping IPv6 address fd00::2/128: awgsc0 MTU (1200)" "$3"; then
+        ok "$1: warned skipping IPv6 address on low MTU"
+    else
+        fail "$1: IPv6 addr warn" "missing WARN in log: $(cat "$3")"
+    fi
+    if grep -q "WARN: skipping IPv6 route 2001:db8:42::/48: awgsc0 MTU (1200)" "$3"; then
+        ok "$1: warned skipping non-default IPv6 route on low MTU"
+    else
+        fail "$1: IPv6 route warn" "missing WARN in log: $(cat "$3")"
+    fi
+    assert_route_dev "$1: IPv4 internet via awgsc0" "" 203.0.113.10 awgsc0
+    assert_route_dev "$1: IPv4 endpoint pinned via eth0" "" 198.51.100.7 eth0
+    assert_route_blocked "$1: IPv6 underlay blocked (unreachable ::/0)" "-6" 2001:db8:2::10
+    assert_route_blocked "$1: skipped IPv6 prefix stays blocked" "-6" 2001:db8:42::1
+    ip link del awgsc0
+    assert_route_blocked "$1: IPv4 fails closed after tunnel loss" "" 203.0.113.10
+    assert_route_blocked "$1: IPv6 stays blocked after tunnel loss" "-6" 2001:db8:2::10
+}
+run_case dual_low_mtu \
+    "private_key=x
+public_key=y
+endpoint=198.51.100.7:51820
+allowed_ip=0.0.0.0/0
+allowed_ip=::/0
+allowed_ip=2001:db8:42::/48
+" \
+    "10.8.1.2/32 fd00::2/128" \
+    check_dual_low_mtu \
+    WG_MTU=1200
+
+# 12. Bug #1: Dual-stack profile with net.ipv6.conf.default.disable_ipv6=1
+#     while conf.all.disable_ipv6=0 (eth0 keeps IPv6; newly created awgsc0
+#     inherits disable_ipv6=1). Uses the real kernel sysctl when writable
+#     (unshare) or an AWG_PROC_SYS_IPV6 fixture in read-only /proc/sys containers.
+reset_netns
+ip link add eth0 type dummy
+ip link set eth0 up
+ip addr add 192.0.2.2/24 dev eth0
+ip -6 addr add 2001:db8:1::2/64 dev eth0
+ip route add default via 192.0.2.1 dev eth0 metric 100
+ip -6 route add default via 2001:db8:1::1 dev eth0 metric 100
+printf '%s' "private_key=x
+public_key=y
+endpoint=198.51.100.7:51820
+allowed_ip=0.0.0.0/0
+allowed_ip=::/0
+allowed_ip=2001:db8:42::/48
+" > "$WORK/defdis.conf"
+defdis_env=""
+defdis_real=0
+if { echo 1 > /proc/sys/net/ipv6/conf/default/disable_ipv6; } 2>/dev/null; then
+    defdis_real=1
+else
+    mkdir -p "$WORK/proc_defdis/conf/all" "$WORK/proc_defdis/conf/default" "$WORK/proc_defdis/conf/awgsc0"
+    echo 0 > "$WORK/proc_defdis/conf/all/disable_ipv6"
+    echo 1 > "$WORK/proc_defdis/conf/default/disable_ipv6"
+    echo 1 > "$WORK/proc_defdis/conf/awgsc0/disable_ipv6"
+    defdis_env="AWG_PROC_SYS_IPV6=$WORK/proc_defdis"
+fi
+env ${defdis_env:+$defdis_env} \
+    AWG_BIN="$WORK/fake-daemon" AWG_IFACE=awgsc0 AWG_CONF="$WORK/defdis.conf" \
+    AWG_ADDR="10.8.1.2/32 fd00::2/128" AWG_NAT=off \
+    sh "$entry" > "$WORK/defdis.log" 2>&1 &
+ep_pid=$!
+wait_entrypoint_ready "$ep_pid" "$WORK/defdis.log"
+if grep -q "setup complete; waiting on daemon" "$WORK/defdis.log"; then
+    if [ "$defdis_real" = 1 ]; then
+        if [ "$(cat /proc/sys/net/ipv6/conf/awgsc0/disable_ipv6 2>/dev/null)" = 1 ] \
+                && [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null)" = 0 ]; then
+            ok "dual_default_disable_ipv6: real kernel awgsc0/disable_ipv6=1 with all=0"
+        else
+            fail "dual_default_disable_ipv6: sysctl state" "unexpected disable_ipv6 sysctl values"
+        fi
+    fi
+    if grep -q "WARN: skipping IPv6 address fd00::2/128: IPv6 is disabled on awgsc0" "$WORK/defdis.log"; then
+        ok "dual_default_disable_ipv6: warned skipping IPv6 addr"
+    else
+        fail "dual_default_disable_ipv6: addr warn" "missing WARN: $(cat "$WORK/defdis.log")"
+    fi
+    if grep -q "WARN: skipping IPv6 route 2001:db8:42::/48: IPv6 is disabled on awgsc0" "$WORK/defdis.log"; then
+        ok "dual_default_disable_ipv6: warned skipping non-default IPv6 route"
+    else
+        fail "dual_default_disable_ipv6: route warn" "missing WARN: $(cat "$WORK/defdis.log")"
+    fi
+    assert_route_dev "dual_default_disable_ipv6: IPv4 internet via awgsc0" "" 203.0.113.10 awgsc0
+    assert_route_dev "dual_default_disable_ipv6: IPv4 endpoint pinned via eth0" "" 198.51.100.7 eth0
+    assert_route_blocked "dual_default_disable_ipv6: IPv6 underlay blocked (unreachable ::/0)" "-6" 2001:db8:2::10
+    assert_route_blocked "dual_default_disable_ipv6: skipped IPv6 prefix stays blocked" "-6" 2001:db8:42::1
+    ip link del awgsc0
+    assert_route_blocked "dual_default_disable_ipv6: IPv4 fails closed after tunnel loss" "" 203.0.113.10
+    assert_route_blocked "dual_default_disable_ipv6: IPv6 stays blocked after tunnel loss" "-6" 2001:db8:2::10
+else
+    fail "dual_default_disable_ipv6: setup" "entrypoint did not complete: $(cat "$WORK/defdis.log")"
+fi
+kill -TERM "$ep_pid" 2>/dev/null || true
+wait "$ep_pid" 2>/dev/null || true
+ip link del awgsc0 2>/dev/null || true
+if [ "$defdis_real" = 1 ]; then
+    { echo 0 > /proc/sys/net/ipv6/conf/default/disable_ipv6; } 2>/dev/null || true
+fi
+
+# 13. Bug #2: IPv4-mapped IPv6 endpoint ([::ffff:198.51.100.7]:51820) + 0.0.0.0/0
+#     pins 198.51.100.7 via eth0 (not looped into awgsc0) with outer headers 28.
+check_mapped_v4_endpoint() {
+    if ! grep -q "setup complete; waiting on daemon" "$3"; then
+        fail "$1: setup" "entrypoint did not complete: $(cat "$3")"
+        return
+    fi
+    if grep -q "outer headers 28" "$3"; then
+        ok "$1: recognized IPv4 outer headers (28)"
+    else
+        fail "$1: outer headers" "expected outer headers 28 in: $(cat "$3")"
+    fi
+    assert_route_dev "$1: IPv4 internet via awgsc0" "" 203.0.113.10 awgsc0
+    assert_route_dev "$1: mapped IPv4 endpoint pinned via eth0" "" 198.51.100.7 eth0
+    assert_route_blocked "$1: unrouted IPv6 blocked" "-6" 2001:db8:2::10
+}
+run_case mapped_v4_endpoint \
+    "private_key=x
+public_key=y
+endpoint=[::ffff:198.51.100.7]:51820
+allowed_ip=0.0.0.0/0
+" \
+    "10.8.1.2/32" \
+    check_mapped_v4_endpoint
+
+# 14. Bug #10: Scoped IPv6 endpoint ([fe80::1%eth0]:51820 and numeric ifindex
+#     [fe80::2%<idx>]:51820) + ::/0 pins via dev eth0; unknown zone fails closed.
+check_scoped_v6_endpoint() {
+    if ! grep -q "setup complete; waiting on daemon" "$3"; then
+        fail "$1: setup" "entrypoint did not complete: $(cat "$3")"
+        return
+    fi
+    assert_route_dev "$1: IPv6 internet via awgsc0" "-6" 2001:db8:2::10 awgsc0
+    assert_route_dev "$1: scoped IPv6 endpoint pinned via eth0" "-6" fe80::1 eth0
+    if ip -6 route show | grep -q "fe80::1 dev eth0"; then
+        ok "$1: explicit fe80::1/128 dev eth0 route installed"
+    else
+        fail "$1: pinned route" "fe80::1 dev eth0 not found in: $(ip -6 route show)"
+    fi
+    assert_route_blocked "$1: unrouted IPv4 blocked" "" 203.0.113.10
+}
+run_case scoped_v6_name \
+    "private_key=x
+public_key=y
+endpoint=[fe80::1%eth0]:51820
+allowed_ip=::/0
+" \
+    "fd00::2/128" \
+    check_scoped_v6_endpoint
+
+reset_netns
+ip link add eth0 type dummy
+ip link set eth0 up
+ip addr add 192.0.2.2/24 dev eth0
+ip -6 addr add 2001:db8:1::2/64 dev eth0
+ip route add default via 192.0.2.1 dev eth0 metric 100
+ip -6 route add default via 2001:db8:1::1 dev eth0 metric 100
+eth0_idx=$(ip -o link show eth0 | awk -F: '{ gsub(/ /, "", $1); print $1; exit }')
+printf '%s' "private_key=x
+public_key=y
+endpoint=[fe80::2%${eth0_idx}]:51820
+allowed_ip=::/0
+" > "$WORK/scoped_num.conf"
+AWG_BIN="$WORK/fake-daemon" AWG_IFACE=awgsc0 AWG_CONF="$WORK/scoped_num.conf" \
+    AWG_ADDR="fd00::2/128" AWG_NAT=off \
+    sh "$entry" > "$WORK/scoped_num.log" 2>&1 &
+ep_pid=$!
+wait_entrypoint_ready "$ep_pid" "$WORK/scoped_num.log"
+if grep -q "setup complete; waiting on daemon" "$WORK/scoped_num.log"; then
+    assert_route_dev "scoped_v6_ifindex: IPv6 internet via awgsc0" "-6" 2001:db8:2::10 awgsc0
+    assert_route_dev "scoped_v6_ifindex: fe80::2 pinned via eth0 (ifindex $eth0_idx)" "-6" fe80::2 eth0
+    assert_route_blocked "scoped_v6_ifindex: unrouted IPv4 blocked" "" 203.0.113.10
+else
+    fail "scoped_v6_ifindex: setup" "entrypoint did not complete: $(cat "$WORK/scoped_num.log")"
+fi
+kill -TERM "$ep_pid" 2>/dev/null || true
+wait "$ep_pid" 2>/dev/null || true
+ip link del awgsc0 2>/dev/null || true
+
+# 15. High-priority coverage gap: mid-setup fail_setup in client full-tunnel mode
+#     flushes underlay defaults and leaves unreachable blocking routes (no underlay fallback).
+check_midsetup_fail_closed() {
+    if wait "$2"; then
+        fail "$1: exit status" "expected non-zero exit on mid-setup addr error, got 0"
+    else
+        ok "$1: entrypoint exited non-zero"
+    fi
+    if grep -q "FATAL: could not add addr not-a-cidr on awgsc0" "$3"; then
+        ok "$1: logged FATAL mid-setup error"
+    else
+        fail "$1: FATAL message" "unexpected log: $(cat "$3")"
+    fi
+    assert_route_blocked "$1: IPv4 blocked after mid-setup fail_setup (no eth0 fallback)" "" 203.0.113.10
+    assert_route_blocked "$1: IPv6 blocked after mid-setup fail_setup (no eth0 fallback)" "-6" 2001:db8:2::10
+    if ip link show awgsc0 >/dev/null 2>&1; then
+        fail "$1: daemon cleanup" "awgsc0 still present after fail_setup"
+    else
+        ok "$1: daemon stopped and awgsc0 removed"
+    fi
+}
+run_case midsetup_fail_closed \
+    "private_key=x
+public_key=y
+endpoint=198.51.100.7:51820
+allowed_ip=0.0.0.0/0
+allowed_ip=::/0
+" \
+    "10.8.1.2/32 not-a-cidr" \
+    check_midsetup_fail_closed
 
 exit "$failed"

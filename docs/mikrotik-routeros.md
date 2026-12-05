@@ -123,7 +123,7 @@ Verify startup in the RouterOS log:
 /log/print where topics~"container"
 ```
 
-Expect `[entrypoint] profile: from /config/...`, `[entrypoint] mtu: 1280 ...`, and `[entrypoint] setup complete; waiting on daemon ...`. With the default `LOG_LEVEL=info`, `amnezia-rs` runs at daemon level `error` (errors only, no routine handshake messages); to see handshake confirmation logs (`DEBUG: ... Sending/Receiving handshake ...`), set `LOG_LEVEL=verbose` (or `debug`) in a container `envlists=`.
+Expect `[entrypoint] profile: from /config/...`, `[entrypoint] mtu: 1280 ...`, and `[entrypoint] setup complete; waiting on daemon ...`. With the default `LOG_LEVEL=info`, `amnezia-rs` runs at daemon level `error` (errors only, no routine handshake messages); to see handshake confirmation logs (`DEBUG: ... Sending handshake ...` / `Received handshake ...`), set `LOG_LEVEL=verbose` (or `debug`) in a container `envlists=`.
 
 *(Note on single-family full-tunnel profiles: when a client profile routes `0.0.0.0/0` without `::/0`—or vice versa—`entrypoint.sh` blocks the unrouted address family with an `unreachable` default route by default via `AWG_BLOCK_UNROUTED_FAMILY=on` so container traffic cannot leak over the underlay. Set `AWG_BLOCK_UNROUTED_FAMILY=off` only if you intentionally want the unrouted family to use the underlay; IPv6 blocking is skipped automatically if kernel IPv6 is disabled.)*
 

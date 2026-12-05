@@ -20,8 +20,8 @@ FROM ${BASE_IMAGE} AS runtime-base
 # are recorded below in /usr/share/doc/amnezia-rs/THIRD-PARTY-NOTICES.
 RUN apk add --no-cache iptables iptables-legacy
 COPY --chmod=0755 docker/entrypoint.sh /entrypoint.sh
-COPY docker/config-README.txt /config/README.txt
-COPY LICENSE THIRD-PARTY-NOTICES /usr/share/doc/amnezia-rs/
+COPY --chmod=0644 docker/config-README.txt /config/README.txt
+COPY --chmod=0644 LICENSE THIRD-PARTY-NOTICES /usr/share/doc/amnezia-rs/
 RUN { echo; echo "Alpine packages in this image (package-version, architecture, origin, licence;"; \
       echo "sources: https://gitlab.alpinelinux.org/alpine/aports/-/tree/3.24-stable):"; \
       apk list --installed; } >> /usr/share/doc/amnezia-rs/THIRD-PARTY-NOTICES

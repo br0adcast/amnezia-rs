@@ -76,6 +76,23 @@ if [ -n "${4:-}" ] && [ -e "$4" ]; then
     stat -c %a "$4" >> "$T/daemon_conf_mode"
 fi
 echo "WG_MTU=${WG_MTU:-unset} $*" >> "$T/daemon"
+if [ "${PROFILE_DAEMON_LIVE:-0}" = 1 ]; then
+    # Stay alive after creating $IFACE and verify entrypoint removes converted
+    # runtime secrets (.conf and .addr) while the daemon is still running.
+    _live_conf="${4:-}"
+    _live_addr="${_live_conf%.conf}.addr"
+    _live_i=0
+    _live_cleaned=no
+    while [ "$_live_i" -lt 40 ]; do
+        if [ ! -e "$_live_conf" ] && [ ! -e "$_live_addr" ]; then
+            _live_cleaned=yes
+            break
+        fi
+        _live_i=$((_live_i + 1))
+        sleep 0.05
+    done
+    echo "live_cleaned=$_live_cleaned" > "$T/live_check"
+fi
 EOF
 printf '%s\n' '#!/bin/sh' 'exit 0' > "$T/bin/iptables-legacy"
 cp "$T/bin/iptables-legacy" "$T/bin/ip6tables-legacy"
@@ -200,7 +217,7 @@ check "raw UAPI: daemon config" "WG_MTU=1280 -f awgflow0 --config $raw_dir/awg0.
 # cleaned up after startup/exit, and AWG_KEY is unset before daemon launch.
 check "cleanup: runtime .conf removed" no "$([ -e "$T/run/awgflow0.conf" ] && echo yes || echo no)"
 check "cleanup: runtime .addr removed" no "$([ -e "$T/run/awgflow0.addr" ] && echo yes || echo no)"
-check "cleanup: convert.log removed" no "$([ -e "$T/run/convert.log" ] && echo yes || echo no)"
+check "cleanup: convert.*.log removed" "" "$(ls "$T/run"/convert*.log 2>/dev/null || true)"
 
 : > "$T/daemon_env"
 : > "$T/daemon_conf_mode"
@@ -210,13 +227,31 @@ check "key_env: converted conf mode 600" "600" "$(tail -n 1 "$T/daemon_conf_mode
 check "key_env: AWG_KEY unset in daemon env" "AWG_KEY=unset" "$(tail -n 1 "$T/daemon_env")"
 check "key_env: runtime .conf cleaned up" no "$([ -e "$T/run/awgflow0.conf" ] && echo yes || echo no)"
 check "key_env: runtime .addr cleaned up" no "$([ -e "$T/run/awgflow0.addr" ] && echo yes || echo no)"
+check "key_env: convert.*.log cleaned up" "" "$(ls "$T/run"/convert*.log 2>/dev/null || true)"
+
+# Issue #62: Live-daemon secret cleanup (converted .conf and .addr are removed
+# immediately after $IFACE appears, while the daemon is still running) and EXIT
+# trap cleanup on mid-setup failure before daemon launch.
+rm -f "$T/live_check"
+start key_live_cleanup AWG_KEY=vpn://secret-live-cleanup-key PROFILE_DAEMON_LIVE=1
+check_has "live cleanup: exit code" "rc=0" "$T/key_live_cleanup"
+check "live cleanup: secrets removed while daemon live" "live_cleaned=yes" "$(cat "$T/live_check" 2>/dev/null)"
+
+before_midfail=$(starts)
+start key_midfail AWG_KEY=vpn://secret-midfail-key WG_MTU=not_an_mtu
+check_has "mid-setup fail cleanup: FATAL" "FATAL: WG_MTU=not_an_mtu is not an MTU" "$T/key_midfail"
+check_has "mid-setup fail cleanup: exit code" "rc=1" "$T/key_midfail"
+check "mid-setup fail cleanup: daemon not started" "$before_midfail" "$(starts)"
+check "mid-setup fail cleanup: .conf removed by EXIT trap" no "$([ -e "$T/run/awgflow0.conf" ] && echo yes || echo no)"
+check "mid-setup fail cleanup: .addr removed by EXIT trap" no "$([ -e "$T/run/awgflow0.addr" ] && echo yes || echo no)"
+check "mid-setup fail cleanup: convert.*.log removed" "" "$(ls "$T/run"/convert*.log 2>/dev/null || true)"
 
 # Failed convert leaves no leftover files in $RUNTIME_DIR.
 start badkey_clean AWG_KEY=bad-clean
 check_has "badkey_clean: exit code" "rc=1" "$T/badkey_clean"
 check "badkey_clean: no leftover .conf" no "$([ -e "$T/run/awgflow0.conf" ] && echo yes || echo no)"
 check "badkey_clean: no leftover .addr" no "$([ -e "$T/run/awgflow0.addr" ] && echo yes || echo no)"
-check "badkey_clean: no leftover convert.log" no "$([ -e "$T/run/convert.log" ] && echo yes || echo no)"
+check "badkey_clean: no leftover convert.*.log" "" "$(ls "$T/run"/convert*.log 2>/dev/null || true)"
 
 # P2 #41: Raw UAPI in /config clears ADDR_FILE so no stale/baked .addr is inherited,
 # and CRLF raw UAPI fails closed cleanly without calling convert or daemon.
