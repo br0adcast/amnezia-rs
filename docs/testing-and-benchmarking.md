@@ -35,11 +35,14 @@ Run the exact CI static/release verification gate:
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo deny check
+python3 tools/release/check-pure-rust.py --self-test
+python3 tools/release/check-pure-rust.py
 bash tools/release/notices.sh --check
 bash tools/release/test-check-archive.sh
 ```
 
-- `cargo deny check` enforces [`deny.toml`](../deny.toml) (approved OSS licenses, crates.io-only sources, zero C/C++ crates).
+- `cargo deny check` enforces [`deny.toml`](../deny.toml) (approved OSS licenses, crates.io-only sources, and explicit bans on native build crates such as `cc`, `cmake`, `pkg-config`, `bindgen`, `cxx`, `cxx-build`, `autotools`, `meson`, `nasm-rs`, `clang-sys`, and `vcpkg`).
+- `tools/release/check-pure-rust.py` inspects `cargo metadata --locked --filter-platform` across all three Linux musl targets (`x86_64`, `aarch64`, `armv7`) and fails if any resolved crate declares a native `links` library, ends with `-sys`, or appears in the banned native-build helper list.
 - `tools/release/notices.sh` regenerates `THIRD-PARTY-NOTICES` from `cargo metadata --locked` across `x86_64`, `aarch64`, and `armv7` musl targets (`--check` fails if out of date).
 - `tools/release/test-check-archive.sh` tests [`tools/release/check-archive.py`](../tools/release/check-archive.py) against synthetic valid and malformed OCI tarballs (wrong arch, missing `manifest.json`, non-empty `Entrypoint`, nested BuildKit attestation index).
 

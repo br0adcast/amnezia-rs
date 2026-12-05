@@ -35,8 +35,11 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
-      - name: Dependency policy (cargo-deny)
-        run: cargo deny check
+      - name: Dependency policy (cargo-deny and pure-Rust check)
+        run: |
+          cargo deny check
+          python3 tools/release/check-pure-rust.py --self-test
+          python3 tools/release/check-pure-rust.py
 
       - name: Container entrypoint tests
         run: for t in tests/container/*.sh; do sh "$t" || exit 1; done

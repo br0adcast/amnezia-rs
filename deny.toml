@@ -17,6 +17,19 @@ ignore = false
 multiple-versions = "warn"
 multiple-versions-include-dev = true
 wildcards = "warn"
+deny = [
+  { crate = "cc", reason = "pure-Rust policy forbids C/C++ build helpers" },
+  { crate = "cmake", reason = "pure-Rust policy forbids native build helpers" },
+  { crate = "pkg-config", reason = "pure-Rust policy forbids native library discovery" },
+  { crate = "bindgen", reason = "pure-Rust policy forbids C/C++ FFI codegen" },
+  { crate = "cxx", reason = "pure-Rust policy forbids C++ FFI crates" },
+  { crate = "cxx-build", reason = "pure-Rust policy forbids C++ build helpers" },
+  { crate = "autotools", reason = "pure-Rust policy forbids native build helpers" },
+  { crate = "meson", reason = "pure-Rust policy forbids native build helpers" },
+  { crate = "nasm-rs", reason = "pure-Rust policy forbids external assembler build helpers" },
+  { crate = "clang-sys", reason = "pure-Rust policy forbids libclang native dependencies" },
+  { crate = "vcpkg", reason = "pure-Rust policy forbids native package discovery" },
+]
 
 [sources]
 unknown-registry = "deny"
