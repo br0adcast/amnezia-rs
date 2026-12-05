@@ -301,3 +301,109 @@ fn convert_server_conf_invalid_listen_port_rejected() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn rejects_identical_out_and_address_out_without_modifying_file() {
+    let dir = scratch("same-path");
+    let same = dir.join("awg0.conf");
+    std::fs::write(&same, "original-content").unwrap();
+    let input = fixture("amnezia_awg_client.json");
+    let output = run(
+        &[
+            input.to_str().unwrap(),
+            "--out",
+            same.to_str().unwrap(),
+            "--address-out",
+            same.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("same"),
+        "expected collision error, got: {}",
+        stderr(&output)
+    );
+    assert_eq!(std::fs::read_to_string(&same).unwrap(), "original-content");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_symlink_and_relative_path_collisions() {
+    let dir = scratch("symlink-collision");
+    let out = dir.join("awg0.conf");
+    std::fs::write(&out, "keep-out").unwrap();
+    let link = dir.join("awg0.link");
+    std::os::unix::fs::symlink(&out, &link).unwrap();
+    let dot_out = dir.join(".").join("awg0.conf");
+    let input = fixture("amnezia_awg_client.json");
+
+    for colliding in [&link, &dot_out] {
+        let output = run(
+            &[
+                input.to_str().unwrap(),
+                "--out",
+                out.to_str().unwrap(),
+                "--address-out",
+                colliding.to_str().unwrap(),
+            ],
+            None,
+        );
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        assert!(stderr(&output).contains("same"), "{}", stderr(&output));
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "keep-out");
+    }
+
+    // Also reject non-existent relative-path aliases (`dir/new.conf` vs `dir/./new.conf`).
+    let new_a = dir.join("new.conf");
+    let new_b = dir.join(".").join("new.conf");
+    let output = run(
+        &[
+            input.to_str().unwrap(),
+            "--out",
+            new_a.to_str().unwrap(),
+            "--address-out",
+            new_b.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!new_a.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn failed_address_out_leaves_out_untouched_and_cleans_temp_files() {
+    let dir = scratch("partial-fail");
+    let out = dir.join("awg0.conf");
+    std::fs::write(&out, "previous-profile").unwrap();
+    let bad_addr = dir.join("missing-subdir").join("awg0.addr");
+    let input = fixture("amnezia_awg_client.json");
+
+    let output = run(
+        &[
+            input.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--address-out",
+            bad_addr.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        "previous-profile",
+        "failing --address-out must not overwrite or truncate --out"
+    );
+    let entries: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        entries.len(),
+        1,
+        "no temporary files should remain: {entries:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
