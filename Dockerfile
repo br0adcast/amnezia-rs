@@ -44,6 +44,7 @@ CMD ["/entrypoint.sh"]
 FROM ${RUST_IMAGE} AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
+COPY .cargo/config.toml .cargo/config.toml
 COPY src ./src
 COPY benches ./benches
 RUN set -eu; \
