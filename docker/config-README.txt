@@ -11,7 +11,9 @@ it is ignored):
 Keep only one profile file here. After adding or replacing it, restart the
 container:
   Linux Docker: docker restart <container>
-  RouterOS:     /container/stop <name> && /container/start <name>
+  RouterOS:     /container/stop <name>
+                (wait until the container status is stopped)
+                /container/start <name>
 
 Set AWG_MODE=client (default) or AWG_MODE=server. For raw UAPI files (or .conf
 files without Address=), supply the tunnel CIDR(s) via AWG_ADDR.

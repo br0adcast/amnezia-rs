@@ -97,7 +97,7 @@ Upload **one** profile file into `usb1/awg-config` (via WinBox, WebFig, or SFTP)
 /container/envs/add list=amnezia-client-env key=AWG_KEY value="vpn://..."
 ```
 
-`AWG_KEY` is convenient for quick tests, but RouterOS stores environment variables in plain text in `/export` and `/container/print`. Prefer the `/config` mount for persistent deployments.
+`AWG_KEY` is convenient for quick tests (`entrypoint.sh` unsets `AWG_KEY` immediately after conversion and removes temporary converted files in `/dev/shm/amnezia-rs` once the daemon starts), but RouterOS still stores container environment variables in plain text in `/export` and `/container/print`. Prefer the `/config` mount for persistent deployments.
 
 ### A2. Create and start the client container
 
@@ -115,7 +115,7 @@ From `ghcr.io`:
 /container/start amnezia-rs
 ```
 
-*(If using a local or release tarball, replace `remote-image=...` with `file=amnezia-rs-image.tar` or `file=amnezia-rs-0.1.0-arm64.tar`. If using `AWG_KEY`, add `envlists=amnezia-client-env`.)*
+*(If using a local or release tarball, replace `remote-image=...` with `file=amnezia-rs-image.tar` or `file=amnezia-rs-<version>-arm64.tar`. If using `AWG_KEY`, add `envlists=amnezia-client-env`.)*
 
 Verify startup in the RouterOS log:
 
@@ -123,7 +123,9 @@ Verify startup in the RouterOS log:
 /log/print where topics~"container"
 ```
 
-Expect `[entrypoint] profile: from /config/...`, `[entrypoint] mtu: 1280 ...`, `[entrypoint] setup complete; waiting on daemon ...`, and handshake confirmation.
+Expect `[entrypoint] profile: from /config/...`, `[entrypoint] mtu: 1280 ...`, and `[entrypoint] setup complete; waiting on daemon ...`. With the default `LOG_LEVEL=info`, `amnezia-rs` runs at daemon level `error` (errors only, no routine handshake messages); to see handshake confirmation logs (`DEBUG: ... Sending/Receiving handshake ...`), set `LOG_LEVEL=verbose` (or `debug`) in a container `envlists=`.
+
+*(Note on single-family full-tunnel profiles: when a client profile routes `0.0.0.0/0` without `::/0`—or vice versa—`entrypoint.sh` blocks the unrouted address family with an `unreachable` default route by default via `AWG_BLOCK_UNROUTED_FAMILY=on` so container traffic cannot leak over the underlay. Set `AWG_BLOCK_UNROUTED_FAMILY=off` only if you intentionally want the unrouted family to use the underlay; IPv6 blocking is skipped automatically if kernel IPv6 is disabled.)*
 
 ### A3. MTU, path-MTU arithmetic, and TCP MSS clamping
 
@@ -278,14 +280,14 @@ Verify your `/ip/firewall/filter` `forward` chain permits DST-NATted traffic to 
 
 ### B5. Server LAN/WAN routing & `AWG_NAT` modes
 
-- **`AWG_NAT=auto` (default, zero extra RouterOS routes):** The container enables outbound `MASQUERADE` on `eth0` (`172.17.0.2`). Traffic from VPN clients (`10.8.0.2`, `10.8.0.3`) appears to RouterOS and LAN hosts as coming from `172.17.0.2`, so replies naturally return to the container and enter the tunnel without additional static routes.
+- **`AWG_NAT=auto` (default, zero extra RouterOS routes):** The container enables outbound `MASQUERADE` on `eth0` (`172.17.0.2`), warning and continuing if NAT tables are unavailable. Traffic from VPN clients (`10.8.0.2`, `10.8.0.3`) appears to RouterOS and LAN hosts as coming from `172.17.0.2`, so replies naturally return to the container and enter the tunnel without additional static routes. Set `AWG_NAT=on` to fail closed (abort startup) if NAT cannot be configured.
 - **`AWG_NAT=off` (routed tunnel subnet, preserves real client tunnel IPs):** The container skips `MASQUERADE`, preserving `10.8.0.0/24` source addresses on LAN/WAN. Add a return route on RouterOS and ensure your firewall forwards `10.8.0.0/24`:
   ```routeros
   /ip/route/add dst-address=10.8.0.0/24 gateway=172.17.0.2
   ```
   (Note that RouterOS's WAN masquerade will still NAT `10.8.0.0/24` going out the internet.)
 
-In both modes, `entrypoint.sh` installs each peer's `allowed_ip` out `awg0` and ignores any `0.0.0.0/0` or `::/0` `AllowedIPs` with a `WARN` log so the container never hijacks its own default gateway.
+In all modes, `entrypoint.sh` installs each peer's non-default `allowed_ip` out `awg0` and ignores any `0.0.0.0/0`, `::/0`, or default-covering split prefixes (such as `0.0.0.0/1` + `128.0.0.0/1` or `::/1` + `8000::/1`) with a `WARN` log so the container never hijacks its own default gateway.
 
 ### B6. Client onboarding & server checks
 
@@ -328,12 +330,17 @@ To route selected destinations or domains through `via-awg` using a RouterOS fir
 # Example: populate `vpn-targets` automatically when clients resolve a domain
 /ip/dns/static/add match-subdomain=yes name=example.org type=FWD address-list=vpn-targets forward-to=1.1.1.1
 
-# Mark matching connections/routing from LAN
+# 1. Mark matching LAN connections so FastTrack (`connection-mark=no-mark`) skips them
 /ip/firewall/mangle/add chain=prerouting in-interface-list=LAN \
-  dst-address-list=vpn-targets action=mark-routing new-routing-mark=via-awg passthrough=no
+  dst-address-list=vpn-targets connection-mark=no-mark \
+  action=mark-connection new-connection-mark=via-awg passthrough=yes
+
+# 2. Route packets on marked connections through table `via-awg`
+/ip/firewall/mangle/add chain=prerouting in-interface-list=LAN \
+  connection-mark=via-awg action=mark-routing new-routing-mark=via-awg passthrough=no
 ```
 
-> **Important (FastTrack):** RouterOS's default `action=fasttrack-connection` rule in `/ip/firewall/filter` bypasses mangle `mark-routing`. Scope your FastTrack rule with `connection-mark=no-mark` (or exclude `dst-address-list=!vpn-targets`) so marked flows actually follow `via-awg`.
+> **Important (FastTrack):** RouterOS's default `action=fasttrack-connection` rule in `/ip/firewall/filter` bypasses mangle `mark-routing`. Scope your FastTrack rule with `connection-mark=no-mark` (for example, `/ip/firewall/filter/set [find action=fasttrack-connection] connection-mark=no-mark`) so connections marked `via-awg` above stay out of FastTrack and follow the `via-awg` routing table.
 
 ### Fail-closed kill switch
 
@@ -362,7 +369,7 @@ If the container stops or `veth-awg` goes down, matching traffic is dropped clea
 | `FATAL: /config holds N files (...)` | Keep only **one** profile file inside the mounted directory. |
 | `... Amnezia subscription keys carry no tunnel settings ...` | Amnezia Premium/Free subscription URLs are not self-hosted tunnel configs; export an AmneziaWG `.conf`, JSON, or `vpn://` tunnel key instead. |
 | `... failed to resolve endpoint ...` | Client `.conf` uses a DNS hostname and RouterOS/container DNS was not reachable at boot; check `/ip/dns` or wait for `restart-interval=30s`. |
-| `mtu: N from the profile ignored; set WG_MTU to override` | Informational: `entrypoint.sh` strips profile `MTU` (`--no-mtu`) and uses `1280` unless `WG_MTU` is explicitly set. |
+| `mtu: N from the profile ignored; set WG_MTU to override` | Informational: `entrypoint.sh` strips profile `MTU` (`--no-mtu`) and computes the MTU automatically (up to `1280`, or lower down to `576` on IPv4-only tunnels when overhead requires it) unless `WG_MTU` is explicitly set. |
 | `WARN: AWG_KEY is visible in /export ...` | Move the `vpn://` key into a file in `/config` if you share RouterOS `/export` outputs. |
 | Server receives no handshakes (NAT counter stays 0) | Confirm ISP provides a reachable public IP (not CGNAT), `dst-nat` matches `ListenPort` UDP, and firewall filter accepts forwarded UDP to `172.17.0.2`. |
 | Handshake succeeds on server, no client internet/LAN access | Check client `AllowedIPs`, server peer `AllowedIPs`, `containers` bridge masquerade/forward rules, and `ip_forward` sysctl inside container logs. |
