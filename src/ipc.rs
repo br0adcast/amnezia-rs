@@ -19,7 +19,7 @@
 //! are binding the listen port / setting `fwmark` (mapped to `EADDRINUSE`, like
 //! Go) and hitting the peer limit.
 
-use std::ffi::CString;
+use std::ffi::{CString, OsStr, OsString};
 use std::fmt;
 use std::io;
 use std::net::IpAddr;
@@ -1357,6 +1357,131 @@ fn getsockopt_int(fd: RawFd, opt: libc::c_int) -> io::Result<libc::c_int> {
     Ok(val)
 }
 
+fn unix_socket_bound_path(fd: RawFd) -> io::Result<PathBuf> {
+    // SAFETY: `libc::sockaddr_un` is plain C data initialized by `getsockname`.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    let max_len = std::mem::size_of::<libc::sockaddr_un>();
+    let mut len = max_len as libc::socklen_t;
+    // SAFETY: `addr` is a valid `sockaddr_un` buffer of size `len`.
+    if unsafe {
+        libc::getsockname(
+            fd,
+            (&mut addr as *mut libc::sockaddr_un).cast::<libc::sockaddr>(),
+            &mut len,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let len = len as usize;
+    if len > max_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "from_fd: bound socket address was truncated",
+        ));
+    }
+    if addr.sun_family as libc::c_int != libc::AF_UNIX {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "from_fd: expected an AF_UNIX socket",
+        ));
+    }
+    let path_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+    if len <= path_offset {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "from_fd: socket is not bound to a filesystem path",
+        ));
+    }
+    let raw_len = (len - path_offset).min(addr.sun_path.len());
+    // SAFETY: `addr.sun_path` contains `raw_len` initialized bytes written by `getsockname`.
+    let raw_bytes =
+        unsafe { std::slice::from_raw_parts(addr.sun_path.as_ptr().cast::<u8>(), raw_len) };
+    // Leading NUL byte indicates a Linux abstract-namespace Unix socket rather
+    // than a filesystem entry.
+    if raw_bytes.is_empty() || raw_bytes[0] == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "from_fd: socket is not bound to a filesystem path",
+        ));
+    }
+    let end = raw_bytes
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(raw_bytes.len());
+    if end == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "from_fd: socket is not bound to a filesystem path",
+        ));
+    }
+    Ok(PathBuf::from(OsStr::from_bytes(&raw_bytes[..end])))
+}
+
+/// Returns `(canonical_parent_dir, file_name)` for a filesystem socket path,
+/// resolving intermediate directory symlinks (e.g. `/var/run` -> `/run`)
+/// without following a symlink at the final component.
+fn canonical_socket_entry(path: &Path) -> io::Result<(PathBuf, OsString)> {
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "from_fd: socket path has no file name",
+            )
+        })?
+        .to_os_string();
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let canonical_parent = std::fs::canonicalize(parent)?;
+    Ok((canonical_parent, file_name))
+}
+
+/// Verifies that `fd` is bound to the exact filesystem socket entry named by
+/// `path`, returning its `(st_dev, st_ino)` identity for `Drop` / `watch_socket`.
+fn verify_bound_socket_path(fd: RawFd, path: &Path) -> io::Result<(u64, u64)> {
+    let bound_path = unix_socket_bound_path(fd)?;
+    let bound_entry = canonical_socket_entry(&bound_path).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "from_fd: bound socket path does not match supplied path",
+        )
+    })?;
+    let supplied_entry = canonical_socket_entry(path).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "from_fd: supplied socket path does not match bound socket",
+        )
+    })?;
+    if bound_entry != supplied_entry {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "from_fd: socket is bound to a different path",
+        ));
+    }
+    let bound_id = socket_identity(&bound_path).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "from_fd: bound socket path does not refer to a unix socket",
+        )
+    })?;
+    let supplied_id = socket_identity(path).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "from_fd: supplied path does not refer to a unix socket",
+        )
+    })?;
+    if bound_id != supplied_id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "from_fd: socket identity does not match supplied path",
+        ));
+    }
+    Ok(supplied_id)
+}
+
 impl UapiListener {
     /// The UAPI socket path for `iface` under `dir` (`sockPath`, `uapi_unix.go:31`).
     pub fn socket_path(iface: &str, dir: &Path) -> PathBuf {
@@ -1366,11 +1491,11 @@ impl UapiListener {
     /// Wraps an already-listening UAPI socket fd (T1.14 `WG_UAPI_FD`, fd 4 after
     /// re-exec), analogous to Go's `UAPIListen(name, file)` wrapping
     /// `net.FileListener`. No `bind`/`listen` is performed, but the fd is
-    /// validated as a listening `AF_UNIX` `SOCK_STREAM` socket and set
-    /// close-on-exec and non-blocking; the run loop's `accept_uapi_clients`
-    /// depends on `EAGAIN` to stop draining. The path and socket identity
-    /// `(st_dev, st_ino)` are remembered so `Drop` unlinks it only while it
-    /// still names our socket.
+    /// validated as a listening `AF_UNIX` `SOCK_STREAM` socket bound to `path`
+    /// and set close-on-exec and non-blocking; the run loop's
+    /// `accept_uapi_clients` depends on `EAGAIN` to stop draining. The path and
+    /// verified socket identity `(st_dev, st_ino)` are remembered so `Drop`
+    /// unlinks it only while it still names our socket.
     pub fn from_fd(fd: RawFd, path: PathBuf) -> io::Result<UapiListener> {
         if fd < 0 {
             return Err(io::Error::new(
@@ -1378,9 +1503,10 @@ impl UapiListener {
                 format!("from_fd: negative file descriptor {fd}"),
             ));
         }
-        // Verify that `fd` is a listening `AF_UNIX` `SOCK_STREAM` socket so an
-        // invalid `WG_UAPI_FD` (pipe, regular file, UDP socket, or non-listening
-        // Unix socket) fails cleanly at startup instead of spinning `accept4`.
+        // Verify that `fd` is a listening `AF_UNIX` `SOCK_STREAM` socket bound
+        // to `path` so an invalid or mismatched `WG_UAPI_FD` fails cleanly at
+        // startup without taking ownership of (and later unlinking) an
+        // unrelated socket path.
         // SAFETY: `libc::stat` is plain C data initialized by `fstat`.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: `fd` is non-negative and `st` is a valid output buffer.
@@ -1408,10 +1534,10 @@ impl UapiListener {
                 "from_fd: expected a listening socket",
             ));
         }
+        let file = verify_bound_socket_path(fd, &path)?;
         set_cloexec(fd)?;
         set_nonblocking(fd)?;
-        let file = socket_identity(&path).ok();
-        Ok(UapiListener::new(fd, path, file))
+        Ok(UapiListener::new(fd, path, Some(file)))
     }
 
     /// Binds `<dir>/<iface>.sock`, creating `dir` with mode 0755 and the socket
@@ -3654,10 +3780,15 @@ mod tests {
     impl Drop for CloseGuard {
         fn drop(&mut self) {
             let _ = self.events.send(Event::Close);
-            if self.conn.write_all(b"get=1\n\n").is_err() {
-                if let Ok(mut wake) = UnixStream::connect(&self.path) {
-                    let _ = wake.write_all(b"get=1\n\n");
-                }
+            // Wake via BOTH the pre-connected client (needed when a test
+            // unlinks `self.path`) AND a fresh connect to the listener fd
+            // (needed when `reap_idle_uapi_clients` closes `self.conn` right
+            // after `write_all` succeeds, which would otherwise discard the
+            // buffered bytes and leave `Event::Close` stranded in
+            // `epoll_wait(-1)`).
+            let _ = self.conn.write_all(b"get=1\n\n");
+            if let Ok(mut wake) = UnixStream::connect(&self.path) {
+                let _ = wake.write_all(b"get=1\n\n");
             }
         }
     }
@@ -5056,6 +5187,130 @@ mod tests {
         drop(accepted);
         drop(client);
         drop(uapi);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uapi_listener_from_fd_verifies_bound_socket_path() {
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let dir = temp_dir("from-fd-bound-path");
+        let _ = std::fs::remove_dir_all(&dir);
+        let real_dir = dir.join("real");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let link_dir = dir.join("link");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+        let path_a = real_dir.join("a.sock");
+        let path_b = real_dir.join("b.sock");
+        let listener_a = UnixListener::bind(&path_a).unwrap();
+        let listener_b = UnixListener::bind(&path_b).unwrap();
+
+        // 1. Pairing listener A's fd with listener B's path must fail and leave
+        //    listener B's socket file intact and reachable.
+        let err = UapiListener::from_fd(listener_a.as_raw_fd(), path_b.clone())
+            .err()
+            .expect("mismatched listener fd and path must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("different path"), "got: {err}");
+        let client_b = UnixStream::connect(&path_b)
+            .expect("unrelated listener B must remain reachable after rejected from_fd");
+        let (accepted_b, _) = listener_b
+            .accept()
+            .expect("listener B must still accept clients");
+        drop(accepted_b);
+        drop(client_b);
+        let client_a =
+            UnixStream::connect(&path_a).expect("listener A must remain untouched and reachable");
+        let (accepted_a, _) = listener_a
+            .accept()
+            .expect("listener A must still accept clients");
+        drop(accepted_a);
+        drop(client_a);
+
+        // 2. Abstract-namespace listening Unix socket must be rejected without
+        //    disturbing listener B's path.
+        // SAFETY: valid socket(2)/bind(2)/listen(2) for Linux abstract AF_UNIX socket.
+        let abstract_fd =
+            unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        assert!(abstract_fd >= 0);
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let abs_name = format!("amnezia-rs-test-abstract-{}", std::process::id());
+        let abs_bytes = abs_name.as_bytes();
+        let path_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+        // SAFETY: leading NUL byte + ASCII name fits inside `sun_path`.
+        unsafe {
+            let dst = addr.sun_path.as_mut_ptr().cast::<u8>();
+            *dst = 0;
+            std::ptr::copy_nonoverlapping(abs_bytes.as_ptr(), dst.add(1), abs_bytes.len());
+        }
+        let bind_len = (path_offset + 1 + abs_bytes.len()) as libc::socklen_t;
+        // SAFETY: `addr` holds a valid Linux abstract `sockaddr_un` of length `bind_len`.
+        assert_eq!(
+            unsafe {
+                libc::bind(
+                    abstract_fd,
+                    (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                    bind_len,
+                )
+            },
+            0
+        );
+        // SAFETY: `abstract_fd` is bound and open.
+        assert_eq!(unsafe { libc::listen(abstract_fd, 4) }, 0);
+        let err = UapiListener::from_fd(abstract_fd, path_b.clone())
+            .err()
+            .expect("abstract-namespace listener must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("filesystem path"), "got: {err}");
+        // SAFETY: `abstract_fd` is owned by this test.
+        unsafe { libc::close(abstract_fd) };
+        let client_b2 = UnixStream::connect(&path_b)
+            .expect("listener B must still be reachable after abstract socket rejection");
+        let (accepted_b2, _) = listener_b.accept().unwrap();
+        drop(accepted_b2);
+        drop(client_b2);
+
+        // 3. Final-component symlink or hard link to listener A must be rejected
+        //    so Drop cannot unlink an alias entry.
+        let sym_path = real_dir.join("sym_a.sock");
+        std::os::unix::fs::symlink(&path_a, &sym_path).unwrap();
+        let err = UapiListener::from_fd(listener_a.as_raw_fd(), sym_path.clone())
+            .err()
+            .expect("symlink alias path must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(std::fs::symlink_metadata(&sym_path).is_ok());
+
+        let hard_path = real_dir.join("hard_a.sock");
+        std::fs::hard_link(&path_a, &hard_path).unwrap();
+        let err = UapiListener::from_fd(listener_a.as_raw_fd(), hard_path.clone())
+            .err()
+            .expect("hard-link alias path must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(std::fs::symlink_metadata(&hard_path).is_ok());
+
+        // 4. Intermediate directory symlink alias (like `/var/run` -> `/run`)
+        //    pointing to the exact bound socket entry must succeed.
+        let via_link = link_dir.join("a.sock");
+        let uapi_a = UapiListener::from_fd(listener_a.into_raw_fd(), via_link.clone())
+            .expect("directory symlink alias to bound socket must be accepted");
+        let client_link = UnixStream::connect(&via_link).unwrap();
+        let accepted_link = uapi_a.accept().unwrap();
+        drop(accepted_link);
+        drop(client_link);
+        drop(uapi_a);
+
+        // Dropping uapi_a must unlink a.sock while leaving listener B reachable.
+        assert!(!path_a.exists(), "a.sock should be unlinked on Drop");
+        let client_b3 = UnixStream::connect(&path_b)
+            .expect("listener B must remain reachable after listener A drops");
+        let (accepted_b3, _) = listener_b.accept().unwrap();
+        drop(accepted_b3);
+        drop(client_b3);
+        drop(listener_b);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
