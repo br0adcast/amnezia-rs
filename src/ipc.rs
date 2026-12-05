@@ -1439,8 +1439,14 @@ fn canonical_socket_entry(path: &Path) -> io::Result<(PathBuf, OsString)> {
     Ok((canonical_parent, file_name))
 }
 
-/// Verifies that `fd` is bound to the exact filesystem socket entry named by
-/// `path`, returning its `(st_dev, st_ino)` identity for `Drop` / `watch_socket`.
+/// Verifies that `fd` is bound to the filesystem pathname named by `path` and
+/// returns the current `(st_dev, st_ino)` socket identity at `path`.
+///
+/// Note that on Linux `getsockname(2)` returns the historical pathname passed
+/// to `bind(2)`, which may now name a replacement listener if the original
+/// socket entry was unlinked and rebound. Callers must therefore compare the
+/// returned identity against a bind-time `(st_dev, st_ino)` before assuming
+/// filesystem `unlink` ownership.
 fn verify_bound_socket_path(fd: RawFd, path: &Path) -> io::Result<(u64, u64)> {
     let bound_path = unix_socket_bound_path(fd)?;
     let bound_entry = canonical_socket_entry(&bound_path).map_err(|_| {
@@ -1488,15 +1494,47 @@ impl UapiListener {
         dir.join(format!("{iface}.sock"))
     }
 
-    /// Wraps an already-listening UAPI socket fd (T1.14 `WG_UAPI_FD`, fd 4 after
-    /// re-exec), analogous to Go's `UAPIListen(name, file)` wrapping
-    /// `net.FileListener`. No `bind`/`listen` is performed, but the fd is
-    /// validated as a listening `AF_UNIX` `SOCK_STREAM` socket bound to `path`
-    /// and set close-on-exec and non-blocking; the run loop's
-    /// `accept_uapi_clients` depends on `EAGAIN` to stop draining. The path and
-    /// verified socket identity `(st_dev, st_ino)` are remembered so `Drop`
-    /// unlinks it only while it still names our socket.
+    /// Returns the owned bind-time `(st_dev, st_ino)` identity of the socket
+    /// filesystem entry, if ownership was established (via [`Self::bind`] or
+    /// [`Self::from_fd_with_identity`]). When `None`, `Drop` closes only the
+    /// file descriptor and never unlinks `path`.
+    pub fn file_identity(&self) -> Option<(u64, u64)> {
+        self.file
+    }
+
+    /// Wraps an already-listening UAPI socket fd (T1.14 `WG_UAPI_FD`),
+    /// analogous to Go's `UAPIListen(name, file)` wrapping `net.FileListener`.
+    /// No `bind`/`listen` is performed, but the fd is validated as a listening
+    /// `AF_UNIX` `SOCK_STREAM` socket whose bound pathname matches `path` and
+    /// set close-on-exec and non-blocking; the run loop's `accept_uapi_clients`
+    /// depends on `EAGAIN` to stop draining.
+    ///
+    /// Because Linux `getsockname(2)` only reports the bind-time pathname
+    /// string and cannot prove that a replacement listener has not rebound the
+    /// same pathname since, this constructor does **not** claim filesystem
+    /// `unlink` ownership (`file_identity() == None`). Use
+    /// [`Self::from_fd_with_identity`] when handing off a listener whose
+    /// bind-time `(st_dev, st_ino)` was captured at bind time.
     pub fn from_fd(fd: RawFd, path: PathBuf) -> io::Result<UapiListener> {
+        Self::from_fd_inner(fd, path, None)
+    }
+
+    /// Like [`Self::from_fd`], but verifies that the current socket at `path`
+    /// still has the bind-time `(st_dev, st_ino)` identity `expected_file`
+    /// before claiming ownership for [`Self::watch_socket`] and `Drop` unlink.
+    pub fn from_fd_with_identity(
+        fd: RawFd,
+        path: PathBuf,
+        expected_file: (u64, u64),
+    ) -> io::Result<UapiListener> {
+        Self::from_fd_inner(fd, path, Some(expected_file))
+    }
+
+    fn from_fd_inner(
+        fd: RawFd,
+        path: PathBuf,
+        expected_file: Option<(u64, u64)>,
+    ) -> io::Result<UapiListener> {
         if fd < 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1534,10 +1572,22 @@ impl UapiListener {
                 "from_fd: expected a listening socket",
             ));
         }
-        let file = verify_bound_socket_path(fd, &path)?;
+        let actual_file = verify_bound_socket_path(fd, &path)?;
+        let owned_file = match expected_file {
+            Some(expected) => {
+                if actual_file != expected {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "from_fd: socket at supplied path does not match expected identity",
+                    ));
+                }
+                Some(expected)
+            }
+            None => None,
+        };
         set_cloexec(fd)?;
         set_nonblocking(fd)?;
-        Ok(UapiListener::new(fd, path, Some(file)))
+        Ok(UapiListener::new(fd, path, owned_file))
     }
 
     /// Binds `<dir>/<iface>.sock`, creating `dir` with mode 0755 and the socket
@@ -5293,17 +5343,25 @@ mod tests {
         assert!(std::fs::symlink_metadata(&hard_path).is_ok());
 
         // 4. Intermediate directory symlink alias (like `/var/run` -> `/run`)
-        //    pointing to the exact bound socket entry must succeed.
+        //    pointing to the exact bound socket entry must succeed:
+        //    - `from_fd` (without bind-time identity) accepts and serves it,
+        //      but does NOT claim unlink ownership (`file_identity() == None`).
+        //    - `from_fd_with_identity` with the captured bind-time identity
+        //      accepts, claims ownership, and unlinks `a.sock` on drop while
+        //      leaving listener B reachable.
         let via_link = link_dir.join("a.sock");
-        let uapi_a = UapiListener::from_fd(listener_a.into_raw_fd(), via_link.clone())
-            .expect("directory symlink alias to bound socket must be accepted");
+        let id_a = socket_identity(&path_a).unwrap();
+        let uapi_a_owned =
+            UapiListener::from_fd_with_identity(listener_a.into_raw_fd(), via_link.clone(), id_a)
+                .expect("directory symlink alias with matching bind-time identity must succeed");
+        assert_eq!(uapi_a_owned.file_identity(), Some(id_a));
         let client_link = UnixStream::connect(&via_link).unwrap();
-        let accepted_link = uapi_a.accept().unwrap();
+        let accepted_link = uapi_a_owned.accept().unwrap();
         drop(accepted_link);
         drop(client_link);
-        drop(uapi_a);
+        drop(uapi_a_owned);
 
-        // Dropping uapi_a must unlink a.sock while leaving listener B reachable.
+        // Dropping uapi_a_owned must unlink a.sock while leaving listener B reachable.
         assert!(!path_a.exists(), "a.sock should be unlinked on Drop");
         let client_b3 = UnixStream::connect(&path_b)
             .expect("listener B must remain reachable after listener A drops");
@@ -5311,6 +5369,80 @@ mod tests {
         drop(accepted_b3);
         drop(client_b3);
         drop(listener_b);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uapi_listener_from_fd_does_not_unlink_replacement_listener_at_same_path() {
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let dir = temp_dir("from-fd-same-path-replacement");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("shared.sock");
+
+        // Bind listener A, capture its bind-time identity, then unlink and bind
+        // replacement listener B at the exact same pathname.
+        let listener_a = UnixListener::bind(&sock_path).unwrap();
+        let id_a = socket_identity(&sock_path).unwrap();
+        std::fs::remove_file(&sock_path).unwrap();
+        let listener_b = UnixListener::bind(&sock_path).unwrap();
+        let id_b = socket_identity(&sock_path).unwrap();
+        assert_ne!(id_a, id_b, "replacement listener must get a distinct inode");
+
+        // 1. With bind-time identity handoff (`from_fd_with_identity`), the
+        //    stale descriptor from listener A must be rejected outright.
+        let err =
+            UapiListener::from_fd_with_identity(listener_a.as_raw_fd(), sock_path.clone(), id_a)
+                .err()
+                .expect("stale descriptor must be rejected when socket inode changed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("expected identity"), "got: {err}");
+        let client_b1 = UnixStream::connect(&sock_path)
+            .expect("replacement listener B must stay reachable after rejected handoff");
+        let (accepted_b1, _) = listener_b.accept().unwrap();
+        drop(accepted_b1);
+        drop(client_b1);
+
+        // 2. Without bind-time identity (`from_fd`), wrapping listener A's
+        //    stale fd must NOT claim unlink ownership; dropping the wrapper
+        //    must leave replacement listener B's socket entry intact and reachable.
+        let stale_wrapper = UapiListener::from_fd(listener_a.into_raw_fd(), sock_path.clone())
+            .expect("from_fd validates descriptor type and bound pathname");
+        assert_eq!(
+            stale_wrapper.file_identity(),
+            None,
+            "from_fd without bind-time identity must not claim unlink ownership"
+        );
+        drop(stale_wrapper);
+
+        assert!(
+            sock_path.exists(),
+            "dropping unowned wrapper must not unlink replacement listener's socket"
+        );
+        assert_eq!(socket_identity(&sock_path).unwrap(), id_b);
+        let client_b2 = UnixStream::connect(&sock_path)
+            .expect("replacement listener B must remain reachable after stale wrapper drops");
+        let (accepted_b2, _) = listener_b.accept().unwrap();
+        drop(accepted_b2);
+        drop(client_b2);
+
+        // 3. Matching bind-time identity for listener B succeeds, can be
+        //    watched, and cleanly unlinks its own socket on Drop.
+        let mut owned_b =
+            UapiListener::from_fd_with_identity(listener_b.into_raw_fd(), sock_path.clone(), id_b)
+                .expect("matching bind-time identity for listener B must succeed");
+        assert_eq!(owned_b.file_identity(), Some(id_b));
+        owned_b
+            .watch_socket()
+            .expect("owned inherited listener must support watch_socket");
+        drop(owned_b);
+        assert!(
+            !sock_path.exists(),
+            "owned listener B should unlink its own socket on Drop"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
