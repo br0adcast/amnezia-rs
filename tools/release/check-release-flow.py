@@ -1,0 +1,954 @@
+#!/usr/bin/env python3
+"""Validates the 5-job atomic release workflow (.github/workflows/release.yml).
+
+Checks:
+  1. Required 5 jobs exist:
+     build-and-validate, stage-release, publish-versioned-images,
+     finalize-release, promote-floating-tags.
+  2. Exact DAG dependency edges (`needs`) and prerelease guard (`if:`) on
+     `promote-floating-tags`.
+  3. Floating-tag isolation: no job other than `promote-floating-tags`
+     references `:latest` or `:${major}.${minor}` / `:major.minor`.
+  4. Immutable-digest promotion: `promote-floating-tags` consumes verified
+     `ghcr_digest` / `dockerhub_digest` outputs, re-verifies with
+     `tools/release/check-manifest.py`, and promotes from `@$GHCR_DIGEST` /
+     `@$DOCKERHUB_DIGEST` rather than mutable `:$version`.
+  5. Draft-first lifecycle: `stage-release` uses `--draft` and refuses already
+     published releases (`isDraft != "true"`), while `finalize-release`
+     publishes idempotently with `--draft=false`.
+
+Usage:
+    python3 tools/release/check-release-flow.py
+    python3 tools/release/check-release-flow.py --workflow PATH
+    python3 tools/release/check-release-flow.py --self-test
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+import pathlib
+import re
+import sys
+
+EXPECTED_JOBS = (
+    "build-and-validate",
+    "stage-release",
+    "publish-versioned-images",
+    "finalize-release",
+    "promote-floating-tags",
+)
+
+EXPECTED_NEEDS: dict[str, tuple[str, ...]] = {
+    "build-and-validate": (),
+    "stage-release": ("build-and-validate",),
+    "publish-versioned-images": ("build-and-validate", "stage-release"),
+    "finalize-release": ("stage-release", "publish-versioned-images"),
+    "promote-floating-tags": ("publish-versioned-images", "finalize-release"),
+}
+
+EXPECTED_PUBLISH_OUTPUTS = {
+    "ghcr_repo": "${{ steps.ghcr.outputs.repo }}",
+    "ghcr_digest": "${{ steps.ghcr.outputs.digest }}",
+    "dockerhub_repo": "${{ steps.dockerhub.outputs.repo }}",
+    "dockerhub_digest": "${{ steps.dockerhub.outputs.digest }}",
+}
+
+PRERELEASE_GUARD = "!contains(github.ref_name, '-')"
+
+FLOATING_TAG_RE = re.compile(
+    r":latest(?![A-Za-z0-9_.-])|:\$\{?major\}?\.\$\{?minor\}?|:major\.minor\b"
+)
+MUTABLE_VERSION_TAG_RE = re.compile(r":\$\{?version\}?(?![A-Za-z0-9_.-])")
+JOB_HEADER_RE = re.compile(r"^(\s*)([A-Za-z0-9_-]+)\s*:\s*(?:#.*)?$")
+KEY_VALUE_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$")
+
+
+@dataclass
+class StepSpec:
+    step_id: str | None = None
+    name: str | None = None
+    if_expr: str | None = None
+    uses: str | None = None
+    env: dict[str, str] = field(default_factory=dict)
+    with_args: dict[str, str] = field(default_factory=dict)
+    run_lines: list[str] = field(default_factory=list)
+
+
+@dataclass
+class JobSpec:
+    name: str
+    needs: list[str] = field(default_factory=list)
+    if_expr: str | None = None
+    outputs: dict[str, str] = field(default_factory=dict)
+    steps: list[StepSpec] = field(default_factory=list)
+    code_lines: list[str] = field(default_factory=list)
+
+
+def _strip_yaml_comment(line: str) -> str:
+    """Remove trailing `# ...` YAML comment outside single/double quotes."""
+    in_single = False
+    in_double = False
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            if ch == '"' and i > 0 and line[i - 1] == "\\":
+                pass
+            else:
+                in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if i == 0 or line[i - 1].isspace():
+                return line[:i].rstrip()
+        i += 1
+    return line.rstrip()
+
+
+def _unquote(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+        inner = value[1:-1]
+        if value[0] == "'":
+            return inner.replace("''", "'")
+        return inner
+    return value
+
+
+def _indent_of(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def _parse_block_scalar(
+    lines: list[str], start_idx: int, parent_indent: int
+) -> tuple[list[str], int]:
+    """Consume a YAML `|` or `>` block scalar starting after the header line."""
+    raw_lines: list[str] = []
+    block_indent: int | None = None
+    i = start_idx
+    while i < len(lines):
+        raw = lines[i]
+        if not raw.strip():
+            raw_lines.append("")
+            i += 1
+            continue
+        indent = _indent_of(raw)
+        if indent <= parent_indent:
+            break
+        if block_indent is None:
+            block_indent = indent
+        raw_lines.append(raw[block_indent:] if len(raw) >= block_indent else raw.lstrip(" "))
+        i += 1
+    return raw_lines, i
+
+
+def _parse_kv_mapping(
+    lines: list[str], start_idx: int, parent_indent: int
+) -> tuple[dict[str, str], int]:
+    """Parse a flat YAML mapping (`key: val` or block scalar) below parent_indent."""
+    result: dict[str, str] = {}
+    i = start_idx
+    while i < len(lines):
+        raw = lines[i]
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+        indent = _indent_of(raw)
+        if indent <= parent_indent:
+            break
+        clean = _strip_yaml_comment(raw).strip()
+        m = KEY_VALUE_RE.match(clean)
+        if not m:
+            i += 1
+            continue
+        key, val = m.group(1), m.group(2).strip()
+        if val in ("|", "|-", "|+", ">", ">-", ">+"):
+            block, i = _parse_block_scalar(lines, i + 1, indent)
+            result[key] = "\n".join(block)
+        else:
+            result[key] = _unquote(val)
+            i += 1
+    return result, i
+
+
+def _parse_needs(
+    lines: list[str], start_idx: int, key_indent: int, inline_val: str
+) -> tuple[list[str], int]:
+    """Parse `needs:` as scalar, inline list, or multiline YAML sequence."""
+    if inline_val:
+        if inline_val.startswith("[") and inline_val.endswith("]"):
+            items = [
+                _unquote(part)
+                for part in inline_val[1:-1].split(",")
+                if part.strip()
+            ]
+            return items, start_idx + 1
+        return [_unquote(inline_val)], start_idx + 1
+
+    items: list[str] = []
+    i = start_idx + 1
+    while i < len(lines):
+        raw = lines[i]
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+        indent = _indent_of(raw)
+        if indent <= key_indent:
+            break
+        clean = _strip_yaml_comment(raw).strip()
+        if clean.startswith("- "):
+            items.append(_unquote(clean[2:].strip()))
+        i += 1
+    return items, i
+
+
+def _parse_steps(
+    lines: list[str], start_idx: int, steps_indent: int
+) -> tuple[list[StepSpec], list[str], int]:
+    """Parse `steps:` list into StepSpecs and non-comment code lines."""
+    steps: list[StepSpec] = []
+    code_lines: list[str] = []
+    i = start_idx
+
+    while i < len(lines):
+        raw = lines[i]
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+        indent = _indent_of(raw)
+        if indent <= steps_indent:
+            break
+        if not stripped.startswith("- "):
+            i += 1
+            continue
+
+        step_indent = indent
+        step = StepSpec()
+        first_line = raw[:step_indent] + "  " + raw[step_indent + 2 :]
+        step_lines = [first_line]
+        j = i + 1
+        while j < len(lines):
+            sraw = lines[j]
+            sstripped = sraw.strip()
+            if not sstripped or sstripped.startswith("#"):
+                step_lines.append(sraw)
+                j += 1
+                continue
+            sindent = _indent_of(sraw)
+            if sindent < step_indent:
+                break
+            if sindent == step_indent and sstripped.startswith("- "):
+                break
+            step_lines.append(sraw)
+            j += 1
+
+        k = 0
+        while k < len(step_lines):
+            sraw = step_lines[k]
+            sstripped = sraw.strip()
+            if not sstripped or sstripped.startswith("#"):
+                k += 1
+                continue
+            sindent = _indent_of(sraw)
+            clean = _strip_yaml_comment(sraw).strip()
+            m = KEY_VALUE_RE.match(clean)
+            if not m:
+                code_lines.append(clean)
+                k += 1
+                continue
+            key, val = m.group(1), m.group(2).strip()
+            if key == "id":
+                step.step_id = _unquote(val)
+                code_lines.append(clean)
+                k += 1
+            elif key == "name":
+                step.name = _unquote(val)
+                code_lines.append(clean)
+                k += 1
+            elif key == "if":
+                step.if_expr = _unquote(val)
+                code_lines.append(clean)
+                k += 1
+            elif key == "uses":
+                step.uses = _unquote(val)
+                code_lines.append(clean)
+                k += 1
+            elif key == "env":
+                step.env, k = _parse_kv_mapping(step_lines, k + 1, sindent)
+                for ek, ev in step.env.items():
+                    code_lines.append(f"{ek}: {ev}")
+            elif key == "with":
+                step.with_args, k = _parse_kv_mapping(step_lines, k + 1, sindent)
+                for wk, wv in step.with_args.items():
+                    code_lines.append(f"{wk}: {wv}")
+            elif key == "run":
+                if val in ("|", "|-", "|+", ">", ">-", ">+"):
+                    block, k = _parse_block_scalar(step_lines, k + 1, sindent)
+                    for bline in block:
+                        if bline.lstrip().startswith("#"):
+                            continue
+                        step.run_lines.append(bline)
+                        if bline.strip():
+                            code_lines.append(bline)
+                else:
+                    unq = _unquote(val)
+                    step.run_lines.append(unq)
+                    code_lines.append(unq)
+                    k += 1
+            else:
+                code_lines.append(clean)
+                k += 1
+
+        steps.append(step)
+        i = j
+
+    return steps, code_lines, i
+
+
+def parse_workflow_jobs(text: str) -> dict[str, JobSpec]:
+    """Parse top-level `jobs:` definitions from a GitHub Actions workflow."""
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        if "\t" in raw:
+            raise ValueError(f"workflow contains forbidden tab character on line {lineno}")
+
+    lines = text.splitlines()
+    jobs_start: int | None = None
+    for idx, raw in enumerate(lines):
+        if _indent_of(raw) == 0 and _strip_yaml_comment(raw).strip() == "jobs:":
+            jobs_start = idx + 1
+            break
+    if jobs_start is None:
+        raise ValueError("workflow is missing top-level `jobs:` section")
+
+    jobs_lines: list[str] = []
+    for raw in lines[jobs_start:]:
+        stripped = raw.strip()
+        if stripped and not stripped.startswith("#") and _indent_of(raw) == 0:
+            break
+        jobs_lines.append(raw)
+
+    job_indent: int | None = None
+    for raw in jobs_lines:
+        stripped = raw.strip()
+        if stripped and not stripped.startswith("#"):
+            job_indent = _indent_of(raw)
+            break
+    if job_indent is None or job_indent == 0:
+        raise ValueError("workflow `jobs:` section defines no jobs")
+
+    raw_jobs: dict[str, list[str]] = {}
+    current_job: str | None = None
+    for raw in jobs_lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            if current_job is not None:
+                raw_jobs[current_job].append(raw)
+            continue
+        indent = _indent_of(raw)
+        if indent == job_indent:
+            jm = JOB_HEADER_RE.match(raw)
+            if not jm:
+                raise ValueError(f"invalid job header in `jobs:`: {raw!r}")
+            current_job = jm.group(2)
+            if current_job in raw_jobs:
+                raise ValueError(f"duplicate job definition: {current_job}")
+            raw_jobs[current_job] = []
+        elif indent > job_indent:
+            if current_job is None:
+                raise ValueError(f"unexpected indented line before first job: {raw!r}")
+            raw_jobs[current_job].append(raw)
+        else:
+            raise ValueError(f"unexpected indentation in `jobs:` block: {raw!r}")
+
+    parsed: dict[str, JobSpec] = {}
+    for job_name, body in raw_jobs.items():
+        spec = JobSpec(name=job_name)
+        prop_indent: int | None = None
+        for raw in body:
+            stripped = raw.strip()
+            if stripped and not stripped.startswith("#"):
+                prop_indent = _indent_of(raw)
+                break
+        if prop_indent is None:
+            parsed[job_name] = spec
+            continue
+
+        i = 0
+        while i < len(body):
+            raw = body[i]
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                i += 1
+                continue
+            indent = _indent_of(raw)
+            if indent != prop_indent:
+                i += 1
+                continue
+            clean = _strip_yaml_comment(raw).strip()
+            m = KEY_VALUE_RE.match(clean)
+            if not m:
+                i += 1
+                continue
+            key, val = m.group(1), m.group(2).strip()
+            if key == "needs":
+                spec.needs, i = _parse_needs(body, i, indent, val)
+            elif key == "if":
+                spec.if_expr = _unquote(val)
+                spec.code_lines.append(clean)
+                i += 1
+            elif key == "outputs":
+                spec.outputs, i = _parse_kv_mapping(body, i + 1, indent)
+                for ok, ov in spec.outputs.items():
+                    spec.code_lines.append(f"{ok}: {ov}")
+            elif key == "steps":
+                steps, step_code_lines, i = _parse_steps(body, i + 1, indent)
+                spec.steps = steps
+                spec.code_lines.extend(step_code_lines)
+            else:
+                spec.code_lines.append(clean)
+                i += 1
+        parsed[job_name] = spec
+
+    return parsed
+
+
+def _check_promote_registry_step(
+    step: StepSpec,
+    registry_label: str,
+    repo_var: str,
+    digest_var: str,
+    expected_repo_expr: str,
+    expected_digest_expr: str,
+    errors: list[str],
+) -> None:
+    if step.env.get(repo_var) != expected_repo_expr:
+        errors.append(
+            f"promote-floating-tags ({registry_label}): env.{repo_var} must be "
+            f"{expected_repo_expr!r}, got {step.env.get(repo_var)!r}"
+        )
+    if step.env.get(digest_var) != expected_digest_expr:
+        errors.append(
+            f"promote-floating-tags ({registry_label}): env.{digest_var} must be "
+            f"{expected_digest_expr!r}, got {step.env.get(digest_var)!r}"
+        )
+
+    script = "\n".join(step.run_lines)
+    if "^sha256:[0-9a-f]{64}$" not in script:
+        errors.append(
+            f"promote-floating-tags ({registry_label}): must validate {digest_var} "
+            "against ^sha256:[0-9a-f]{64}$"
+        )
+    expected_ref = f"${repo_var}@${digest_var}"
+    if expected_ref not in script:
+        errors.append(
+            f"promote-floating-tags ({registry_label}): must inspect and promote from "
+            f"{expected_ref}"
+        )
+    if f"imagetools inspect --raw \"{expected_ref}\"" not in script:
+        errors.append(
+            f"promote-floating-tags ({registry_label}): must re-inspect raw manifest "
+            f"from {expected_ref}"
+        )
+    if "tools/release/check-manifest.py" not in script:
+        errors.append(
+            f"promote-floating-tags ({registry_label}): must re-verify manifest via "
+            "tools/release/check-manifest.py"
+        )
+    if f'"$verified" != "${digest_var}"' not in script and f'"$verified" = "${digest_var}"' not in script:
+        errors.append(
+            f"promote-floating-tags ({registry_label}): must confirm verified digest "
+            f"matches ${digest_var}"
+        )
+    if f'-t "${repo_var}:${{major}}.${{minor}}"' not in script:
+        errors.append(
+            f"promote-floating-tags ({registry_label}): must create :${{major}}.${{minor}} "
+            "floating tag"
+        )
+    if f'-t "${repo_var}:latest"' not in script:
+        errors.append(
+            f"promote-floating-tags ({registry_label}): must create :latest floating tag"
+        )
+    if "imagetools create" not in script:
+        errors.append(
+            f"promote-floating-tags ({registry_label}): missing `docker buildx imagetools create`"
+        )
+    if MUTABLE_VERSION_TAG_RE.search(script):
+        errors.append(
+            f"promote-floating-tags ({registry_label}): must not reference mutable :$version tag"
+        )
+
+
+def check_workflow(text: str) -> dict[str, JobSpec]:
+    """Validate release workflow structure and invariants. Returns parsed jobs."""
+    jobs = parse_workflow_jobs(text)
+    errors: list[str] = []
+
+    actual_names = set(jobs.keys())
+    expected_names = set(EXPECTED_JOBS)
+    missing_jobs = [name for name in EXPECTED_JOBS if name not in actual_names]
+    extra_jobs = sorted(actual_names - expected_names)
+    if missing_jobs:
+        errors.append("missing required job(s): " + ", ".join(missing_jobs))
+    if extra_jobs:
+        errors.append("unexpected job(s): " + ", ".join(extra_jobs))
+
+    for name, expected_deps in EXPECTED_NEEDS.items():
+        if name not in jobs:
+            continue
+        actual_deps = jobs[name].needs
+        if len(actual_deps) != len(set(actual_deps)):
+            errors.append(f"job `{name}` has duplicate entries in `needs`")
+        if set(actual_deps) != set(expected_deps):
+            errors.append(
+                f"job `{name}` needs {actual_deps!r}, expected {list(expected_deps)!r}"
+            )
+
+    # Floating-tag isolation across every job except `promote-floating-tags`.
+    for name, job in jobs.items():
+        if name == "promote-floating-tags":
+            continue
+        for line in job.code_lines:
+            if FLOATING_TAG_RE.search(line):
+                errors.append(
+                    f"job `{name}` must not reference floating tags (:latest or :major.minor): "
+                    f"{line.strip()}"
+                )
+
+    if "build-and-validate" in jobs:
+        bv_script = "\n".join(
+            line for step in jobs["build-and-validate"].steps for line in step.run_lines
+        )
+        if "tools/release/check-release-flow.py --self-test" not in bv_script:
+            errors.append(
+                "build-and-validate: must run `tools/release/check-release-flow.py --self-test`"
+            )
+        if not re.search(r"tools/release/check-release-flow\.py(?:\s|$)", bv_script):
+            errors.append(
+                "build-and-validate: must run `tools/release/check-release-flow.py`"
+            )
+
+    if "stage-release" in jobs:
+        stage_script = "\n".join(
+            line for step in jobs["stage-release"].steps for line in step.run_lines
+        )
+        if "--draft" not in stage_script or "--draft=false" in stage_script:
+            errors.append(
+                "stage-release: must stage GitHub Release with `--draft` (and never `--draft=false`)"
+            )
+        if "--verify-tag" not in stage_script:
+            errors.append("stage-release: must pass `--verify-tag` to `gh release`")
+        if "isDraft" not in stage_script or 'is_draft" != "true"' not in stage_script:
+            errors.append(
+                "stage-release: must refuse to overwrite an already-published release (isDraft != true)"
+            )
+        if not any(
+            step.uses and step.uses.startswith("actions/attest-build-provenance@")
+            for step in jobs["stage-release"].steps
+        ):
+            errors.append("stage-release: missing `actions/attest-build-provenance` step")
+
+    if "publish-versioned-images" in jobs:
+        pub = jobs["publish-versioned-images"]
+        if pub.outputs != EXPECTED_PUBLISH_OUTPUTS:
+            errors.append(
+                f"publish-versioned-images: outputs {pub.outputs!r} != {EXPECTED_PUBLISH_OUTPUTS!r}"
+            )
+        steps_by_id = {s.step_id: s for s in pub.steps if s.step_id}
+        for sid in ("ghcr", "dockerhub"):
+            if sid not in steps_by_id:
+                errors.append(f"publish-versioned-images: missing step with `id: {sid}`")
+                continue
+            s_script = "\n".join(steps_by_id[sid].run_lines)
+            if "tools/release/check-manifest.py" not in s_script:
+                errors.append(
+                    f"publish-versioned-images ({sid}): must verify manifest with check-manifest.py"
+                )
+            if "repo=" not in s_script or "digest=" not in s_script:
+                errors.append(
+                    f"publish-versioned-images ({sid}): must export repo and digest outputs"
+                )
+        if not any(
+            step.uses
+            and step.uses.startswith("actions/attest-build-provenance@")
+            and step.with_args.get("subject-name") == "${{ steps.ghcr.outputs.repo }}"
+            and step.with_args.get("subject-digest") == "${{ steps.ghcr.outputs.digest }}"
+            for step in pub.steps
+        ):
+            errors.append(
+                "publish-versioned-images: missing GHCR `actions/attest-build-provenance` step "
+                "for steps.ghcr.outputs.{repo,digest}"
+            )
+
+    if "finalize-release" in jobs:
+        fin_script = "\n".join(
+            line for step in jobs["finalize-release"].steps for line in step.run_lines
+        )
+        if "--draft=false" not in fin_script:
+            errors.append("finalize-release: must publish release with `--draft=false`")
+        if "--verify-tag" not in fin_script:
+            errors.append("finalize-release: must pass `--verify-tag` to `gh release edit`")
+        if "isDraft" not in fin_script or 'is_draft" = "true"' not in fin_script:
+            errors.append(
+                "finalize-release: must inspect `isDraft` and only edit when `is_draft = true`"
+            )
+
+    if "promote-floating-tags" in jobs:
+        promo = jobs["promote-floating-tags"]
+        if not promo.if_expr or PRERELEASE_GUARD not in promo.if_expr:
+            errors.append(
+                "promote-floating-tags: must guard against prereleases with "
+                f"`if: \"{PRERELEASE_GUARD}\"`"
+            )
+        promo_script = "\n".join(line for step in promo.steps for line in step.run_lines)
+        if MUTABLE_VERSION_TAG_RE.search(promo_script):
+            errors.append(
+                "promote-floating-tags: must promote from immutable @digest, not mutable :$version"
+            )
+
+        ghcr_steps = [s for s in promo.steps if "GHCR_DIGEST" in s.env]
+        dh_steps = [s for s in promo.steps if "DOCKERHUB_DIGEST" in s.env]
+        if len(ghcr_steps) != 1:
+            errors.append(
+                "promote-floating-tags: expected exactly 1 GHCR promotion step with env.GHCR_DIGEST"
+            )
+        else:
+            _check_promote_registry_step(
+                ghcr_steps[0],
+                "ghcr",
+                "GHCR_REPO",
+                "GHCR_DIGEST",
+                "${{ needs.publish-versioned-images.outputs.ghcr_repo }}",
+                "${{ needs.publish-versioned-images.outputs.ghcr_digest }}",
+                errors,
+            )
+
+        if len(dh_steps) != 1:
+            errors.append(
+                "promote-floating-tags: expected exactly 1 Docker Hub promotion step with env.DOCKERHUB_DIGEST"
+            )
+        else:
+            if dh_steps[0].if_expr != "vars.DOCKERHUB_REPOSITORY != ''":
+                errors.append(
+                    "promote-floating-tags (dockerhub): must guard optional step with "
+                    "`if: vars.DOCKERHUB_REPOSITORY != ''`"
+                )
+            _check_promote_registry_step(
+                dh_steps[0],
+                "dockerhub",
+                "DOCKERHUB_REPO",
+                "DOCKERHUB_DIGEST",
+                "${{ needs.publish-versioned-images.outputs.dockerhub_repo }}",
+                "${{ needs.publish-versioned-images.outputs.dockerhub_digest }}",
+                errors,
+            )
+
+    if errors:
+        raise ValueError("release flow check failed:\n  - " + "\n  - ".join(errors))
+    return jobs
+
+
+@dataclass
+class SimState:
+    release_exists: bool = False
+    release_draft: bool = True
+    release_prerelease: bool = False
+    ghcr_tags: dict[str, str] = field(default_factory=dict)
+    dockerhub_tags: dict[str, str] = field(default_factory=dict)
+    job_status: dict[str, str] = field(default_factory=dict)
+    job_outputs: dict[str, dict[str, str]] = field(default_factory=dict)
+
+
+def _eval_if_expr(if_expr: str | None, ref_name: str) -> bool:
+    if not if_expr:
+        return True
+    if if_expr == PRERELEASE_GUARD:
+        return "-" not in ref_name
+    raise ValueError(f"unsupported job-level if expression in simulator: {if_expr!r}")
+
+
+def _simulate_dag(
+    jobs: dict[str, JobSpec],
+    ref_name: str,
+    *,
+    fail_at: str | None = None,
+    initial_state: SimState | None = None,
+    only_jobs: set[str] | None = None,
+) -> SimState:
+    """Execute the parsed job DAG deterministically against a simulated release/registry."""
+    version = ref_name.removeprefix("v")
+    parts = version.split("-")[0].split(".")
+    minor_tag = f"{parts[0]}.{parts[1]}"
+    prev_digest = "sha256:" + "a" * 64
+    new_ghcr_digest = "sha256:" + "b" * 64
+    new_dh_digest = "sha256:" + "c" * 64
+
+    if initial_state is None:
+        state = SimState(
+            ghcr_tags={"0.1.2": prev_digest, "0.1": prev_digest, "latest": prev_digest},
+            dockerhub_tags={"0.1.2": prev_digest, "0.1": prev_digest, "latest": prev_digest},
+        )
+    else:
+        state = initial_state
+
+    remaining = set(only_jobs) if only_jobs is not None else set(jobs.keys())
+    for name in remaining:
+        state.job_status.pop(name, None)
+
+    while remaining:
+        progressed = False
+        for name in [n for n in jobs if n in remaining]:
+            job = jobs[name]
+            if not all(dep in state.job_status for dep in job.needs):
+                continue
+            remaining.remove(name)
+            progressed = True
+
+            if any(state.job_status[dep] != "success" for dep in job.needs):
+                state.job_status[name] = "skipped"
+                continue
+            if not _eval_if_expr(job.if_expr, ref_name):
+                state.job_status[name] = "skipped"
+                continue
+
+            if name == "build-and-validate":
+                if fail_at == "build-and-validate":
+                    state.job_status[name] = "failed"
+                else:
+                    state.job_status[name] = "success"
+
+            elif name == "stage-release":
+                stage_script = "\n".join(line for step in job.steps for line in step.run_lines)
+                if state.release_exists and not state.release_draft:
+                    state.job_status[name] = "failed"
+                    continue
+                if fail_at == "stage-release":
+                    state.job_status[name] = "failed"
+                    continue
+                state.release_exists = True
+                state.release_draft = "--draft=false" not in stage_script
+                state.release_prerelease = "-" in version
+                state.job_status[name] = "success"
+
+            elif name == "publish-versioned-images":
+                if fail_at == "publish-versioned-images:ghcr":
+                    state.job_status[name] = "failed"
+                    continue
+                state.ghcr_tags[version] = new_ghcr_digest
+                if any(FLOATING_TAG_RE.search(line) for line in job.code_lines):
+                    state.ghcr_tags["latest"] = new_ghcr_digest
+                    state.ghcr_tags[minor_tag] = new_ghcr_digest
+                if fail_at == "publish-versioned-images:dockerhub":
+                    state.job_status[name] = "failed"
+                    continue
+                state.dockerhub_tags[version] = new_dh_digest
+                state.job_outputs[name] = {
+                    "ghcr_repo": "ghcr.io/br0adcast/amnezia-rs",
+                    "ghcr_digest": new_ghcr_digest,
+                    "dockerhub_repo": "example/amnezia-rs",
+                    "dockerhub_digest": new_dh_digest,
+                }
+                state.job_status[name] = "success"
+
+            elif name == "finalize-release":
+                fin_script = "\n".join(line for step in job.steps for line in step.run_lines)
+                if fail_at == "finalize-release":
+                    state.job_status[name] = "failed"
+                    continue
+                if state.release_exists and state.release_draft and "--draft=false" in fin_script:
+                    state.release_draft = False
+                state.job_status[name] = "success"
+
+            elif name == "promote-floating-tags":
+                if fail_at == "promote-floating-tags":
+                    state.job_status[name] = "failed"
+                    continue
+                pub_out = state.job_outputs["publish-versioned-images"]
+                state.ghcr_tags[minor_tag] = pub_out["ghcr_digest"]
+                state.ghcr_tags["latest"] = pub_out["ghcr_digest"]
+                state.dockerhub_tags[minor_tag] = pub_out["dockerhub_digest"]
+                state.dockerhub_tags["latest"] = pub_out["dockerhub_digest"]
+                state.job_status[name] = "success"
+
+        if not progressed:
+            raise AssertionError(f"cycle or unresolved needs in workflow DAG: {remaining}")
+
+    return state
+
+
+def _expect_reject(workflow_text: str, desc: str) -> None:
+    try:
+        check_workflow(workflow_text)
+    except ValueError:
+        return
+    raise AssertionError(f"expected check_workflow to reject: {desc}")
+
+
+def run_self_test(repo_workflow_path: pathlib.Path) -> None:
+    real_text = repo_workflow_path.read_text(encoding="utf-8")
+    jobs = check_workflow(real_text)
+
+    prev_digest = "sha256:" + "a" * 64
+    new_ghcr_digest = "sha256:" + "b" * 64
+    new_dh_digest = "sha256:" + "c" * 64
+
+    # 1. Failure in stage-release -> release not published; floating tags untouched.
+    s1 = _simulate_dag(jobs, "v0.2.0", fail_at="stage-release")
+    assert s1.job_status["stage-release"] == "failed"
+    assert not s1.release_exists
+    assert s1.ghcr_tags == {"0.1.2": prev_digest, "0.1": prev_digest, "latest": prev_digest}
+    assert s1.dockerhub_tags == {"0.1.2": prev_digest, "0.1": prev_digest, "latest": prev_digest}
+
+    # 2a. Failure in publish-versioned-images (GHCR) -> release remains draft; floating tags untouched.
+    s2a = _simulate_dag(jobs, "v0.2.0", fail_at="publish-versioned-images:ghcr")
+    assert s2a.job_status["publish-versioned-images"] == "failed"
+    assert s2a.job_status["finalize-release"] == "skipped"
+    assert s2a.job_status["promote-floating-tags"] == "skipped"
+    assert s2a.release_exists and s2a.release_draft
+    assert s2a.ghcr_tags["latest"] == prev_digest and s2a.ghcr_tags["0.1"] == prev_digest
+    assert s2a.dockerhub_tags["latest"] == prev_digest and s2a.dockerhub_tags["0.1"] == prev_digest
+
+    # 2b. Failure in publish-versioned-images (Docker Hub after GHCR :0.2.0 push) ->
+    # release remains draft AND floating tags remain untouched on both registries.
+    s2b = _simulate_dag(jobs, "v0.2.0", fail_at="publish-versioned-images:dockerhub")
+    assert s2b.job_status["publish-versioned-images"] == "failed"
+    assert s2b.job_status["finalize-release"] == "skipped"
+    assert s2b.job_status["promote-floating-tags"] == "skipped"
+    assert s2b.release_exists and s2b.release_draft
+    assert s2b.ghcr_tags["0.2.0"] == new_ghcr_digest
+    assert s2b.ghcr_tags["latest"] == prev_digest and s2b.ghcr_tags["0.1"] == prev_digest
+    assert "0.2" not in s2b.ghcr_tags
+    assert s2b.dockerhub_tags["latest"] == prev_digest and s2b.dockerhub_tags["0.1"] == prev_digest
+    assert "0.2" not in s2b.dockerhub_tags
+
+    # 3. Failure in finalize-release -> release remains draft; floating tags untouched.
+    s3 = _simulate_dag(jobs, "v0.2.0", fail_at="finalize-release")
+    assert s3.job_status["finalize-release"] == "failed"
+    assert s3.job_status["promote-floating-tags"] == "skipped"
+    assert s3.release_exists and s3.release_draft
+    assert s3.ghcr_tags["latest"] == prev_digest and s3.ghcr_tags["0.1"] == prev_digest
+    assert "0.2" not in s3.ghcr_tags
+    assert s3.dockerhub_tags["latest"] == prev_digest and s3.dockerhub_tags["0.1"] == prev_digest
+    assert "0.2" not in s3.dockerhub_tags
+
+    # 4. Transient failure in promote-floating-tags -> release IS published;
+    # retrying promote-floating-tags succeeds idempotently and updates :0.2 and :latest.
+    s4 = _simulate_dag(jobs, "v0.2.0", fail_at="promote-floating-tags")
+    assert s4.job_status["finalize-release"] == "success"
+    assert s4.job_status["promote-floating-tags"] == "failed"
+    assert s4.release_exists and not s4.release_draft
+    assert s4.ghcr_tags["latest"] == prev_digest and s4.dockerhub_tags["latest"] == prev_digest
+
+    s4_retry = _simulate_dag(
+        jobs, "v0.2.0", initial_state=s4, only_jobs={"promote-floating-tags"}
+    )
+    assert s4_retry.job_status["promote-floating-tags"] == "success"
+    assert s4_retry.ghcr_tags["0.2"] == new_ghcr_digest
+    assert s4_retry.ghcr_tags["latest"] == new_ghcr_digest
+    assert s4_retry.ghcr_tags["0.1"] == prev_digest
+    assert s4_retry.dockerhub_tags["0.2"] == new_dh_digest
+    assert s4_retry.dockerhub_tags["latest"] == new_dh_digest
+    assert s4_retry.dockerhub_tags["0.1"] == prev_digest
+
+    # Idempotent re-run of both finalize-release and promote-floating-tags succeeds cleanly.
+    s4_idempotent = _simulate_dag(
+        jobs,
+        "v0.2.0",
+        initial_state=s4_retry,
+        only_jobs={"finalize-release", "promote-floating-tags"},
+    )
+    assert s4_idempotent.job_status["finalize-release"] == "success"
+    assert s4_idempotent.job_status["promote-floating-tags"] == "success"
+    assert not s4_idempotent.release_draft
+
+    # 5. Prerelease v0.2.0-rc.1 -> finalize-release publishes prerelease;
+    # promote-floating-tags skipped; floating tags untouched.
+    s5 = _simulate_dag(jobs, "v0.2.0-rc.1")
+    assert s5.job_status["finalize-release"] == "success"
+    assert s5.job_status["promote-floating-tags"] == "skipped"
+    assert s5.release_exists and not s5.release_draft and s5.release_prerelease
+    assert s5.ghcr_tags["0.2.0-rc.1"] == new_ghcr_digest
+    assert s5.ghcr_tags["latest"] == prev_digest and s5.ghcr_tags["0.1"] == prev_digest
+    assert "0.2" not in s5.ghcr_tags
+    assert s5.dockerhub_tags["latest"] == prev_digest and s5.dockerhub_tags["0.1"] == prev_digest
+    assert "0.2" not in s5.dockerhub_tags
+
+    # Negative parser tests on mutations of the real workflow.
+    bad_floating_in_publish = real_text.replace(
+        '          echo "digest=$digest" >> "$GITHUB_OUTPUT"\n',
+        '          echo "digest=$digest" >> "$GITHUB_OUTPUT"\n'
+        '          docker buildx imagetools create -t "$ghcr_repo:latest" "$ghcr_repo@$digest"\n',
+        1,
+    )
+    assert bad_floating_in_publish != real_text
+    _expect_reject(bad_floating_in_publish, "publish-versioned-images touching :latest")
+
+    bad_missing_finalize_need = real_text.replace(
+        "  promote-floating-tags:\n    needs: [publish-versioned-images, finalize-release]",
+        "  promote-floating-tags:\n    needs: [publish-versioned-images]",
+        1,
+    )
+    assert bad_missing_finalize_need != real_text
+    _expect_reject(
+        bad_missing_finalize_need, "promote-floating-tags omitting finalize-release from needs"
+    )
+
+    bad_missing_prerelease_guard = real_text.replace(
+        "    if: \"!contains(github.ref_name, '-')\"\n",
+        "",
+        1,
+    )
+    assert bad_missing_prerelease_guard != real_text
+    _expect_reject(
+        bad_missing_prerelease_guard, "promote-floating-tags omitting prerelease if guard"
+    )
+
+    bad_mutable_tag_promote = real_text.replace(
+        '            "$GHCR_REPO@$GHCR_DIGEST"',
+        '            "$GHCR_REPO:$version"',
+        1,
+    )
+    assert bad_mutable_tag_promote != real_text
+    _expect_reject(
+        bad_mutable_tag_promote, "promote-floating-tags promoting from :$version instead of @digest"
+    )
+
+    bad_missing_draft = real_text.replace("              --draft \\\n", "", 2)
+    assert bad_missing_draft != real_text
+    _expect_reject(bad_missing_draft, "stage-release missing --draft")
+
+    print("check-release-flow.py: self-test ok")
+
+
+def main() -> None:
+    default_workflow = pathlib.Path(__file__).resolve().parents[2] / ".github/workflows/release.yml"
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--workflow",
+        type=pathlib.Path,
+        default=default_workflow,
+        help="Path to release workflow YAML (default: .github/workflows/release.yml)",
+    )
+    parser.add_argument("--self-test", action="store_true")
+    args = parser.parse_args()
+
+    if args.self_test:
+        run_self_test(args.workflow)
+        return
+
+    try:
+        text = args.workflow.read_text(encoding="utf-8")
+        check_workflow(text)
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    print(
+        f"ok: {args.workflow} enforces 5-job draft-first flow and digest-verified floating-tag promotion"
+    )
+
+
+if __name__ == "__main__":
+    main()
