@@ -668,21 +668,24 @@ impl Stage {
             .validate()
             .map_err(|err| IpcError::invalid(format!("failed to merge with device: {err}")))?;
 
-        // 2. Bind-side effects first: these are the only fallible commits, so a
-        //    failure leaves the remaining state untouched. Go logs each one
-        //    before it tries it (`uapi.go:323`, `:339`).
+        // 2. Bind-side effects first as one atomic operation: these are the
+        //    only fallible commits, so a failure leaves the live bind, port,
+        //    fwmark, and remaining state untouched. Go logs each requested
+        //    update before trying it (`uapi.go:323`, `:339`).
         let logger = device.logger();
-        if let Some(port) = self.listen_port {
+        if self.listen_port.is_some() {
             logger.verbosef(format_args!("UAPI: Updating listen port"));
-            device.ipc_set_listen_port(port).map_err(|err| {
-                IpcError::port_in_use(format!("failed to set listen_port: {err}"))
-            })?;
         }
-        if let Some(mark) = self.fwmark {
+        if self.fwmark.is_some() {
             logger.verbosef(format_args!("UAPI: Updating fwmark"));
+        }
+        if self.listen_port.is_some() || self.fwmark.is_some() {
             device
-                .ipc_set_fwmark(mark)
-                .map_err(|err| IpcError::port_in_use(format!("failed to update fwmark: {err}")))?;
+                .ipc_update_bind(self.listen_port, self.fwmark)
+                .map_err(|(field, err)| match field {
+                    "fwmark" => IpcError::port_in_use(format!("failed to update fwmark: {err}")),
+                    _ => IpcError::port_in_use(format!("failed to set listen_port: {err}")),
+                })?;
         }
 
         // 3. Replace peers, then commit keys and the AWG params.
@@ -3826,5 +3829,38 @@ mod tests {
         assert!(probe_unix(&stale_path).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipc_set_failed_listen_port_leaves_live_port_and_device_state_unchanged() {
+        let (s6, s4, occupied_port) = match std::net::UdpSocket::bind(("::", 0)) {
+            Ok(s6) => {
+                let port = s6.local_addr().unwrap().port();
+                let s4 = std::net::UdpSocket::bind(("0.0.0.0", port)).ok();
+                (Some(s6), s4, port)
+            }
+            Err(_) => {
+                let s4 = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+                let port = s4.local_addr().unwrap().port();
+                (None, Some(s4), port)
+            }
+        };
+
+        let (bind, initial_port) = crate::conn::UdpBind::open(0).unwrap();
+        assert_ne!(initial_port, occupied_port);
+        let mut dev = Device::new(None, Some(bind), Logger::new());
+        dev.up().unwrap();
+        let initial_key = dev.device_public_key();
+
+        let err = dev
+            .ipc_set(&format!(
+                "listen_port={occupied_port}\nprivate_key={}\n\n",
+                "11".repeat(32)
+            ))
+            .unwrap_err();
+        assert_eq!(err.code, IpcError::PORT_IN_USE);
+        assert_eq!(dev.ipc_listen_port(), initial_port);
+        assert_eq!(dev.device_public_key(), initial_key);
+        drop((s6, s4));
     }
 }

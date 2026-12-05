@@ -1046,71 +1046,140 @@ impl Device {
         self.allowed_ips.remove_by_peer(key);
     }
 
-    /// Applies a UAPI `listen_port` (`device.go:525-548` `BindUpdate`): record
-    /// the requested port, and when the device is up close the existing bind and
-    /// reopen on it, re-registering the fds. A failure is reported as
-    /// [`io::Error`] and mapped to `EADDRINUSE` by the UAPI layer, matching
-    /// Go's `IpcErrorPortInUse`.
+    /// Applies a UAPI `listen_port` update atomically.
+    ///
+    /// Unlike upstream `amneziawg-go` `BindUpdate` (`device.go:525-548`), which
+    /// closes the existing sockets before trying to open the replacement and
+    /// resets `net.port = 0` on error, this opens and marks the replacement
+    /// bind before stopping data threads or closing the live sockets. A failure
+    /// leaves the existing tunnel bind, port, and fwmark intact and is mapped
+    /// to `-EADDRINUSE` (`IpcErrorPortInUse`) by the UAPI layer.
+    #[cfg(test)]
     pub(crate) fn ipc_set_listen_port(&mut self, port: u16) -> io::Result<()> {
-        // Go `net.port` holds the requested port; `Open` writes back the actual
-        // one. A down device only records it (`BindUpdate` returns early).
-        self.listen_port = port;
-        if !self.is_up() || !self.has_bind {
-            return Ok(());
-        }
-        // Data threads hold the old socket: stop them before it is closed. The
-        // registration below starts them again on the new one.
-        self.stop_data_threads();
-        if let Some(bind) = self.bind.take() {
-            if let Ok(bind) = Arc::try_unwrap(bind) {
-                let _ = bind.close();
-            }
-        }
-        let (bind, actual) = match UdpBind::open(port) {
-            Ok(pair) => pair,
-            Err(err) => {
-                // Go `BindUpdate` resets `net.port = 0` when `Open` fails (`device.go:546`).
-                self.listen_port = 0;
-                // Carry on without a socket, as before; with data threads that
-                // means starting the TUN one again.
-                self.register_device_fds();
-                return Err(err);
-            }
-        };
-        self.listen_port = actual;
-        self.bind = Some(Arc::new(bind));
-        self.mark_sources_for_clearing();
-        self.reopen_route_watch();
-        // The mark goes on before anything is sent. Should it fail, the socket
-        // is still taken into use (Go would leave it without its receive side)
-        // and the error goes back to the caller.
-        let marked = self.apply_fwmark();
-        self.register_device_fds();
-        if marked.is_ok() {
-            // `BindUpdate` (`device.go:581`): the new sockets are in use.
-            self.logger
-                .verbosef(format_args!("UDP bind has been updated"));
-        }
-        marked
+        self.ipc_update_bind(Some(port), None)
+            .map_err(|(_, err)| err)
     }
 
-    /// Applies a UAPI `fwmark` (`BindSetMark`, `device.go:498-523`): always
-    /// records the mark, applies `SO_MARK` only while up, and clears each
-    /// peer's cached source address. A socket failure is mapped to
-    /// `EADDRINUSE` by the UAPI layer, matching Go's `IpcErrorPortInUse`.
+    /// Applies a UAPI `fwmark` (`BindSetMark`, `device.go:498-523`): records
+    /// the mark on success, applies `SO_MARK` while up, and clears each peer's
+    /// cached source address. A socket failure preserves the existing mark and
+    /// is mapped to `-EADDRINUSE` by the UAPI layer, matching Go's
+    /// `IpcErrorPortInUse`.
+    #[cfg(test)]
     pub(crate) fn ipc_set_fwmark(&mut self, mark: u32) -> io::Result<()> {
-        // `BindSetMark` early-returns when unchanged (`device.go:503-505`).
-        if self.fwmark == mark {
+        self.ipc_update_bind(None, Some(mark))
+            .map_err(|(_, err)| err)
+    }
+
+    /// Atomically applies any combination of UAPI `listen_port` and `fwmark`.
+    ///
+    /// When the device is up with a bind:
+    /// - Re-specifying the active non-zero `listen_port` preserves the live
+    ///   bind and only applies `SO_MARK` if `fwmark` changed.
+    /// - Opening a different port (or `0` for a fresh ephemeral port) opens the
+    ///   replacement `UdpBind` and applies the target `fwmark` BEFORE stopping
+    ///   data threads or closing the existing bind. If either `UdpBind::open`
+    ///   or `set_mark` fails, the replacement is closed and the live bind,
+    ///   `listen_port`, and `fwmark` remain completely untouched.
+    ///
+    /// Returns the failing field name (`"listen_port"` or `"fwmark"`) and OS
+    /// error so the UAPI layer produces the exact error message.
+    pub(crate) fn ipc_update_bind(
+        &mut self,
+        listen_port: Option<u16>,
+        fwmark: Option<u32>,
+    ) -> Result<(), (&'static str, io::Error)> {
+        self.ipc_update_bind_with_mark_fn(listen_port, fwmark, |bind, mark| bind.set_mark(mark))
+    }
+
+    fn ipc_update_bind_with_mark_fn<F>(
+        &mut self,
+        listen_port: Option<u16>,
+        fwmark: Option<u32>,
+        apply_mark: F,
+    ) -> Result<(), (&'static str, io::Error)>
+    where
+        F: FnOnce(&UdpBind, u32) -> io::Result<()>,
+    {
+        if !self.is_up() || !self.has_bind {
+            if let Some(port) = listen_port {
+                self.listen_port = port;
+            }
+            if let Some(mark) = fwmark {
+                if self.fwmark != mark {
+                    self.fwmark = mark;
+                    self.mark_sources_for_clearing();
+                }
+            }
             return Ok(());
         }
-        if self.is_up() {
-            if let Some(bind) = self.bind.as_ref() {
-                bind.set_mark(mark)?;
+
+        match listen_port {
+            None => {
+                if let Some(mark) = fwmark {
+                    if self.fwmark == mark {
+                        return Ok(());
+                    }
+                    if let Some(bind) = self.bind.as_ref() {
+                        apply_mark(bind, mark).map_err(|err| ("fwmark", err))?;
+                    }
+                    self.fwmark = mark;
+                    self.mark_sources_for_clearing();
+                }
+                Ok(())
+            }
+            Some(port) => {
+                let target_mark = fwmark.unwrap_or(self.fwmark);
+                // Re-specifying the currently bound non-zero port does not need
+                // to tear down the live sockets.
+                if port != 0 && port == self.listen_port && self.bind.is_some() {
+                    if target_mark != self.fwmark {
+                        if let Some(bind) = self.bind.as_ref() {
+                            apply_mark(bind, target_mark).map_err(|err| ("fwmark", err))?;
+                        }
+                        self.fwmark = target_mark;
+                    }
+                    self.mark_sources_for_clearing();
+                    self.reopen_route_watch();
+                    self.logger
+                        .verbosef(format_args!("UDP bind has been updated"));
+                    return Ok(());
+                }
+
+                // Open and mark the replacement sockets BEFORE stopping data
+                // threads or closing the live bind so any failure leaves the
+                // active tunnel completely undisturbed.
+                let (new_bind, actual) = UdpBind::open(port).map_err(|err| ("listen_port", err))?;
+                if target_mark != 0 {
+                    if let Err(err) = apply_mark(&new_bind, target_mark) {
+                        let _ = new_bind.close();
+                        let field = if fwmark.is_some() {
+                            "fwmark"
+                        } else {
+                            "listen_port"
+                        };
+                        return Err((field, err));
+                    }
+                }
+
+                // Replacement is ready: swap atomically.
+                self.stop_data_threads();
+                if let Some(old_bind) = self.bind.take() {
+                    if let Ok(old_bind) = Arc::try_unwrap(old_bind) {
+                        let _ = old_bind.close();
+                    }
+                }
+                self.listen_port = actual;
+                self.fwmark = target_mark;
+                self.bind = Some(Arc::new(new_bind));
+                self.mark_sources_for_clearing();
+                self.reopen_route_watch();
+                self.register_device_fds();
+                self.logger
+                    .verbosef(format_args!("UDP bind has been updated"));
+                Ok(())
             }
         }
-        self.fwmark = mark;
-        self.mark_sources_for_clearing();
-        Ok(())
     }
 
     /// Marks every peer's cached source for clearing before its next send,
@@ -2439,7 +2508,7 @@ mod peer_handles {
     }
 
     #[test]
-    fn ipc_set_listen_port_resets_listen_port_on_bind_failure() {
+    fn ipc_set_listen_port_preserves_live_bind_on_bind_failure() {
         // Hold a port without SO_REUSEADDR on both IPv4 and IPv6 so
         // UdpBind::open(occupied_port) fails with EADDRINUSE.
         let (s6, s4, occupied_port) = match std::net::UdpSocket::bind(("::", 0)) {
@@ -2460,11 +2529,49 @@ mod peer_handles {
         let mut device = Device::new(None, Some(bind), Logger::new());
         device.up().unwrap();
         assert_eq!(device.listen_port, initial_port);
+        let original_bind_ptr = Arc::as_ptr(device.bind.as_ref().expect("live bind"));
 
         let err = device.ipc_set_listen_port(occupied_port).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
-        assert_eq!(device.listen_port, 0);
+        assert_eq!(
+            device.listen_port, initial_port,
+            "failed rebind must preserve the previous listen_port"
+        );
+        let surviving_bind = device
+            .bind
+            .as_ref()
+            .expect("failed rebind must keep existing live bind open");
+        assert_eq!(Arc::as_ptr(surviving_bind), original_bind_ptr);
+
+        // Verify the surviving socket actually still receives UDP traffic.
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        probe
+            .send_to(b"still-alive", ("127.0.0.1", initial_port))
+            .unwrap();
+        let mut rx_buf = [0u8; 64];
+        let (n, _from) = surviving_bind
+            .recv(crate::conn::IpFamily::V4, &mut rx_buf)
+            .unwrap();
+        assert_eq!(&rx_buf[..n], b"still-alive");
+
         drop((s6, s4));
+    }
+
+    #[test]
+    fn ipc_set_listen_port_same_port_keeps_live_bind() {
+        let (bind, initial_port) = UdpBind::open(0).unwrap();
+        let mut device = Device::new(None, Some(bind), Logger::new());
+        device.up().unwrap();
+        // Keep a strong reference alive so pointer equality cannot false-pass
+        // via allocator reuse if the bind were dropped and recreated.
+        let original_bind = Arc::clone(device.bind.as_ref().expect("live bind"));
+
+        device.ipc_set_listen_port(initial_port).unwrap();
+        assert_eq!(device.listen_port, initial_port);
+        assert!(
+            Arc::ptr_eq(device.bind.as_ref().expect("live bind"), &original_bind),
+            "re-specifying the active non-zero port must not tear down the live bind"
+        );
     }
 
     #[test]
@@ -2476,5 +2583,38 @@ mod peer_handles {
         let err = device.ipc_set_fwmark(0x1234).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::ENOTSOCK));
         assert_eq!(device.ipc_fwmark(), 0);
+    }
+
+    #[test]
+    fn ipc_update_bind_combined_port_and_failing_fwmark_preserves_original_bind() {
+        let (bind, initial_port) = UdpBind::open(0).unwrap();
+        let mut device = Device::new(None, Some(bind), Logger::new());
+        device.up().unwrap();
+        let original_bind = Arc::clone(device.bind.as_ref().expect("live bind"));
+
+        let (field, err) = device
+            .ipc_update_bind_with_mark_fn(Some(0), Some(0x1234), |_bind, _mark| {
+                Err(io::Error::from_raw_os_error(libc::EPERM))
+            })
+            .unwrap_err();
+        assert_eq!(field, "fwmark");
+        assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+        assert_eq!(device.listen_port, initial_port);
+        assert_eq!(device.fwmark, 0);
+        assert!(
+            Arc::ptr_eq(device.bind.as_ref().expect("live bind"), &original_bind),
+            "failed combined listen_port+fwmark update must keep the original live bind"
+        );
+
+        // Verify the surviving socket still receives UDP traffic.
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        probe
+            .send_to(b"still-up", ("127.0.0.1", initial_port))
+            .unwrap();
+        let mut rx_buf = [0u8; 64];
+        let (n, _from) = original_bind
+            .recv(crate::conn::IpFamily::V4, &mut rx_buf)
+            .unwrap();
+        assert_eq!(&rx_buf[..n], b"still-up");
     }
 }
