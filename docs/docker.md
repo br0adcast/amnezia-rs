@@ -72,7 +72,7 @@ If the tunnel carries IPv6 addresses, also add `--sysctl net.ipv6.conf.all.forwa
 1. Starts `amnezia-rs -f <iface> --config <conf>` with `WG_MTU` computed from the underlay interface MTU, outer IP/UDP overhead (`28` B IPv4, `48` B IPv6/hostname), `s4`, and max `content_padding_addition` (capped at `1280` unless a smaller underlay forces an IPv4-only floor down to `576`).
 2. Brings up the TUN interface (`awg0`), applies tunnel CIDRs, and enables IPv4/IPv6 forwarding.
 3. Unless `AWG_NAT=off`, adds source NAT (`SNAT --to-source <tun_ip>` or `MASQUERADE`) on egress out `awg0` (plus IPv6 `MASQUERADE` if an IPv6 tunnel address is present) and clamps TCP MSS in both directions on `awg0`.
-4. For `0.0.0.0/0` or `::/0`, pins the server endpoint `/32` (or `/128`) via the container's default gateway before installing the default route over `awg0`.
+4. For `0.0.0.0/0` or `::/0`, evaluates tunnel address availability and endpoint pinning independently by address family: a same-family peer endpoint is pinned (`/32` or `/128`) via the container's default gateway before installing the default route over `awg0`, while a cross-family endpoint (e.g. an IPv6 endpoint carrying an IPv4 full tunnel, or an IPv4 endpoint carrying an IPv6 full tunnel) installs the default route without needing an underlay pin in the other family. If a required same-family endpoint pin or default route cannot be installed, startup fails closed (`exit 1`) instead of leaving traffic on the underlay.
 
 ## Container sidecar pattern (`--network=container:...`)
 

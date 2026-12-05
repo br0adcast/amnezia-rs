@@ -62,13 +62,23 @@ PATH="$FLOW_DIR/bin:$PATH"
 
 # `ip` is a function, as busybox sh runs its own `ip` applet before PATH. The
 # default route leaves through an interface with no /sys entry, so the
-# underlay is the entrypoint's fallback of 1500; the tunnel has a global IPv6
-# address when flow_v6 is 1. Everything else succeeds quietly.
+# underlay is the entrypoint's fallback of 1500; the tunnel has an IPv4 address
+# when flow_v4 is 1 and a global IPv6 address when flow_v6 is 1. Route replaces
+# are logged to $FLOW_DIR/routes when present so tests can assert exact routing.
+flow_v4=1
 flow_v6=0
+flow_gw4="default via 172.30.0.1 dev awgflowveth"
+flow_gw6="default via fe80::1 dev awgflowveth"
 ip() {
     case "$*" in
-        "route show default") echo "default via 172.30.0.1 dev awgflowveth" ;;
+        "route show default") [ -n "$flow_gw4" ] && echo "$flow_gw4" ;;
+        "-6 route show default") [ -n "$flow_gw6" ] && echo "$flow_gw6" ;;
+        "-4 addr show dev "*" scope global") [ "$flow_v4" = 0 ] || echo "inet 10.8.1.2/32 scope global awgflow0" ;;
+        "-6 addr show dev "*" scope global") [ "$flow_v6" = 0 ] || echo "inet6 fd00::2/128 scope global" ;;
         *"addr show dev "*" scope global") [ "$flow_v6" = 0 ] || echo "inet6 fd00::2/128" ;;
+        "route replace "*|"-6 route replace "*)
+            if [ -n "${FLOW_ROUTES:-}" ]; then echo "$*" >> "$FLOW_ROUTES"; fi
+            ;;
     esac
 }
 
@@ -147,6 +157,82 @@ start bad_nat AWG_CONF="$FLOW_DIR/plain.conf" AWG_NAT=bogus
 check_has "bad AWG_NAT: FATAL" "FATAL: AWG_NAT=bogus is not supported" "$FLOW_DIR/bad_nat"
 check_has "bad AWG_NAT: exit code" "rc=1" "$FLOW_DIR/bad_nat"
 check "invalid mode/nat did not start daemon" "$before_invalid" "$(grep -c '' "$FLOW_DIR/daemon")"
+
+# Issue #4: Full-tunnel routing across mixed IPv4/IPv6 endpoint families and
+# fail-closed behavior when a same-family pin cannot be installed.
+printf 'private_key=x\npublic_key=y\nendpoint=[2001:db8::1]:51820\nallowed_ip=0.0.0.0/0\n' \
+    > "$FLOW_DIR/v6ep_v4full.conf"
+printf 'private_key=x\npublic_key=y\nendpoint=[2001:db8::1]:51820\nallowed_ip=0.0.0.0/0\nallowed_ip=::/0\n' \
+    > "$FLOW_DIR/v6ep_dual.conf"
+printf 'private_key=x\npublic_key=y\nendpoint=198.51.100.7:51820\nallowed_ip=0.0.0.0/0\nallowed_ip=::/0\n' \
+    > "$FLOW_DIR/v4ep_dual.conf"
+printf 'private_key=x\npublic_key=y\nallowed_ip=0.0.0.0/0\n' \
+    > "$FLOW_DIR/noep_v4full.conf"
+
+# 1. IPv6 endpoint + IPv4 full-tunnel: must install 0.0.0.0/0 without IPv4 pin.
+flow_v4=1
+flow_v6=0
+: > "$FLOW_DIR/routes.v6ep_v4full"
+start v6ep_v4full AWG_CONF="$FLOW_DIR/v6ep_v4full.conf" FLOW_ROUTES="$FLOW_DIR/routes.v6ep_v4full"
+check_has "v6ep + v4 full: exit code" "rc=0" "$FLOW_DIR/v6ep_v4full"
+check_has "v6ep + v4 full: installs 0.0.0.0/0" "route replace 0.0.0.0/0 dev awgflow0" "$FLOW_DIR/routes.v6ep_v4full"
+check "v6ep + v4 full: no IPv4 endpoint pin" 0 "$(grep -c '/32 via ' "$FLOW_DIR/routes.v6ep_v4full" || true)"
+
+# 2. Dual-stack full-tunnel with IPv6 endpoint: pins IPv6 endpoint, installs both defaults.
+flow_v4=1
+flow_v6=1
+: > "$FLOW_DIR/routes.v6ep_dual"
+start v6ep_dual AWG_CONF="$FLOW_DIR/v6ep_dual.conf" AWG_ADDR="10.8.1.2/32 fd00::2/128" FLOW_ROUTES="$FLOW_DIR/routes.v6ep_dual"
+check_has "v6ep dual: exit code" "rc=0" "$FLOW_DIR/v6ep_dual"
+check_has "v6ep dual: pins IPv6 endpoint" "-6 route replace 2001:db8::1/128 via fe80::1" "$FLOW_DIR/routes.v6ep_dual"
+check_has "v6ep dual: installs 0.0.0.0/0" "route replace 0.0.0.0/0 dev awgflow0" "$FLOW_DIR/routes.v6ep_dual"
+check_has "v6ep dual: installs ::/0" "route replace ::/0 dev awgflow0" "$FLOW_DIR/routes.v6ep_dual"
+
+# 3. IPv4 endpoint + dual-stack full-tunnel: pins IPv4 endpoint, installs both defaults.
+flow_v4=1
+flow_v6=1
+: > "$FLOW_DIR/routes.v4ep_dual"
+start v4ep_dual AWG_CONF="$FLOW_DIR/v4ep_dual.conf" AWG_ADDR="10.8.1.2/32 fd00::2/128" FLOW_ROUTES="$FLOW_DIR/routes.v4ep_dual"
+check_has "v4ep dual: exit code" "rc=0" "$FLOW_DIR/v4ep_dual"
+check_has "v4ep dual: pins IPv4 endpoint" "route replace 198.51.100.7/32 via 172.30.0.1" "$FLOW_DIR/routes.v4ep_dual"
+check_has "v4ep dual: installs 0.0.0.0/0" "route replace 0.0.0.0/0 dev awgflow0" "$FLOW_DIR/routes.v4ep_dual"
+check_has "v4ep dual: installs ::/0" "route replace ::/0 dev awgflow0" "$FLOW_DIR/routes.v4ep_dual"
+
+# 4. Fail-closed when IPv4 endpoint cannot be pinned (no IPv4 default gateway).
+flow_v4=1
+flow_v6=0
+flow_gw4=""
+: > "$FLOW_DIR/routes.v4_nogw"
+start v4_nogw AWG_CONF="$FLOW_DIR/v4ep_dual.conf" FLOW_ROUTES="$FLOW_DIR/routes.v4_nogw"
+check_has "v4 no gw: FATAL" "FATAL:" "$FLOW_DIR/v4_nogw"
+check_has "v4 no gw: exit code" "rc=1" "$FLOW_DIR/v4_nogw"
+flow_gw4="default via 172.30.0.1 dev awgflowveth"
+
+# 5. Fail-closed when IPv6 endpoint cannot be pinned (no IPv6 default gateway).
+flow_v4=1
+flow_v6=1
+flow_gw6=""
+: > "$FLOW_DIR/routes.v6_nogw"
+start v6_nogw AWG_CONF="$FLOW_DIR/v6ep_dual.conf" AWG_ADDR="10.8.1.2/32 fd00::2/128" FLOW_ROUTES="$FLOW_DIR/routes.v6_nogw"
+check_has "v6 no gw: FATAL" "FATAL:" "$FLOW_DIR/v6_nogw"
+check_has "v6 no gw: exit code" "rc=1" "$FLOW_DIR/v6_nogw"
+flow_gw6="default via fe80::1 dev awgflowveth"
+
+# 6. Fail-closed when full-tunnel client profile has no endpoint at all.
+flow_v4=1
+flow_v6=0
+start noep_v4full AWG_CONF="$FLOW_DIR/noep_v4full.conf"
+check_has "no endpoint + 0.0.0.0/0: FATAL" "FATAL:" "$FLOW_DIR/noep_v4full"
+check_has "no endpoint + 0.0.0.0/0: exit code" "rc=1" "$FLOW_DIR/noep_v4full"
+
+# 7. IPv6-only tunnel skips 0.0.0.0/0 cleanly while still installing ::/0.
+flow_v4=0
+flow_v6=1
+: > "$FLOW_DIR/routes.v6only"
+start v6only AWG_CONF="$FLOW_DIR/v6ep_dual.conf" AWG_ADDR="fd00::2/128" FLOW_ROUTES="$FLOW_DIR/routes.v6only"
+check_has "v6-only tunnel: exit code" "rc=0" "$FLOW_DIR/v6only"
+check "v6-only tunnel: skips 0.0.0.0/0" 0 "$(grep -c '0.0.0.0/0' "$FLOW_DIR/routes.v6only" || true)"
+check_has "v6-only tunnel: installs ::/0" "route replace ::/0 dev awgflow0" "$FLOW_DIR/routes.v6only"
 
 rm -rf "$FLOW_DIR"
 exit "$failed"
