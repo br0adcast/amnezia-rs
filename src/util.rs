@@ -98,7 +98,7 @@ pub(crate) fn volatile_zero_bytes_of<T>(val: &mut T) {
 }
 
 /// Types whose backing secret bytes can be volatile-zeroed in place.
-pub(crate) trait Zeroize {
+pub trait Zeroize {
     fn zeroize(&mut self);
 }
 
@@ -135,15 +135,15 @@ impl Zeroize for String {
 
 /// RAII guard that volatile-zeros the wrapped secret on drop (including early
 /// `?` returns and stack unwinds).
-pub(crate) struct ZeroizeGuard<T: Zeroize>(pub(crate) T);
+pub struct ZeroizeGuard<T: Zeroize>(pub(crate) T);
 
 impl<T: Zeroize> ZeroizeGuard<T> {
-    pub(crate) fn new(val: T) -> Self {
+    pub fn new(val: T) -> Self {
         Self(val)
     }
 
     /// Consumes the guard and returns the inner secret without running [`Drop`].
-    pub(crate) fn into_inner(self) -> T {
+    pub fn into_inner(self) -> T {
         let guard = core::mem::ManuallyDrop::new(self);
         // SAFETY: `ManuallyDrop` prevents `ZeroizeGuard::drop` from running, so
         // `guard.0` is moved out once without zeroization or double-drop.
@@ -162,6 +162,12 @@ impl<T: Zeroize> Deref for ZeroizeGuard<T> {
 impl<T: Zeroize> DerefMut for ZeroizeGuard<T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
+    }
+}
+
+impl<T: Zeroize> fmt::Debug for ZeroizeGuard<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
     }
 }
 

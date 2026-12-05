@@ -16,6 +16,7 @@ static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
 pub mod awg;
 pub mod config;
 pub mod conn;
+pub mod container;
 pub mod convert;
 pub mod crypto;
 pub mod device;
