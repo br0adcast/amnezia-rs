@@ -111,12 +111,21 @@ jobs:
             case "$phdrs" in
               *INTERP*) echo "ERROR: $bin has PT_INTERP (not static)" >&2; exit 1 ;;
             esac
+            elf_kind="static ELF"
+            if [ "$arch" = "amd64" ]; then
+              ehdr="$(readelf -h "$bin")"
+              if ! printf '%s\n' "$ehdr" | grep -Eq 'Type:.*DYN'; then
+                echo "ERROR: $bin is not a static-PIE ELF (expected ET_DYN)" >&2
+                exit 1
+              fi
+              elf_kind="static-pie ELF"
+            fi
             size="$(stat -c%s "$bin")"
             if [ "$size" -ge 5242880 ]; then
               echo "ERROR: $bin is $size bytes (>= 5 MiB)" >&2
               exit 1
             fi
-            echo "ok: $bin static ELF, $size bytes"
+            echo "ok: $bin $elf_kind, $size bytes"
           done
 
       - name: Build and verify RouterOS container archives
