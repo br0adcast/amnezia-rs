@@ -486,10 +486,31 @@ fn next_sibling_path(parent: &Path, file_name: &std::ffi::OsStr, tag: &str) -> P
 /// Commits two staged files, rolling back `first` (restoring its prior inode
 /// via a same-directory hardlink backup if it existed, or removing it if it
 /// was newly created) if renaming `second` fails.
-fn commit_staged_pair(
+///
+/// Refuses to replace an existing `first` destination if creating its rollback
+/// backup fails, and surfaces any rollback failure in the returned error.
+fn commit_staged_pair(first: StagedPrivateFile, second: StagedPrivateFile) -> Result<(), String> {
+    commit_staged_pair_with_ops(
+        first,
+        second,
+        |src, dst| std::fs::hard_link(src, dst),
+        |src, dst| std::fs::rename(src, dst),
+        |path| std::fs::remove_file(path),
+    )
+}
+
+fn commit_staged_pair_with_ops<B, R, U>(
     mut first: StagedPrivateFile,
     second: StagedPrivateFile,
-) -> Result<(), String> {
+    mut make_backup: B,
+    mut rollback_rename: R,
+    mut rollback_remove: U,
+) -> Result<(), String>
+where
+    B: FnMut(&Path, &Path) -> io::Result<()>,
+    R: FnMut(&Path, &Path) -> io::Result<()>,
+    U: FnMut(&Path) -> io::Result<()>,
+{
     let first_parent = first
         .dest_path
         .parent()
@@ -503,20 +524,35 @@ fn commit_staged_pair(
     })?;
 
     let mut backup_path: Option<PathBuf> = None;
-    let mut first_existed = false;
     match std::fs::symlink_metadata(&first.dest_path) {
         Ok(_) => {
-            first_existed = true;
+            let mut last_err = None;
             for _ in 0..64 {
                 let candidate = next_sibling_path(first_parent, first_name, "bak");
-                match std::fs::hard_link(&first.dest_path, &candidate) {
+                match make_backup(&first.dest_path, &candidate) {
                     Ok(()) => {
                         backup_path = Some(candidate);
                         break;
                     }
-                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(_) => break,
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                        last_err = Some(err);
+                    }
+                    Err(err) => {
+                        return Err(format!(
+                            "failed to back up {} before replacing it: {err}",
+                            first.dest_path.display()
+                        ));
+                    }
                 }
+            }
+            if backup_path.is_none() {
+                let err = last_err.unwrap_or_else(|| {
+                    io::Error::new(io::ErrorKind::AlreadyExists, "backup path collision")
+                });
+                return Err(format!(
+                    "failed to back up {} before replacing it: {err}",
+                    first.dest_path.display()
+                ));
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -548,9 +584,18 @@ fn commit_staged_pair(
         }
         Err(err) => {
             if let Some(bak) = backup_path {
-                let _ = std::fs::rename(&bak, &first.dest_path);
-            } else if !first_existed {
-                let _ = std::fs::remove_file(&first.dest_path);
+                if let Err(rollback_err) = rollback_rename(&bak, &first.dest_path) {
+                    return Err(format!(
+                        "{err}; additionally failed to roll back {} from backup {}: {rollback_err}",
+                        first.dest_path.display(),
+                        bak.display()
+                    ));
+                }
+            } else if let Err(rollback_err) = rollback_remove(&first.dest_path) {
+                return Err(format!(
+                    "{err}; additionally failed to remove partially committed {}: {rollback_err}",
+                    first.dest_path.display()
+                ));
             }
             Err(err)
         }
@@ -1658,6 +1703,121 @@ mod tests {
         assert!(
             remaining.is_empty(),
             "no temporary or backup files should remain"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_staged_pair_aborts_before_replace_when_backup_fails() {
+        let dir =
+            std::env::temp_dir().join(format!("awg-commit-backup-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let out = dir.join("awg0.conf");
+        let addr = dir.join("awg0.addr");
+        std::fs::write(&out, "original-profile").unwrap();
+        std::fs::write(&addr, "10.0.0.1/32\n").unwrap();
+
+        // Non-AlreadyExists backup failure (e.g. filesystem without hardlink support).
+        let staged_out = stage_private(&out, "replacement-profile").unwrap();
+        let staged_addr = stage_private(&addr, "10.8.0.2/32\n").unwrap();
+        let err = commit_staged_pair_with_ops(
+            staged_out,
+            staged_addr,
+            |_, _| Err(io::Error::from_raw_os_error(libc::EPERM)),
+            |src, dst| std::fs::rename(src, dst),
+            |path| std::fs::remove_file(path),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("failed to back up"),
+            "expected backup failure message, got: {err}"
+        );
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "original-profile");
+        assert_eq!(std::fs::read_to_string(&addr).unwrap(), "10.0.0.1/32\n");
+
+        // Exhausted AlreadyExists retries must also abort before replacing either file.
+        let staged_out = stage_private(&out, "replacement-profile").unwrap();
+        let staged_addr = stage_private(&addr, "10.8.0.2/32\n").unwrap();
+        let mut attempts = 0usize;
+        let err = commit_staged_pair_with_ops(
+            staged_out,
+            staged_addr,
+            |_, _| {
+                attempts += 1;
+                Err(io::Error::new(io::ErrorKind::AlreadyExists, "collision"))
+            },
+            |src, dst| std::fs::rename(src, dst),
+            |path| std::fs::remove_file(path),
+        )
+        .unwrap_err();
+        assert_eq!(attempts, 64);
+        assert!(
+            err.contains("failed to back up"),
+            "expected backup collision message, got: {err}"
+        );
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "original-profile");
+        assert_eq!(std::fs::read_to_string(&addr).unwrap(), "10.0.0.1/32\n");
+
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["awg0.addr", "awg0.conf"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_staged_pair_surfaces_rollback_failures() {
+        let dir =
+            std::env::temp_dir().join(format!("awg-commit-rollback-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let out = dir.join("awg0.conf");
+        let addr = dir.join("awg0.addr");
+
+        // Case 1: Rollback rename failure when replacing an existing file.
+        std::fs::write(&out, "original-profile").unwrap();
+        let staged_out = stage_private(&out, "replacement-profile").unwrap();
+        let staged_addr = stage_private(&addr, "10.8.0.2/32\n").unwrap();
+        std::fs::create_dir(&addr).unwrap();
+        let err = commit_staged_pair_with_ops(
+            staged_out,
+            staged_addr,
+            |src, dst| std::fs::hard_link(src, dst),
+            |_, _| Err(io::Error::other("simulated rollback rename failure")),
+            |path| std::fs::remove_file(path),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("additionally failed to roll back")
+                && err.contains("simulated rollback rename failure"),
+            "expected rollback rename failure in error, got: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Case 2: Rollback unlink failure when creating a new file.
+        let staged_out = stage_private(&out, "fresh-profile").unwrap();
+        let staged_addr = stage_private(&addr, "10.8.0.2/32\n").unwrap();
+        std::fs::create_dir(&addr).unwrap();
+        let err = commit_staged_pair_with_ops(
+            staged_out,
+            staged_addr,
+            |src, dst| std::fs::hard_link(src, dst),
+            |src, dst| std::fs::rename(src, dst),
+            |_| Err(io::Error::other("simulated rollback unlink failure")),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("additionally failed to remove partially committed")
+                && err.contains("simulated rollback unlink failure"),
+            "expected rollback unlink failure in error, got: {err}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
