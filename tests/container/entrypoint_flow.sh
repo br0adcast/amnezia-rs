@@ -37,9 +37,29 @@ check_lacks() { # label, needle, file
 FLOW_DIR=$(mktemp -d) || exit 1
 export FLOW_DIR
 mkdir "$FLOW_DIR/bin"
-# The daemon records what it was started with, and exits.
-printf '%s\n' '#!/bin/sh' 'echo "WG_MTU=${WG_MTU:-unset} $*" >> "$FLOW_DIR/daemon"' \
-    > "$FLOW_DIR/bin/daemon"
+# The daemon records what it was started with, creates the link marker, and
+# optionally simulates crashes or slow graceful shutdown via FLOW_DAEMON_MODE.
+cat > "$FLOW_DIR/bin/daemon" <<'EOF'
+#!/bin/sh
+echo "WG_MTU=${WG_MTU:-unset} $*" >> "$FLOW_DIR/daemon"
+case "${FLOW_DAEMON_MODE:-normal}" in
+    crash42) exit 42 ;;
+    sigkill)
+        : > "$FLOW_DIR/link.$2"
+        (sleep 0.15; kill -KILL $$) &
+        sleep 5
+        exit 0
+        ;;
+    slowterm)
+        : > "$FLOW_DIR/link.$2"
+        trap 'sleep 0.25; exit 0' TERM INT
+        while true; do sleep 1; done
+        ;;
+    *)
+        : > "$FLOW_DIR/link.$2"
+        ;;
+esac
+EOF
 # iptables-legacy and ip6tables-legacy keep "<table> <chain> <spec>" lines in
 # a file each, as the kernel keeps the rules of one namespace.
 cat > "$FLOW_DIR/bin/iptables-legacy" <<'EOF'
@@ -48,12 +68,22 @@ rules="$FLOW_DIR/rules.${0##*/}"
 touch "$rules"
 table=filter
 if [ "$1" = -t ]; then table=$2; shift 2; fi
+if [ "${FLOW_FAIL_NAT_TABLE:-0}" = 1 ] && [ "$table" = nat ]; then exit 1; fi
 op=$1
 shift
 case "$op" in
     -L) ;;
     -C) grep -qxF "$table $*" "$rules" ;;
-    -A) echo "$table $*" >> "$rules" ;;
+    -A)
+        if [ "${FLOW_REFUSE_V6_MASQ:-0}" = 1 ] && [ "${0##*/}" = ip6tables-legacy ] \
+                && [ "$table" = nat ]; then
+            case "$*" in *MASQUERADE*) exit 1 ;; esac
+        fi
+        if [ "${FLOW_REFUSE_PMTU:-0}" = 1 ] && [ "$table" = mangle ]; then
+            case "$*" in *--clamp-mss-to-pmtu*) exit 1 ;; esac
+        fi
+        echo "$table $*" >> "$rules"
+        ;;
     -D) grep -qxF "$table $*" "$rules" || exit 1
         grep -vxF "$table $*" "$rules" > "$rules.new"
         mv "$rules.new" "$rules" ;;
@@ -75,10 +105,31 @@ flow_v4=1
 flow_v6=0
 flow_gw4="default via 172.30.0.1 dev awgflowveth"
 flow_gw6="default via fe80::1 dev awgflowveth"
+flow_exact4=""
+flow_exact6=""
+flow_addr_mode=""
 ip() {
     case "$*" in
+        "link show "*) [ -f "$FLOW_DIR/link.$3" ] ;;
+        "-o link show "*) [ -f "$FLOW_DIR/link.$4" ] ;;
+        "link set "*" up") [ -f "$FLOW_DIR/link.$3" ] ;;
+        "addr add "*)
+            if [ -n "${FLOW_ADDRS:-}" ]; then echo "$*" >> "$FLOW_ADDRS"; fi
+            case "${flow_addr_mode:-}" in
+                eexist_bb) echo "ip: RTNETLINK answers: File exists" >&2; return 2 ;;
+                eexist_ipr2) echo "Error: ipv4: Address already assigned." >&2; return 2 ;;
+                bad) echo "Error: invalid prefix $3" >&2; return 1 ;;
+            esac
+            case "$3" in
+                *'*'*|*'?'*|*,*) echo "Error: invalid prefix $3" >&2; return 1 ;;
+            esac
+            ;;
+        "route show exact "*) [ -n "$flow_exact4" ] && echo "$flow_exact4" ;;
+        "-6 route show exact "*) [ -n "$flow_exact6" ] && echo "$flow_exact6" ;;
         "route show default") [ -n "$flow_gw4" ] && echo "$flow_gw4" ;;
         "-6 route show default") [ -n "$flow_gw6" ] && echo "$flow_gw6" ;;
+        "route show") [ -n "$flow_gw4" ] && echo "$flow_gw4" ;;
+        "-6 route show") [ -n "$flow_gw6" ] && echo "$flow_gw6" ;;
         "route del default")
             if [ -n "${FLOW_ROUTES:-}" ]; then echo "$*" >> "$FLOW_ROUTES"; fi
             [ -n "$flow_gw4" ] || return 1
@@ -110,6 +161,9 @@ printf "private_key=x\nmtu=1400\n$profile" > "$FLOW_DIR/late.conf"
 start() {
     name=$1
     shift
+    if [ "${FLOW_KEEP_LINK:-0}" != 1 ]; then
+        rm -f "$FLOW_DIR"/link.*
+    fi
     (
         for assignment in "$@"; do export "$assignment"; done
         set --
@@ -185,7 +239,9 @@ printf 'private_key=x\npublic_key=y\nendpoint=198.51.100.7:51820\nallowed_ip=0.0
 printf 'private_key=x\npublic_key=y\nallowed_ip=0.0.0.0/0\n' \
     > "$FLOW_DIR/noep_v4full.conf"
 
-# 1. IPv6 endpoint + IPv4 full-tunnel: must install 0.0.0.0/0 without IPv4 pin.
+# 1. IPv6 endpoint + IPv4 full-tunnel: installs 0.0.0.0/0 without IPv4 pin,
+#    and by default (AWG_BLOCK_UNROUTED_FAMILY=on) pins the IPv6 endpoint,
+#    flushes IPv6 default, and blocks unrouted IPv6 with unreachable ::/0.
 flow_v4=1
 flow_v6=0
 : > "$FLOW_DIR/routes.v6ep_v4full"
@@ -193,6 +249,17 @@ start v6ep_v4full AWG_CONF="$FLOW_DIR/v6ep_v4full.conf" FLOW_ROUTES="$FLOW_DIR/r
 check_has "v6ep + v4 full: exit code" "rc=0" "$FLOW_DIR/v6ep_v4full"
 check_has "v6ep + v4 full: installs 0.0.0.0/0" "route replace 0.0.0.0/0 dev awgflow0" "$FLOW_DIR/routes.v6ep_v4full"
 check "v6ep + v4 full: no IPv4 endpoint pin" 0 "$(grep -c '/32 via ' "$FLOW_DIR/routes.v6ep_v4full" || true)"
+check_has "v6ep + v4 full: pins IPv6 endpoint before blocking IPv6" "-6 route replace 2001:db8::1/128 via fe80::1 dev awgflowveth" "$FLOW_DIR/routes.v6ep_v4full"
+check_has "v6ep + v4 full: flushes unrouted IPv6 default" "-6 route del default" "$FLOW_DIR/routes.v6ep_v4full"
+check_has "v6ep + v4 full: blocks unrouted IPv6" "-6 route replace unreachable ::/0" "$FLOW_DIR/routes.v6ep_v4full"
+
+# 1b. P1 #6 opt-out: AWG_BLOCK_UNROUTED_FAMILY=off leaves unrouted IPv6 intact.
+: > "$FLOW_DIR/routes.v6ep_v4full_optout"
+start v6ep_v4full_optout AWG_CONF="$FLOW_DIR/v6ep_v4full.conf" AWG_BLOCK_UNROUTED_FAMILY=off FLOW_ROUTES="$FLOW_DIR/routes.v6ep_v4full_optout"
+check_has "v6ep + v4 full opt-out: exit code" "rc=0" "$FLOW_DIR/v6ep_v4full_optout"
+check_has "v6ep + v4 full opt-out: installs 0.0.0.0/0" "route replace 0.0.0.0/0 dev awgflow0" "$FLOW_DIR/routes.v6ep_v4full_optout"
+check_lacks "v6ep + v4 full opt-out: does not flush IPv6" "-6 route del default" "$FLOW_DIR/routes.v6ep_v4full_optout"
+check_lacks "v6ep + v4 full opt-out: does not block IPv6" "unreachable ::/0" "$FLOW_DIR/routes.v6ep_v4full_optout"
 
 # 2. Dual-stack full-tunnel with IPv6 endpoint: pins IPv6 endpoint, flushes
 #    underlay defaults, and installs both tunnel defaults.
@@ -437,6 +504,299 @@ do
     check "bad CIDR ($cname): no routes installed" 0 "$(grep -c 'route replace' "$FLOW_DIR/routes.bad_${cname}" || true)"
 done
 check "bad CIDR inputs did not start daemon" "$before_bad_cidr" "$(grep -c '' "$FLOW_DIR/daemon")"
+
+# --- Issue #49 regression suite ---
+
+# P1 #6: IPv6-only full-tunnel (::/0 without 0.0.0.0/0) pins IPv4 endpoint and
+# blocks unrouted IPv4 by default, or leaves IPv4 untouched with opt-out.
+printf 'private_key=x\npublic_key=y\nendpoint=198.51.100.7:51820\nallowed_ip=::/0\n' \
+    > "$FLOW_DIR/v4ep_v6full.conf"
+flow_v4=0
+flow_v6=1
+: > "$FLOW_DIR/routes.v4ep_v6full"
+start v4ep_v6full AWG_CONF="$FLOW_DIR/v4ep_v6full.conf" AWG_ADDR="fd00::2/128" FLOW_ROUTES="$FLOW_DIR/routes.v4ep_v6full"
+check_has "v4ep + v6 full: exit code" "rc=0" "$FLOW_DIR/v4ep_v6full"
+check_has "v4ep + v6 full: pins IPv4 endpoint" "route replace 198.51.100.7/32 via 172.30.0.1 dev awgflowveth" "$FLOW_DIR/routes.v4ep_v6full"
+check_has "v4ep + v6 full: flushes unrouted IPv4" "route del default" "$FLOW_DIR/routes.v4ep_v6full"
+check_has "v4ep + v6 full: blocks unrouted IPv4" "route replace unreachable 0.0.0.0/0" "$FLOW_DIR/routes.v4ep_v6full"
+check_has "v4ep + v6 full: installs ::/0" "-6 route replace ::/0 dev awgflow0" "$FLOW_DIR/routes.v4ep_v6full"
+
+: > "$FLOW_DIR/routes.v4ep_v6full_off"
+start v4ep_v6full_off AWG_CONF="$FLOW_DIR/v4ep_v6full.conf" AWG_ADDR="fd00::2/128" AWG_BLOCK_UNROUTED_FAMILY=off FLOW_ROUTES="$FLOW_DIR/routes.v4ep_v6full_off"
+check_has "v4ep + v6 full opt-out: exit code" "rc=0" "$FLOW_DIR/v4ep_v6full_off"
+check "v4ep + v6 full opt-out: leaves IPv4 default" 0 "$(grep -cx 'route del default' "$FLOW_DIR/routes.v4ep_v6full_off" || true)"
+check_lacks "v4ep + v6 full opt-out: no unreachable v4" "unreachable 0.0.0.0/0" "$FLOW_DIR/routes.v4ep_v6full_off"
+
+before_bad_buf=$(grep -c '' "$FLOW_DIR/daemon")
+start bad_block_fam AWG_CONF="$FLOW_DIR/plain.conf" AWG_BLOCK_UNROUTED_FAMILY=bogus
+check_has "bad AWG_BLOCK_UNROUTED_FAMILY: FATAL" "FATAL: AWG_BLOCK_UNROUTED_FAMILY=bogus is not supported" "$FLOW_DIR/bad_block_fam"
+check_has "bad AWG_BLOCK_UNROUTED_FAMILY: exit code" "rc=1" "$FLOW_DIR/bad_block_fam"
+check "bad AWG_BLOCK_UNROUTED_FAMILY did not start daemon" "$before_bad_buf" "$(grep -c '' "$FLOW_DIR/daemon")"
+
+# P1 #7: Split-default (0.0.0.0/1 + 128.0.0.0/1, ::/1 + 8000::/1),
+# endpoint-overlapping split allowed_ip, and exact /32 endpoint conflict.
+flow_v4=1
+flow_v6=0
+printf 'private_key=x\npublic_key=y\nendpoint=198.51.100.7:51820\nallowed_ip=0.0.0.0/1\nallowed_ip=128.0.0.0/1\n' \
+    > "$FLOW_DIR/split_v4.conf"
+: > "$FLOW_DIR/routes.split_v4"
+start split_v4 AWG_CONF="$FLOW_DIR/split_v4.conf" FLOW_ROUTES="$FLOW_DIR/routes.split_v4"
+check_has "split-default v4: exit code" "rc=0" "$FLOW_DIR/split_v4"
+check_has "split-default v4: pins endpoint" "route replace 198.51.100.7/32 via 172.30.0.1 dev awgflowveth" "$FLOW_DIR/routes.split_v4"
+check_has "split-default v4: flushes v4 default" "route del default" "$FLOW_DIR/routes.split_v4"
+check_has "split-default v4: installs unreachable v4 guard" "route replace unreachable 0.0.0.0/0" "$FLOW_DIR/routes.split_v4"
+check_has "split-default v4: installs 0.0.0.0/1" "route replace 0.0.0.0/1 dev awgflow0" "$FLOW_DIR/routes.split_v4"
+check_has "split-default v4: installs 128.0.0.0/1" "route replace 128.0.0.0/1 dev awgflow0" "$FLOW_DIR/routes.split_v4"
+check_has "split-default v4: blocks unrouted v6" "-6 route replace unreachable ::/0" "$FLOW_DIR/routes.split_v4"
+
+flow_v4=0
+flow_v6=1
+printf 'private_key=x\npublic_key=y\nendpoint=[2001:db8::1]:51820\nallowed_ip=::/1\nallowed_ip=8000::/1\n' \
+    > "$FLOW_DIR/split_v6.conf"
+: > "$FLOW_DIR/routes.split_v6"
+start split_v6 AWG_CONF="$FLOW_DIR/split_v6.conf" AWG_ADDR="fd00::2/128" FLOW_ROUTES="$FLOW_DIR/routes.split_v6"
+check_has "split-default v6: exit code" "rc=0" "$FLOW_DIR/split_v6"
+check_has "split-default v6: pins v6 endpoint" "-6 route replace 2001:db8::1/128 via fe80::1 dev awgflowveth" "$FLOW_DIR/routes.split_v6"
+check_has "split-default v6: flushes v6 default" "-6 route del default" "$FLOW_DIR/routes.split_v6"
+check_has "split-default v6: installs unreachable v6 guard" "-6 route replace unreachable ::/0" "$FLOW_DIR/routes.split_v6"
+check_has "split-default v6: installs ::/1" "-6 route replace ::/1 dev awgflow0" "$FLOW_DIR/routes.split_v6"
+check_has "split-default v6: installs 8000::/1" "-6 route replace 8000::/1 dev awgflow0" "$FLOW_DIR/routes.split_v6"
+check_has "split-default v6: blocks unrouted v4" "route replace unreachable 0.0.0.0/0" "$FLOW_DIR/routes.split_v6"
+
+flow_v4=1
+flow_v6=0
+printf 'private_key=x\npublic_key=y\nendpoint=198.51.100.7:51820\nallowed_ip=198.51.100.0/24\n' \
+    > "$FLOW_DIR/overlap_ep.conf"
+: > "$FLOW_DIR/routes.overlap_ep"
+start overlap_ep AWG_CONF="$FLOW_DIR/overlap_ep.conf" FLOW_ROUTES="$FLOW_DIR/routes.overlap_ep"
+check_has "endpoint-overlap split: exit code" "rc=0" "$FLOW_DIR/overlap_ep"
+check_has "endpoint-overlap split: pins endpoint" "route replace 198.51.100.7/32 via 172.30.0.1 dev awgflowveth" "$FLOW_DIR/routes.overlap_ep"
+check_has "endpoint-overlap split: installs overlapping /24" "route replace 198.51.100.0/24 dev awgflow0" "$FLOW_DIR/routes.overlap_ep"
+check_lacks "endpoint-overlap split: does not flush default" "route del default" "$FLOW_DIR/routes.overlap_ep"
+
+before_exact=$(grep -c '' "$FLOW_DIR/daemon")
+printf 'private_key=x\npublic_key=y\nendpoint=198.51.100.7:51820\nallowed_ip=198.51.100.7/32\n' \
+    > "$FLOW_DIR/exact_ep_conflict.conf"
+start exact_ep_conflict AWG_CONF="$FLOW_DIR/exact_ep_conflict.conf"
+check_has "exact /32 endpoint conflict: FATAL" "FATAL: allowed_ip 198.51.100.7/32 matches active peer endpoint 198.51.100.7" "$FLOW_DIR/exact_ep_conflict"
+check_has "exact /32 endpoint conflict: exit code" "rc=1" "$FLOW_DIR/exact_ep_conflict"
+check "exact /32 endpoint conflict did not start daemon" "$before_exact" "$(grep -c '' "$FLOW_DIR/daemon")"
+
+# P1 #8: P2P default dev ppp0, onlink default route, multi-peer active
+# endpoints (last-wins, skipping removed), and surviving-netns restart.
+flow_gw4="default dev ppp0 scope link"
+: > "$FLOW_DIR/routes.p2p"
+start p2p_pin AWG_CONF="$FLOW_DIR/v4ep_dual.conf" FLOW_ROUTES="$FLOW_DIR/routes.p2p"
+check_has "P2P default pin: exit code" "rc=0" "$FLOW_DIR/p2p_pin"
+check_has "P2P default pin: uses dev ppp0" "route replace 198.51.100.7/32 dev ppp0" "$FLOW_DIR/routes.p2p"
+check_lacks "P2P default pin: never uses via ppp0" "via ppp0" "$FLOW_DIR/routes.p2p"
+
+flow_gw4="default via 198.18.0.1 dev dummy1 onlink"
+: > "$FLOW_DIR/routes.onlink"
+start onlink_pin AWG_CONF="$FLOW_DIR/v4ep_dual.conf" FLOW_ROUTES="$FLOW_DIR/routes.onlink"
+check_has "onlink default pin: exit code" "rc=0" "$FLOW_DIR/onlink_pin"
+check_has "onlink default pin: preserves onlink" "route replace 198.51.100.7/32 via 198.18.0.1 dev dummy1 onlink" "$FLOW_DIR/routes.onlink"
+flow_gw4="default via 172.30.0.1 dev awgflowveth"
+
+printf 'private_key=x\npublic_key=p1\nendpoint=192.0.2.50:51820\nallowed_ip=0.0.0.0/1\npublic_key=p1\nendpoint=198.51.100.7:51820\npublic_key=p2\nendpoint=203.0.113.9:51820\nallowed_ip=128.0.0.0/1\npublic_key=p3\nendpoint=192.0.2.99:51820\npublic_key=p3\nremove=true\n' \
+    > "$FLOW_DIR/multi_peer.conf"
+: > "$FLOW_DIR/routes.multi_peer"
+start multi_peer AWG_CONF="$FLOW_DIR/multi_peer.conf" FLOW_ROUTES="$FLOW_DIR/routes.multi_peer"
+check_has "multi-peer pin: exit code" "rc=0" "$FLOW_DIR/multi_peer"
+check_has "multi-peer pin: pins peer 1 last-wins endpoint" "route replace 198.51.100.7/32 via 172.30.0.1 dev awgflowveth" "$FLOW_DIR/routes.multi_peer"
+check_has "multi-peer pin: pins peer 2 endpoint" "route replace 203.0.113.9/32 via 172.30.0.1 dev awgflowveth" "$FLOW_DIR/routes.multi_peer"
+check_lacks "multi-peer pin: skips overwritten peer 1 endpoint" "192.0.2.50" "$FLOW_DIR/routes.multi_peer"
+check_lacks "multi-peer pin: skips removed peer 3 endpoint" "192.0.2.99" "$FLOW_DIR/routes.multi_peer"
+
+# Surviving sidecar netns restart: no underlay default, endpoint already pinned.
+flow_gw4=""
+flow_exact4="198.51.100.7 via 172.30.0.1 dev awgflowveth"
+: > "$FLOW_DIR/routes.restart"
+start restart_pinned AWG_CONF="$FLOW_DIR/v4ep_dual.conf" FLOW_ROUTES="$FLOW_DIR/routes.restart"
+check_has "restart already-pinned: exit code" "rc=0" "$FLOW_DIR/restart_pinned"
+check_has "restart already-pinned: logged reuse" "endpoint 198.51.100.7 already pinned via underlay" "$FLOW_DIR/restart_pinned"
+check_has "restart already-pinned: installs 0.0.0.0/0" "route replace 0.0.0.0/0 dev awgflow0" "$FLOW_DIR/routes.restart"
+flow_exact4=""
+flow_gw4="default via 172.30.0.1 dev awgflowveth"
+
+# P1 #9: Pre-existing $IFACE fails closed before starting daemon; immediate
+# daemon crash fails fast with real exit code; fatal routing error flushes
+# underlay defaults.
+before_preexist=$(grep -c '' "$FLOW_DIR/daemon")
+: > "$FLOW_DIR/link.awgflow0"
+FLOW_KEEP_LINK=1 start preexist_iface AWG_CONF="$FLOW_DIR/plain.conf"
+check_has "pre-existing IFACE: FATAL" "FATAL: awgflow0 already exists before daemon start" "$FLOW_DIR/preexist_iface"
+check_has "pre-existing IFACE: exit code" "rc=1" "$FLOW_DIR/preexist_iface"
+check "pre-existing IFACE did not start daemon" "$before_preexist" "$(grep -c '' "$FLOW_DIR/daemon")"
+rm -f "$FLOW_DIR/link.awgflow0"
+
+start crash_fast AWG_CONF="$FLOW_DIR/plain.conf" FLOW_DAEMON_MODE=crash42
+check_has "immediate daemon crash: FATAL" "FATAL: daemon exited with status 42 before awgflow0 appeared" "$FLOW_DIR/crash_fast"
+check_has "immediate daemon crash: preserves rc=42" "rc=42" "$FLOW_DIR/crash_fast"
+
+# Fatal routing error in client full-tunnel flushes/blocks underlay defaults.
+flow_v4=1
+flow_v6=1
+flow_gw6=""
+: > "$FLOW_DIR/routes.fail_cleanup"
+start fail_cleanup AWG_CONF="$FLOW_DIR/v6ep_dual.conf" AWG_ADDR="10.8.1.2/32 fd00::2/128" FLOW_ROUTES="$FLOW_DIR/routes.fail_cleanup"
+check_has "fatal route error: exit code" "rc=1" "$FLOW_DIR/fail_cleanup"
+check_has "fatal route error: flushes IPv4 default" "route del default" "$FLOW_DIR/routes.fail_cleanup"
+check_has "fatal route error: blocks IPv4 default" "route replace unreachable 0.0.0.0/0" "$FLOW_DIR/routes.fail_cleanup"
+flow_gw6="default via fe80::1 dev awgflowveth"
+
+# P1 #10: Missing /proc/sys/net/ipv6 (ipv6.disable=1) with dual-stack profile
+# succeeds cleanly without crashing on unreachable ::/0 or IPv6 addr add.
+flow_v4=1
+flow_v6=0
+: > "$FLOW_DIR/routes.ipv6_dis"
+start ipv6_disabled AWG_CONF="$FLOW_DIR/v4ep_dual.conf" AWG_ADDR="10.8.1.2/32 fd00::2/128" \
+    AWG_PROC_SYS_IPV6="$FLOW_DIR/no_such_ipv6" FLOW_ROUTES="$FLOW_DIR/routes.ipv6_dis"
+check_has "ipv6.disable=1: exit code" "rc=0" "$FLOW_DIR/ipv6_disabled"
+check_has "ipv6.disable=1: installs 0.0.0.0/0" "route replace 0.0.0.0/0 dev awgflow0" "$FLOW_DIR/routes.ipv6_dis"
+check_lacks "ipv6.disable=1: does not touch IPv6 routes" "-6 route" "$FLOW_DIR/routes.ipv6_dis"
+
+# P2 #37: Leading-zero s4=08 and content_padding_addition=08-010 parse as decimal.
+printf 'private_key=x\ns4=08\ncontent_padding_addition=08-010\nendpoint=198.51.100.7:51820\nallowed_ip=192.0.2.0/24\n' \
+    > "$FLOW_DIR/octal_params.conf"
+start octal_params AWG_CONF="$FLOW_DIR/octal_params.conf"
+check_has "leading-zero s4/pad: exit code" "rc=0" "$FLOW_DIR/octal_params"
+check_has "leading-zero s4/pad: decimal detail" "s4 8, max content padding 10" "$FLOW_DIR/octal_params"
+
+# P2 #39: Invalid IFACE fails before daemon start.
+before_bad_if=$(grep -c '' "$FLOW_DIR/daemon")
+for bad_if in "../etc" "a/b" "-bad" ".dot" "a..b" "too_long_iface_name"; do
+    start "bad_if" AWG_IFACE="$bad_if" AWG_CONF="$FLOW_DIR/plain.conf"
+    check_has "bad IFACE '$bad_if': FATAL" "FATAL: invalid interface name" "$FLOW_DIR/bad_if"
+    check_has "bad IFACE '$bad_if': exit code" "rc=1" "$FLOW_DIR/bad_if"
+done
+check "invalid IFACE did not start daemon" "$before_bad_if" "$(grep -c '' "$FLOW_DIR/daemon")"
+
+# P2 #40: Signal crash preserves real exit code (137, not 127), and repeated
+# SIGTERM waits cleanly for graceful daemon exit (0).
+start sigkill_rc AWG_CONF="$FLOW_DIR/plain.conf" FLOW_DAEMON_MODE=sigkill
+check_has "daemon SIGKILL: preserves rc=137" "rc=137" "$FLOW_DIR/sigkill_rc"
+
+rm -f "$FLOW_DIR"/link.*
+(
+    export AWG_CONF="$FLOW_DIR/plain.conf" FLOW_DAEMON_MODE=slowterm
+    set --
+    . "$entry"
+) > "$FLOW_DIR/repeat_term" 2>&1 &
+rt_pid=$!
+i=0
+while [ "$i" -lt 40 ]; do
+    grep -q "setup complete; waiting on daemon" "$FLOW_DIR/repeat_term" 2>/dev/null && break
+    i=$((i + 1))
+    sleep 0.05
+done
+kill -TERM "$rt_pid" 2>/dev/null
+sleep 0.05
+kill -TERM "$rt_pid" 2>/dev/null
+wait "$rt_pid"
+echo "rc=$?" >> "$FLOW_DIR/repeat_term"
+check_has "repeated SIGTERM: graceful exit rc=0" "rc=0" "$FLOW_DIR/repeat_term"
+
+# P2 #41: Case-insensitive public_key=, self-key dummy peer, CRLF raw UAPI,
+# comma/CRLF AWG_ADDR normalization, EEXIST vs real ip addr add errors, glob safety.
+# Synthetic sequential 00..1f scalar -> Curve25519 public key (computed programmatically).
+syn_priv=$(awk 'BEGIN { for (i = 0; i < 32; i++) printf "%02x", i }')
+syn_self_pub=$(printf '%s' "8F40C5AD B68F2562 4AE5B214 EA767A6E C94D829D 3D7B5E1A D1BA6F3E 2138285F" | tr -d ' ')
+syn_active_pub=$(awk 'BEGIN { for (i = 32; i < 64; i++) printf "%02X", i }')
+printf 'private_key=%s\npublic_key=%s\nallowed_ip=0.0.0.0/0\npublic_key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nallowed_ip=192.0.2.0/24\npublic_key=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nremove=true\npublic_key=%s\nendpoint=198.51.100.7:51820\nallowed_ip=203.0.113.0/24\n' \
+    "$syn_priv" "$syn_self_pub" "$syn_active_pub" \
+    > "$FLOW_DIR/case_dummy.conf"
+: > "$FLOW_DIR/routes.case_dummy"
+start case_dummy AWG_CONF="$FLOW_DIR/case_dummy.conf" FLOW_ROUTES="$FLOW_DIR/routes.case_dummy"
+check_has "case-insensitive + dummy peer: exit code" "rc=0" "$FLOW_DIR/case_dummy"
+check_has "case-insensitive + dummy peer: keeps active peer" "route replace 203.0.113.0/24 dev awgflow0" "$FLOW_DIR/routes.case_dummy"
+check_lacks "case-insensitive + dummy peer: drops case-insensitive removed peer" "192.0.2.0/24" "$FLOW_DIR/routes.case_dummy"
+check_lacks "case-insensitive + dummy peer: drops self-key dummy 0.0.0.0/0" "0.0.0.0/0" "$FLOW_DIR/routes.case_dummy"
+
+printf 'private_key=x\r\npublic_key=y\r\nallowed_ip=192.0.2.0/24\r\n' > "$FLOW_DIR/crlf.conf"
+start crlf_uapi AWG_CONF="$FLOW_DIR/crlf.conf"
+check_has "CRLF raw UAPI: FATAL" "FATAL:" "$FLOW_DIR/crlf_uapi"
+check_has "CRLF raw UAPI: exit code" "rc=1" "$FLOW_DIR/crlf_uapi"
+
+flow_v4=1
+flow_v6=1
+: > "$FLOW_DIR/addrs.comma"
+comma_addr=$(printf '10.8.1.2/32, fd00::2/128\r\n')
+start comma_addrs AWG_CONF="$FLOW_DIR/plain.conf" AWG_ADDR="$comma_addr" FLOW_ADDRS="$FLOW_DIR/addrs.comma"
+check_has "comma+CRLF AWG_ADDR: exit code" "rc=0" "$FLOW_DIR/comma_addrs"
+check_has "comma+CRLF AWG_ADDR: adds IPv4 cleanly" "addr add 10.8.1.2/32 dev awgflow0" "$FLOW_DIR/addrs.comma"
+check_has "comma+CRLF AWG_ADDR: adds IPv6 cleanly" "addr add fd00::2/128 dev awgflow0" "$FLOW_DIR/addrs.comma"
+
+flow_v6=0
+flow_addr_mode=eexist_bb
+start addr_eexist_bb AWG_CONF="$FLOW_DIR/plain.conf"
+check_has "addr EEXIST (BusyBox): exit code" "rc=0" "$FLOW_DIR/addr_eexist_bb"
+flow_addr_mode=eexist_ipr2
+start addr_eexist_ipr2 AWG_CONF="$FLOW_DIR/plain.conf"
+check_has "addr EEXIST (iproute2): exit code" "rc=0" "$FLOW_DIR/addr_eexist_ipr2"
+flow_addr_mode=bad
+start addr_bad AWG_CONF="$FLOW_DIR/plain.conf"
+check_has "addr non-EEXIST error: FATAL" "FATAL: could not add addr" "$FLOW_DIR/addr_bad"
+check_has "addr non-EEXIST error: exit code" "rc=1" "$FLOW_DIR/addr_bad"
+flow_addr_mode=""
+
+start addr_glob AWG_CONF="$FLOW_DIR/plain.conf" AWG_ADDR="*"
+check_has "addr glob '*': fails closed" "rc=1" "$FLOW_DIR/addr_glob"
+check_has "addr glob '*': literal star not expanded" "addr *" "$FLOW_DIR/addr_glob"
+
+# P2 #42: Independent -t mangle probe when -t nat fails, stale SNAT/MSS pruning,
+# AWG_NAT=on fail-closed, client IPv6 SNAT fallback, and underlay6_if MTU selection.
+: > "$FLOW_DIR/rules.iptables-legacy"
+start no_nat_table AWG_CONF="$FLOW_DIR/plain.conf" AWG_NAT=off FLOW_FAIL_NAT_TABLE=1
+check_has "no -t nat + AWG_NAT=off: exit code" "rc=0" "$FLOW_DIR/no_nat_table"
+check "no -t nat + AWG_NAT=off: still clamps inbound MSS" "$rule 1240" "$(inbound iptables-legacy)"
+check_has "no -t nat + AWG_NAT=off: still clamps outbound MSS" "mangle FORWARD -o awgflow0" "$FLOW_DIR/rules.iptables-legacy"
+
+start nat_on_fail AWG_CONF="$FLOW_DIR/plain.conf" AWG_NAT=on FLOW_FAIL_NAT_TABLE=1
+check_has "AWG_NAT=on with broken -t nat: FATAL" "FATAL:" "$FLOW_DIR/nat_on_fail"
+check_has "AWG_NAT=on with broken -t nat: exit code" "rc=1" "$FLOW_DIR/nat_on_fail"
+
+# Stale SNAT rule pruned on IP change in shared netns.
+: > "$FLOW_DIR/rules.iptables-legacy"
+start snat_first AWG_CONF="$FLOW_DIR/plain.conf" AWG_ADDR="10.8.1.2/32"
+check_has "stale SNAT: installs 10.8.1.2" "nat POSTROUTING -o awgflow0 -j SNAT --to-source 10.8.1.2" "$FLOW_DIR/rules.iptables-legacy"
+start snat_second AWG_CONF="$FLOW_DIR/plain.conf" AWG_ADDR="10.8.1.9/32"
+check_has "stale SNAT: exit code" "rc=0" "$FLOW_DIR/snat_second"
+check_has "stale SNAT: installs 10.8.1.9" "nat POSTROUTING -o awgflow0 -j SNAT --to-source 10.8.1.9" "$FLOW_DIR/rules.iptables-legacy"
+check_lacks "stale SNAT: pruned old 10.8.1.2" "--to-source 10.8.1.2" "$FLOW_DIR/rules.iptables-legacy"
+
+# Stale outbound --set-mss rule pruned when MTU changes under pmtu-unavailable fallback.
+: > "$FLOW_DIR/rules.iptables-legacy"
+start mss_out_1 AWG_CONF="$FLOW_DIR/plain.conf" FLOW_REFUSE_PMTU=1 WG_MTU=1360
+check_has "stale outbound MSS: installs 1320" "mangle FORWARD -o awgflow0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1320" "$FLOW_DIR/rules.iptables-legacy"
+start mss_out_2 AWG_CONF="$FLOW_DIR/plain.conf" FLOW_REFUSE_PMTU=1 WG_MTU=1280
+check_has "stale outbound MSS: exit code" "rc=0" "$FLOW_DIR/mss_out_2"
+check_has "stale outbound MSS: installs 1240" "mangle FORWARD -o awgflow0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1240" "$FLOW_DIR/rules.iptables-legacy"
+check_lacks "stale outbound MSS: pruned old 1320" "--set-mss 1320" "$FLOW_DIR/rules.iptables-legacy"
+
+# Client IPv6 SNAT fallback when MASQUERADE is refused.
+flow_v4=1
+flow_v6=1
+: > "$FLOW_DIR/rules.ip6tables-legacy"
+start v6_snat_fb AWG_CONF="$FLOW_DIR/plain.conf" AWG_ADDR="10.8.1.2/32 fd00::2/128" FLOW_REFUSE_V6_MASQ=1 AWG_NAT=on
+check_has "client IPv6 SNAT fallback: exit code" "rc=0" "$FLOW_DIR/v6_snat_fb"
+check_has "client IPv6 SNAT fallback: installed SNAT" "nat POSTROUTING -o awgflow0 -j SNAT --to-source fd00::2" "$FLOW_DIR/rules.ip6tables-legacy"
+
+# underlay6_if MTU selected for IPv6 endpoint when underlay_if has a different MTU.
+mkdir -p "$FLOW_DIR/sysnet/ethv4" "$FLOW_DIR/sysnet/ethv6"
+echo 1500 > "$FLOW_DIR/sysnet/ethv4/mtu"
+echo 1400 > "$FLOW_DIR/sysnet/ethv6/mtu"
+flow_v4=1
+flow_v6=0
+flow_gw4="default via 172.30.0.1 dev ethv4"
+flow_gw6="default via fe80::1 dev ethv6"
+printf 'private_key=x\npublic_key=y\nendpoint=[2001:db8::1]:51820\nallowed_ip=192.0.2.0/24\n' \
+    > "$FLOW_DIR/v6ep_mtu.conf"
+start v6_underlay_mtu AWG_CONF="$FLOW_DIR/v6ep_mtu.conf" AWG_SYS_CLASS_NET="$FLOW_DIR/sysnet"
+check_has "underlay6_if MTU: exit code" "rc=0" "$FLOW_DIR/v6_underlay_mtu"
+check_has "underlay6_if MTU: uses ethv6 1400" "underlay 1400, outer headers 48" "$FLOW_DIR/v6_underlay_mtu"
+flow_gw4="default via 172.30.0.1 dev awgflowveth"
+flow_gw6="default via fe80::1 dev awgflowveth"
 
 rm -rf "$FLOW_DIR"
 exit "$failed"

@@ -59,7 +59,7 @@ if [ "$1" = convert ]; then
         bad*) echo "amnezia-rs convert: unrecognised input" >&2; exit 1 ;;
     esac
     printf 'private_key=x\ns4=12\ncontent_padding_addition=10-100\nendpoint=198.51.100.7:51820\nallowed_ip=192.0.2.0/24\n' > "$out"
-    echo 10.8.1.2/32 > "$addr"
+    [ -n "${addr:-}" ] && echo 10.8.1.2/32 > "$addr"
     case $data in
         vpn://*) echo "note: input: vpn key" >&2 ;;
         *) echo "note: input: .conf file" >&2 ;;
@@ -68,6 +68,12 @@ if [ "$1" = convert ]; then
         *MTU*) echo "note: mtu 1376 from the profile left out" >&2 ;;
     esac
     exit 0
+fi
+# Record interface creation, env visibility of AWG_KEY, and config mode while alive.
+: > "$T/link.$2"
+echo "AWG_KEY=${AWG_KEY:-unset}" >> "$T/daemon_env"
+if [ -n "${4:-}" ] && [ -e "$4" ]; then
+    stat -c %a "$4" >> "$T/daemon_conf_mode"
 fi
 echo "WG_MTU=${WG_MTU:-unset} $*" >> "$T/daemon"
 EOF
@@ -78,7 +84,9 @@ PATH="$T/bin:$PATH"
 # `ip` is a function, as busybox sh runs its own `ip` applet before PATH.
 ip() {
     case "$*" in
+        "link show "*) [ -f "$T/link.$3" ] ;;
         "route show default") echo "default via 172.30.0.1 dev awgflowveth" ;;
+        "addr add "*) echo "$*" >> "$T/addrs" ;;
     esac
 }
 
@@ -92,6 +100,8 @@ runtime="$T/run/awgflow0.conf"
 start() {
     name=$1
     shift
+    rm -f "$T"/link.*
+    : > "$T/addrs"
     (
         for assignment in "$@"; do export "$assignment"; done
         set --
@@ -185,6 +195,61 @@ check_has "raw UAPI: source" "profile: raw UAPI $raw_dir/awg0.conf" "$T/raw_file
 check_has "raw UAPI: exit code" "rc=0" "$T/raw_file"
 check "raw UAPI: no convert" 0 "$(wc -l < "$T/converts" | tr -d ' ')"
 check "raw UAPI: daemon config" "WG_MTU=1280 -f awgflow0 --config $raw_dir/awg0.conf" "$(tail -n 1 "$T/daemon")"
+
+# P2 #38: Converted runtime secrets are created under umask 077 (0600),
+# cleaned up after startup/exit, and AWG_KEY is unset before daemon launch.
+check "cleanup: runtime .conf removed" no "$([ -e "$T/run/awgflow0.conf" ] && echo yes || echo no)"
+check "cleanup: runtime .addr removed" no "$([ -e "$T/run/awgflow0.addr" ] && echo yes || echo no)"
+check "cleanup: convert.log removed" no "$([ -e "$T/run/convert.log" ] && echo yes || echo no)"
+
+: > "$T/daemon_env"
+: > "$T/daemon_conf_mode"
+start key_env AWG_KEY=vpn://secret-env-check-key
+check_has "key_env: exit code" "rc=0" "$T/key_env"
+check "key_env: converted conf mode 600" "600" "$(tail -n 1 "$T/daemon_conf_mode")"
+check "key_env: AWG_KEY unset in daemon env" "AWG_KEY=unset" "$(tail -n 1 "$T/daemon_env")"
+check "key_env: runtime .conf cleaned up" no "$([ -e "$T/run/awgflow0.conf" ] && echo yes || echo no)"
+check "key_env: runtime .addr cleaned up" no "$([ -e "$T/run/awgflow0.addr" ] && echo yes || echo no)"
+
+# Failed convert leaves no leftover files in $RUNTIME_DIR.
+start badkey_clean AWG_KEY=bad-clean
+check_has "badkey_clean: exit code" "rc=1" "$T/badkey_clean"
+check "badkey_clean: no leftover .conf" no "$([ -e "$T/run/awgflow0.conf" ] && echo yes || echo no)"
+check "badkey_clean: no leftover .addr" no "$([ -e "$T/run/awgflow0.addr" ] && echo yes || echo no)"
+check "badkey_clean: no leftover convert.log" no "$([ -e "$T/run/convert.log" ] && echo yes || echo no)"
+
+# P2 #41: Raw UAPI in /config clears ADDR_FILE so no stale/baked .addr is inherited,
+# and CRLF raw UAPI fails closed cleanly without calling convert or daemon.
+raw_noaddr_dir="$T/config_raw_noaddr"
+mkdir "$raw_noaddr_dir"
+printf 'private_key=x\nendpoint=198.51.100.7:51820\nallowed_ip=192.0.2.0/24\n' > "$raw_noaddr_dir/awg0.conf"
+(
+    export AWG_ENTRYPOINT_FUNCTIONS_ONLY=1 AWG_CONFIG_DIR="$raw_noaddr_dir" AWG_IFACE=awgflow0
+    . "$entry"
+    ADDR_FILE="$T/fake_baked.addr"
+    echo "10.99.99.99/32" > "$ADDR_FILE"
+    select_profile >/dev/null 2>&1
+    echo "ADDR_FILE=$ADDR_FILE"
+) > "$T/raw_clears_addr"
+check "raw UAPI clears ADDR_FILE" "ADDR_FILE=" "$(cat "$T/raw_clears_addr")"
+
+raw_crlf_dir="$T/config_raw_crlf"
+mkdir "$raw_crlf_dir"
+printf 'private_key=x\r\nendpoint=198.51.100.7:51820\r\nallowed_ip=192.0.2.0/24\r\n' > "$raw_crlf_dir/awg0.conf"
+before_crlf=$(starts)
+start raw_crlf "AWG_CONFIG_DIR=$raw_crlf_dir" AWG_ADDR="10.8.1.2/32"
+check_has "raw CRLF: FATAL" "FATAL:" "$T/raw_crlf"
+check_has "raw CRLF: mentions CR" "CRLF" "$T/raw_crlf"
+check_has "raw CRLF: exit code" "rc=1" "$T/raw_crlf"
+check "raw CRLF: daemon not started" "$before_crlf" "$(starts)"
+
+# P2 #39: Invalid IFACE with path traversal fails before convert/file creation.
+before_iface=$(starts)
+start bad_iface AWG_IFACE="../escape" AWG_KEY=vpn://test-only-key
+check_has "bad IFACE traversal: FATAL" "FATAL: invalid interface name" "$T/bad_iface"
+check_has "bad IFACE traversal: exit code" "rc=1" "$T/bad_iface"
+check "bad IFACE traversal: no escaped file" no "$([ -e "$T/escape.conf" ] && echo yes || echo no)"
+check "bad IFACE traversal: daemon not started" "$before_iface" "$(starts)"
 
 rm -rf "$T"
 exit "$failed"

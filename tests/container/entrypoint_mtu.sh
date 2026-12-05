@@ -211,4 +211,188 @@ check_has "mss in, refused, warned" "WARN: fake_ipt could not clamp the TCP MSS 
 out=$(clamp_mss_in '' ipv4 40 3>&1)
 check "mss in, no iptables" "" "$out"
 
+# --- P2 #39: IFACE validation ---
+
+for good_if in awg0 wg_1 a tun-0.1 123456789012345; do
+    if validate_iface "$good_if"; then
+        check "validate_iface '$good_if'" ok ok
+    else
+        check "validate_iface '$good_if'" ok fail
+    fi
+done
+for bad_if in '' 1234567890123456 '../etc/passwd' 'a/b' '.' '..' '.hidden' '-f' 'a..b' 'awg 0' 'awg*' 'awg?'; do
+    if validate_iface "$bad_if"; then
+        check "validate_iface rejects '$bad_if'" reject accept
+    else
+        check "validate_iface rejects '$bad_if'" reject reject
+    fi
+done
+
+# --- P2 #37: decimal stripping (no octal crash or miscalculation) ---
+
+check "dec_int 0" 0 "$(dec_int 0)"
+check "dec_int 000" 0 "$(dec_int 000)"
+check "dec_int 08" 8 "$(dec_int 08)"
+check "dec_int 010" 10 "$(dec_int 010)"
+check "dec_int 001500" 1500 "$(dec_int 001500)"
+check "dec_int non-digit fallback" 1500 "$(dec_int abc 1500)"
+check "derive_mtu leading-zero 010 is decimal 10" "1280 fits 1430" "$(derive_mtu 1500 28 010 0 0 0 0 0)"
+check "derive_mtu leading-zero 08/09 does not fail" "1280 fits 1423" "$(derive_mtu 1500 28 08 09 0 08 09 010)"
+check "derive_mtu leading-zero underlay/outer" "1280 fits 1328" "$(derive_mtu 01500 028 012 0100 0)"
+
+# --- P3 #12: strict is_ipv4, negative-fit log_mtu, quoted-comment iptables rules ---
+
+for good_v4 in 0.0.0.0 198.51.100.7 255.255.255.255 1.2.3.3; do
+    if is_ipv4 "$good_v4"; then
+        check "is_ipv4 '$good_v4'" ok ok
+    else
+        check "is_ipv4 '$good_v4'" ok fail
+    fi
+done
+for bad_v4 in '' 1.2.3 1.2.3.4.5 999.999.999.999 256.0.0.1 01.2.3.4 1..2.3 .1.2.3 1.2.3. 2001:db8::1 vpn.example.com; do
+    if is_ipv4 "$bad_v4"; then
+        check "is_ipv4 rejects '$bad_v4'" reject accept
+    else
+        check "is_ipv4 rejects '$bad_v4'" reject reject
+    fi
+done
+check "outer_headers rejects 999.999.999.999" 48 "$(outer_headers 999.999.999.999)"
+check "outer_headers rejects 1.2.3.4.5" 48 "$(outer_headers 1.2.3.4.5)"
+
+out=$(log_mtu 1280 profile -20 1500 "$detail" 0)
+check_lacks "log_mtu negative fit avoids 'at most -20'" "at most -20" "$out"
+check_has "log_mtu negative fit explains overhead" "No positive MTU fits" "$out"
+check_has "log_mtu negative fit datagram size" "reach 2800 bytes" "$out"
+out=$(log_mtu 1280 environment 0 1500 "$detail" 0)
+check_lacks "log_mtu zero fit avoids 'at most 0'" "at most 0" "$out"
+
+# Quoted comment with spaces, escaped quotes, glob, and command substitution syntax
+# must be passed to -D as a single literal argument (no eval, no word splitting).
+fake_ipt_argv() {
+    case "$3" in
+        -S) [ -z "$fake_rules" ] || printf '%s\n' "$fake_rules" ;;
+        -C) return 1 ;;
+        -A) return 0 ;;
+        -D)
+            printf 'D:' >&3
+            for _a in "$@"; do printf '[%s]' "$_a" >&3; done
+            printf '\n' >&3
+            return 0
+            ;;
+    esac
+}
+fake_rules='-A FORWARD -i awg0 -p tcp -m comment --comment "hello \"world\" * $(echo PWNED)" --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1360'
+out=$(clamp_mss_in fake_ipt_argv ipv4 40 3>&1)
+check_has "mss in quoted comment preserved as single argv" \
+    '[--comment][hello "world" * $(echo PWNED)][--tcp-flags]' "$out"
+check_lacks "mss in quoted comment never executed" "PWNED]" "$out"
+fake_rules=""
+
+# Outbound clamp_mss prunes stale --set-mss rules both under pmtu and fixed fallback.
+out_listed="FORWARD -o awg0 -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss"
+fake_has_rule=0
+fake_refuse=0
+fake_rules="-A $out_listed 1200
+-A FORWARD -i awg0 -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1240
+-A FORWARD -o awg01 -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1000"
+out=$(clamp_mss fake_ipt ipv4 40 3>&1)
+check_has "mss out pmtu prunes stale outbound --set-mss" "call: -t mangle -D $out_listed 1200" "$out"
+check_lacks "mss out pmtu keeps inbound rule" "call: -t mangle -D FORWARD -i awg0" "$out"
+check_lacks "mss out pmtu keeps other iface" "call: -t mangle -D FORWARD -o awg01" "$out"
+
+# Fallback when pmtu is refused: prunes stale 1360, keeps 1240.
+fake_ipt_nopmtu() {
+    echo "call: $*" >&3
+    case "$*" in
+        *"--clamp-mss-to-pmtu"*) return 1 ;;
+    esac
+    case "$3" in
+        -S) [ -z "$fake_rules" ] || printf '%s\n' "$fake_rules" ;;
+        -C) return 1 ;;
+        -A) return 0 ;;
+        -D) return 0 ;;
+    esac
+}
+fake_rules="-A $out_listed 1360
+-A $out_listed 1240"
+out=$(clamp_mss fake_ipt_nopmtu ipv4 40 3>&1)
+check_has "mss out fallback prunes stale 1360" "call: -t mangle -D $out_listed 1360" "$out"
+check_lacks "mss out fallback keeps 1240" "call: -t mangle -D $out_listed 1240" "$out"
+fake_rules=""
+
+# --- P1 #7, #8 & P2 #41 & P3 #12: uapi_analyze unit tests ---
+uconf=$(mktemp) || exit 1
+# Synthetic sequential 00..1f private scalar -> X25519 public key (verified against RFC 7748 / Curve25519):
+#   8f40c5ad b68f2562 4ae5b214 ea767a6e c94d829d 3d7b5e1a d1ba6f3e 2138285f
+# Peer 1 = device's own pubkey (dummy peer -> must be ignored!)
+# Peer 2 = synthetic 20..3f pubkey (uppercase then lowercase override, last-wins endpoint)
+# Peer 3 = removed with opposite case
+syn_priv=$(awk 'BEGIN { for (i = 0; i < 32; i++) printf "%02x", i }')
+syn_self_pub_upper=$(printf '%s' "8F40C5AD B68F2562 4AE5B214 EA767A6E C94D829D 3D7B5E1A D1BA6F3E 2138285F" | tr -d ' ')
+syn_peer2_lower=$(awk 'BEGIN { for (i = 32; i < 64; i++) printf "%02x", i }')
+syn_peer2_upper=$(awk 'BEGIN { for (i = 32; i < 64; i++) printf "%02X", i }')
+cat > "$uconf" <<EOF
+private_key=$syn_priv
+s4=08
+content_padding_addition=01-010
+random_trailers=T
+public_key=$syn_self_pub_upper
+endpoint=192.0.2.55:51820
+allowed_ip=0.0.0.0/0
+public_key=$syn_peer2_upper
+endpoint=198.51.100.7:51820
+allowed_ip=198.51.100.0/24
+public_key=$syn_peer2_lower
+endpoint=203.0.113.9:51820
+allowed_ip=203.0.113.0/24
+public_key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+endpoint=192.0.2.99:51820
+allowed_ip=192.0.2.0/24
+public_key=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+remove=true
+EOF
+uout=$(uapi_analyze "$uconf")
+check_has "uapi_analyze strips leading zeros s4=08" "param s4 8" "$uout"
+check_has "uapi_analyze strips leading zeros pad=010" "param pad 10" "$uout"
+check_has "uapi_analyze truthy random_trailers=T" "param rt true" "$uout"
+check_lacks "uapi_analyze skips self-key dummy allowed_ip" "allowed 0.0.0.0/0" "$uout"
+check_lacks "uapi_analyze skips self-key dummy endpoint" "192.0.2.55" "$uout"
+check_has "uapi_analyze keeps Bob last-wins endpoint" "endpoint v4 203.0.113.9" "$uout"
+check_lacks "uapi_analyze drops Bob overwritten endpoint" "endpoint v4 198.51.100.7" "$uout"
+check_has "uapi_analyze detects Bob endpoint overlap" "pin_ep v4 203.0.113.9" "$uout"
+check_lacks "uapi_analyze case-insensitive remove drops prefix" "192.0.2.0/24" "$uout"
+check_lacks "uapi_analyze case-insensitive remove drops endpoint" "192.0.2.99" "$uout"
+check_has "uapi_analyze full_v4 is 0 without dummy" "full_v4 0" "$uout"
+
+# Split-default pair detection + exact /32 endpoint conflict detection
+cat > "$uconf" <<'EOF'
+private_key=x
+public_key=p1
+endpoint=198.51.100.7:51820
+allowed_ip=0.0.0.0/1
+allowed_ip=128.0.0.0/1
+allowed_ip=::/1
+allowed_ip=8000::/1
+allowed_ip=10.8.0.2/32
+EOF
+uout=$(uapi_analyze "$uconf")
+check_has "uapi_analyze split-default full_v4=1" "full_v4 1" "$uout"
+check_has "uapi_analyze split-default full_v6=1" "full_v6 1" "$uout"
+check_has "uapi_analyze defcover includes 0.0.0.0/1" "defcover 0.0.0.0/1" "$uout"
+check_has "uapi_analyze defcover includes 128.0.0.0/1" "defcover 128.0.0.0/1" "$uout"
+check_has "uapi_analyze defcover includes ::/1" "defcover ::/1" "$uout"
+check_has "uapi_analyze defcover includes 8000::/1" "defcover 8000::/1" "$uout"
+check_lacks "uapi_analyze defcover excludes normal peer 10.8.0.2/32" "defcover 10.8.0.2/32" "$uout"
+check_has "uapi_analyze split-default marks endpoint for pin" "pin_ep v4 198.51.100.7" "$uout"
+
+cat > "$uconf" <<'EOF'
+private_key=x
+public_key=p1
+endpoint=198.51.100.7:51820
+allowed_ip=198.51.100.7/32
+EOF
+uout=$(uapi_analyze "$uconf")
+check_has "uapi_analyze detects exact /32 endpoint conflict" "exact_ep_conflict 198.51.100.7/32 198.51.100.7" "$uout"
+rm -f "$uconf"
+
 exit "$failed"
