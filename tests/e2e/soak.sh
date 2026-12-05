@@ -69,7 +69,7 @@ if [ "${AWG_SOAK_INNER:-0}" != "1" ]; then
 
     if [ ! -x "$BIN" ]; then
         echo "building amnezia-rs (static musl release)..." >&2
-        ( cd "$ROOT" && cargo build --release --target x86_64-unknown-linux-musl ) || {
+        ( cd "$ROOT" && cargo build --release --locked --target x86_64-unknown-linux-musl ) || {
             echo "error: failed to build $BIN" >&2; exit 1; }
     fi
     if [ ! -x "$REF" ] && [ -d "$ROOT/third_party/amneziawg-go" ]; then
@@ -151,8 +151,8 @@ mkdir -p "$EVIDENCE_DIR"
 EVIDENCE_DIR="$(cd "$EVIDENCE_DIR" && pwd)"
 : >"$EVIDENCE_DIR/summary.txt"
 
-mount -t tmpfs tmpfs /run 2>/dev/null || true
-mkdir -p /run/amneziawg
+mount -t tmpfs tmpfs /run 2>/dev/null || { echo "error: cannot mount tmpfs on /run" >&2; exit 1; }
+mkdir -p /run/amneziawg || { echo "error: cannot create /run/amneziawg" >&2; exit 1; }
 SOCKDIR="/run/amneziawg"
 RUNDIR="$(mktemp -d "${TMPDIR:-/tmp}/amnezia-rs-soak-run.XXXXXX")"
 LOG_A="$RUNDIR/server.log"
@@ -350,8 +350,11 @@ warmup_ping() {
     sleep 0.3
 }
 
-ping_zero_loss() { # stdin -> returns 0 iff ping received >=1 packet and reported 0% loss
-    grep -Eq '[1-9][0-9]* (packets )?received, 0(\.0+)?% packet loss'
+ping_zero_loss() { # stdin -> returns 0 iff ping transmitted >=1 and received == transmitted with 0% loss
+    awk '/packets transmitted/ && /received/ && /0(\.0+)?% packet loss/ {
+        tx = $1 + 0; rx = $4 + 0
+        if (tx > 0 && rx == tx) ok = 1
+    } END { exit !ok }'
 }
 
 ping_check() { # ns sid dst count -> prints output, rc 0 on 0% loss
@@ -363,36 +366,69 @@ ping_check() { # ns sid dst count -> prints output, rc 0 on 0% loss
     printf '%s' "$out" | ping_zero_loss
 }
 
-iperf_parse() { # json -> "loss mbps"
+iperf_parse() { # json -> "OK|ERR lost_packets packets mbps"
     python3 - "$1" <<'PY'
-import json, sys
+import json, math, sys
 try:
     with open(sys.argv[1]) as fh:
         d = json.load(fh)
 except Exception:
-    print("ERR 0"); raise SystemExit
-if "error" in d:
-    print("ERR 0"); raise SystemExit
-r = d["end"]["sum"]
-print("%.3f %.2f" % (round(r.get("lost_percent", 100.0), 3), r["bits_per_second"] / 1e6))
+    print("ERR 0 0 0"); raise SystemExit
+if not isinstance(d, dict) or "error" in d:
+    print("ERR 0 0 0"); raise SystemExit
+end = d.get("end")
+if not isinstance(end, dict):
+    print("ERR 0 0 0"); raise SystemExit
+r = end.get("sum_received")
+if not isinstance(r, dict) or not r:
+    r = end.get("sum")
+if not isinstance(r, dict):
+    print("ERR 0 0 0"); raise SystemExit
+lost = r.get("lost_packets")
+packets = r.get("packets")
+bps = r.get("bits_per_second")
+if (isinstance(lost, bool) or not isinstance(lost, int)
+        or isinstance(packets, bool) or not isinstance(packets, int)
+        or isinstance(bps, bool) or not isinstance(bps, (int, float))
+        or not math.isfinite(bps) or lost < 0 or packets < 0 or bps < 0):
+    print("ERR 0 0 0"); raise SystemExit
+print("OK %d %d %.2f" % (lost, packets, bps / 1e6))
 PY
 }
 
-run_iperf() { # tag -> rc 0 on 0% loss + >= floor
+run_iperf() { # tag -> rc 0 on lost_packets == 0 (packets > 0) + >= floor
     local tag="$1"
     local srv_log="$EVIDENCE_DIR/iperf-$tag.srv.log"
     local json="$EVIDENCE_DIR/iperf-$tag.json"
-    local sp parsed loss mbps
-    ip netns exec "$NS_A" "$(command -v iperf3)" -s -1 -4 -p "$TPORT" >"$srv_log" 2>&1 &
+    local iperf_timeout=$((IPERF_TIME + 30))
+    local sp rc=0 parsed st lost packets mbps
+    ip netns exec "$NS_A" timeout -k 5 "$((iperf_timeout + 5))" "$(command -v iperf3)" -s -1 -4 -p "$TPORT" >"$srv_log" 2>&1 &
     sp=$!; sleep 1
-    ip netns exec "$NS_B" iperf3 -c "$WG_A" -4 -p "$TPORT" -u -b "$IPERF_BW" -t "$IPERF_TIME" -J >"$json" 2>&1
+    ip netns exec "$NS_B" timeout -k 5 "$iperf_timeout" iperf3 -c "$WG_A" -4 -p "$TPORT" -u -b "$IPERF_BW" -t "$IPERF_TIME" -J >"$json" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        kill "$sp" 2>/dev/null || true
+    fi
     wait "$sp" 2>/dev/null
+    if [ "$rc" -ne 0 ]; then
+        printf '%s\tstatus=ERR\tlost=ERR\tpackets=0\tmbps=0\n' "$tag" >>"$EVIDENCE_DIR/iperf-summary.tsv"
+        bad "iperf3 $tag failed (rc=$rc; see $json)"
+        return 1
+    fi
     parsed="$(iperf_parse "$json")"
-    read -r loss mbps <<<"$parsed"
-    printf '%s\tloss=%s\tmbps=%s\n' "$tag" "$loss" "$mbps" >>"$EVIDENCE_DIR/iperf-summary.tsv"
-    if [ "$loss" = "ERR" ]; then bad "iperf3 $tag failed (see $json)"; return 1; fi
-    if awk "BEGIN{exit !($loss == 0)}"; then ok "iperf3 $tag: 0% packet loss (${mbps} Mbit/s)"
-    else bad "iperf3 $tag: ${loss}% packet loss (expected 0%)"; return 1; fi
+    read -r st lost packets mbps <<<"$parsed"
+    if [ "$st" != "OK" ]; then
+        printf '%s\tstatus=ERR\tlost=ERR\tpackets=0\tmbps=0\n' "$tag" >>"$EVIDENCE_DIR/iperf-summary.tsv"
+        bad "iperf3 $tag failed (see $json)"
+        return 1
+    fi
+    if [ "$packets" -gt 0 ] && [ "$lost" -eq 0 ]; then
+        printf '%s\tstatus=OK\tlost=%s\tpackets=%s\tmbps=%s\n' "$tag" "$lost" "$packets" "$mbps" >>"$EVIDENCE_DIR/iperf-summary.tsv"
+        ok "iperf3 $tag: 0/${packets} lost packets (${mbps} Mbit/s)"
+    else
+        printf '%s\tstatus=LOSS\tlost=%s\tpackets=%s\tmbps=%s\n' "$tag" "$lost" "$packets" "$mbps" >>"$EVIDENCE_DIR/iperf-summary.tsv"
+        bad "iperf3 $tag: lost_packets=${lost} packets=${packets} (expected lost_packets == 0 and packets > 0)"
+        return 1
+    fi
     if awk "BEGIN{exit !($mbps >= $IPERF_FLOOR_MBIT)}"; then ok "iperf3 $tag: ${mbps} Mbit/s >= ${IPERF_FLOOR_MBIT} floor"
     else bad "iperf3 $tag: ${mbps} Mbit/s < ${IPERF_FLOOR_MBIT} floor"; return 1; fi
 }
@@ -428,8 +464,15 @@ scenario_keepalive() {
 
     if [ "$tx1" -gt "$tx0" ] 2>/dev/null; then ok "keepalive counters advanced while idle (tx $tx0 -> $tx1)"
     else bad "no keepalive traffic while idle (tx $tx0 -> $tx1)"; fi
-    if [ "$hs1" = "$hs0" ] 2>/dev/null; then ok "no re-handshake needed across ${IDLE_SECS}s idle (hs unchanged $hs0)"
-    else ok "handshake timestamp moved during idle ($hs0 -> $hs1; keepalive session may rekey but tunnel stayed up)"; fi
+    if ! is_pos_int "$hs0" || ! is_pos_int "$hs1"; then
+        bad "invalid or missing handshake timestamp across ${IDLE_SECS}s idle (hs0=${hs0:-empty} hs1=${hs1:-empty})"
+    elif [ "$hs1" -eq "$hs0" ]; then
+        ok "no re-handshake needed across ${IDLE_SECS}s idle (hs unchanged $hs0)"
+    elif [ "$hs1" -gt "$hs0" ]; then
+        ok "handshake timestamp advanced during idle ($hs0 -> $hs1; keepalive session rekeyed while staying up)"
+    else
+        bad "handshake timestamp regressed during idle ($hs0 -> $hs1)"
+    fi
     local out
     out="$(ping_check "$NS_B" awgcli "$WG_A" 5)"; printf '%s\n' "$out" >>"$ev/idle.log"
     if printf '%s' "$out" | ping_zero_loss; then ok "post-idle ping $WG_A: 0% loss"
@@ -568,11 +611,14 @@ scenario_soak() {
     rekeys=$((events - 1))   # first line is the pre-soak handshake
     server_hs_count="$(grep -c 'Received handshake initiation' "$LOG_A" 2>/dev/null || echo 0)"
     loss="$(ping_loss "$ping_log")"
-    iperf_bad="$(awk -F'\t' '$2!="loss=0.000"{n++} END{print n+0}' "$EVIDENCE_DIR/iperf-summary.tsv" 2>/dev/null)"
+    iperf_bad="$(awk -F'\t' '{
+        sub(/^packets=/, "", $4)
+        if ($2 != "status=OK" || $3 != "lost=0" || $4+0 <= 0) n++
+    } END{print n+0}' "$EVIDENCE_DIR/iperf-summary.tsv" 2>/dev/null)"
     echo "soak summary: rekey_events=$rekeys server_initiations=$server_hs_count ping_loss=${loss:-?}% iperf_bad=$iperf_bad" \
         | tee "$ev/soak-summary.txt"
 
-    if [ "${loss:-100}" = "0" ]; then ok "soak ping ${SOAK_SECS}s: 0% packet loss"
+    if ping_zero_loss <"$ping_log"; then ok "soak ping ${SOAK_SECS}s: 0% packet loss"
     else bad "soak ping lost ${loss:-?}% packets"; fi
     if [ "${iperf_count:-0}" -gt 0 ] && [ "${iperf_bad:-1}" = "0" ]; then
         ok "all $iperf_count iperf3 bursts: 0% packet loss"

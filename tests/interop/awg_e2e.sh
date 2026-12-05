@@ -68,7 +68,7 @@ if [ "${AWG_E2E_INNER:-0}" != "1" ]; then
 
     if [ ! -x "$BIN" ]; then
         echo "building amnezia-rs (static musl release)..." >&2
-        ( cd "$ROOT" && cargo build --release --target x86_64-unknown-linux-musl ) || {
+        ( cd "$ROOT" && cargo build --release --locked --target x86_64-unknown-linux-musl ) || {
             echo "error: failed to build $BIN" >&2; exit 1; }
     fi
 
@@ -290,21 +290,21 @@ configure_peer() { # iface priv_hex pub_hex endpoint keepalive configfile
 }
 
 ping_dir() { # ns dev dst
-    local ns="$1" dev="$2" dst="$3" out
+    local ns="$1" dev="$2" dst="$3" out rc=0
     # Warm up neighbour discovery / session so the asserted run is not penalized
     # by the first-packet ARP exchange that is normal on a freshly-up tunnel.
     ip netns exec "$ns" ping -I "$dev" -c 2 -W 2 "$dst" >/dev/null 2>&1
     sleep 0.3
-    out="$(ip netns exec "$ns" ping -I "$dev" -c 5 -W 2 "$dst" 2>&1)"
+    out="$(ip netns exec "$ns" ping -I "$dev" -c 5 -W 2 "$dst" 2>&1)" || rc=$?
     printf '    %s\n' "$(printf '%s' "$out" | tail -2 | tr '\n' ' ')"
-    printf '%s' "$out" | grep -q ', 0% packet loss,'
+    [ "$rc" -eq 0 ] && grep -Eq '5 packets transmitted, 5 (packets )?received, 0(\.0+)?% packet loss' <<<"$out"
 }
 
 # --- throughput ------------------------------------------------------------
 
 # Fallback TCP server/client (used when iperf3 is unavailable). The server reads
-# exactly TPUT_BYTES and ACKs; the client only returns after the ACK, so a
-# completed transfer means every byte arrived (application-level 0% loss).
+# exactly TPUT_BYTES and ACKs; the client only returns after verifying the ACK,
+# so a completed transfer means every byte arrived (application-level 0% loss).
 write_fallback_helpers() {
     cat >"$RUNDIR/tcp_srv.py" <<'PY'
 import socket, sys
@@ -318,7 +318,9 @@ try:
         d = c.recv(262144)
         if not d: break
         got += len(d)
-    c.sendall(b"OK"); c.close()
+    if got == total:
+        c.sendall(b"OK")
+    c.close()
     print(got, flush=True)
 except Exception as e:
     print("ERR", e, flush=True)
@@ -334,48 +336,84 @@ chunk = b"x" * 262144; sent = 0
 while sent < total:
     n = min(len(chunk), total - sent)
     s.sendall(chunk[:n]); sent += n
-ack = s.recv(2); dt = time.time() - t0
+ack = b""
+while len(ack) < 2:
+    d = s.recv(2 - len(ack))
+    if not d:
+        break
+    ack += d
+dt = time.time() - t0
 s.close()
+if ack != b"OK":
+    print("ERR bad_ack=%r" % (ack,), flush=True)
+    sys.exit(1)
 print(sent, "%.3f" % dt, flush=True)
+PY
+}
+
+iperf_parse() { # json -> "OK|ERR lost_packets packets mbps"
+    python3 - "$1" <<'PY'
+import json, math, sys
+try:
+    with open(sys.argv[1]) as fh:
+        d = json.load(fh)
+except Exception:
+    print("ERR 0 0 0"); sys.exit(0)
+if not isinstance(d, dict) or "error" in d:
+    print("ERR 0 0 0"); sys.exit(0)
+e = d.get("end")
+if not isinstance(e, dict):
+    print("ERR 0 0 0"); sys.exit(0)
+r = e.get("sum_received")
+if not isinstance(r, dict) or not r:
+    r = e.get("sum")
+if not isinstance(r, dict):
+    print("ERR 0 0 0"); sys.exit(0)
+lost = r.get("lost_packets")
+packets = r.get("packets")
+bps = r.get("bits_per_second")
+if (isinstance(lost, bool) or not isinstance(lost, int)
+        or isinstance(packets, bool) or not isinstance(packets, int)
+        or isinstance(bps, bool) or not isinstance(bps, (int, float))
+        or not math.isfinite(bps) or lost < 0 or packets < 0 or bps < 0):
+    print("ERR 0 0 0"); sys.exit(0)
+print("OK %d %d %.2f" % (lost, packets, bps / 1e6))
 PY
 }
 
 tput_iperf() { # label src_ns dst_ns dst_ip
     local label="$1" src_ns="$2" dst_ns="$3" dst_ip="$4"
     local srv_log="$RUNDIR/iperf-$label.srv.log" json="$RUNDIR/iperf-$label.json"
-    local srv_pid out parsed st loss mbps
+    local iperf_timeout=$((IPERF3_TIME + 30))
+    local srv_pid rc=0 parsed st lost packets mbps
 
     # UDP at a bounded offered rate: the tunnel is lossless on this host, so a
     # genuine 0%-packet-loss assertion is possible, while the offered rate
     # (default 100 Mbit/s) is comfortably above the sanity floor.
-    ip netns exec "$dst_ns" "$IPERF3" -s -1 -4 -p "$TPORT" >"$srv_log" 2>&1 &
+    ip netns exec "$dst_ns" timeout -k 5 "$((iperf_timeout + 5))" "$IPERF3" -s -1 -4 -p "$TPORT" >"$srv_log" 2>&1 &
     srv_pid=$!; PIDS+=("$srv_pid")
     sleep 1
 
-    out="$(ip netns exec "$src_ns" "$IPERF3" -c "$dst_ip" -4 -p "$TPORT" -u -b "$IPERF3_BW" -t "$IPERF3_TIME" -J 2>&1)"
-    printf '%s' "$out" >"$json"
+    ip netns exec "$src_ns" timeout -k 5 "$iperf_timeout" "$IPERF3" -c "$dst_ip" -4 -p "$TPORT" -u -b "$IPERF3_BW" -t "$IPERF3_TIME" -J >"$json" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        kill "$srv_pid" 2>/dev/null || true
+    fi
     wait "$srv_pid" 2>/dev/null
+    if [ "$rc" -ne 0 ]; then
+        bad "$label throughput: iperf3 failed (rc=$rc; see $json)"
+        return
+    fi
 
-    parsed="$(printf '%s' "$out" | python3 -c '
-import json,sys
-try:
-    d = json.load(sys.stdin)
-except Exception:
-    print("ERR 0 0"); sys.exit(0)
-if "error" in d:
-    print("ERR 0 0"); sys.exit(0)
-e = d["end"]; r = e["sum"]
-print("OK %s %s" % (round(r.get("lost_percent", 100), 3), round(r["bits_per_second"]/1e6, 2)))
-' 2>/dev/null)"
-    read -r st loss mbps <<<"$parsed"
+    parsed="$(iperf_parse "$json")"
+    read -r st lost packets mbps <<<"$parsed"
     if [ "$st" != "OK" ]; then
         bad "$label throughput: iperf3 failed (see $json)"
         return
     fi
-    if awk "BEGIN{exit !(${loss:-100} == 0)}"; then
-        ok "$label throughput: ${mbps} Mbit/s UDP, 0% packet loss"
+    if [ "$packets" -gt 0 ] && [ "$lost" -eq 0 ]; then
+        ok "$label throughput: ${mbps} Mbit/s UDP, 0/${packets} lost packets"
     else
-        bad "$label throughput: ${loss:-?}% UDP packet loss (expected 0%)"
+        bad "$label throughput: lost_packets=${lost} packets=${packets} (expected lost_packets == 0 and packets > 0)"
     fi
     if awk "BEGIN{exit !(${mbps:-0} >= $TPUT_MBIT)}"; then
         ok "$label throughput: ${mbps} Mbit/s >= ${TPUT_MBIT} Mbit/s floor"
@@ -386,16 +424,19 @@ print("OK %s %s" % (round(r.get("lost_percent", 100), 3), round(r["bits_per_seco
 
 tput_fallback() { # label src_ns dst_ns dst_ip
     local label="$1" src_ns="$2" dst_ns="$3" dst_ip="$4"
-    local srv_out="$RUNDIR/tcp-$label.srv.out" srv_pid out sent dt got mbit
-    ip netns exec "$dst_ns" python3 "$RUNDIR/tcp_srv.py" "$TPORT" "$TPUT_BYTES" >"$srv_out" 2>&1 &
+    local srv_out="$RUNDIR/tcp-$label.srv.out" srv_pid rc=0 out sent dt got mbit
+    ip netns exec "$dst_ns" timeout -k 5 60 python3 "$RUNDIR/tcp_srv.py" "$TPORT" "$TPUT_BYTES" >"$srv_out" 2>&1 &
     srv_pid=$!; PIDS+=("$srv_pid")
     sleep 0.5
-    out="$(ip netns exec "$src_ns" python3 "$RUNDIR/tcp_cli.py" "$dst_ip" "$TPORT" "$TPUT_BYTES" 2>&1)"
+    out="$(ip netns exec "$src_ns" timeout -k 5 60 python3 "$RUNDIR/tcp_cli.py" "$dst_ip" "$TPORT" "$TPUT_BYTES" 2>&1)" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        kill "$srv_pid" 2>/dev/null || true
+    fi
     wait "$srv_pid" 2>/dev/null
     got="$(head -n1 "$srv_out" 2>/dev/null)"
     read -r sent dt <<<"$out"
-    if [ "${sent:-}" != "$TPUT_BYTES" ] || [ "${got:-}" != "$TPUT_BYTES" ]; then
-        bad "$label throughput: fallback incomplete (sent=${sent:-?} got=${got:-?} want=$TPUT_BYTES)"
+    if [ "$rc" -ne 0 ] || [ "${sent:-}" != "$TPUT_BYTES" ] || [ "${got:-}" != "$TPUT_BYTES" ]; then
+        bad "$label throughput: fallback incomplete (rc=$rc sent=${sent:-?} got=${got:-?} want=$TPUT_BYTES out=${out:-?})"
         return
     fi
     if ! awk "BEGIN{exit !(${dt:-0} > 0)}"; then

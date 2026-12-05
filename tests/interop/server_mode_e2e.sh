@@ -7,7 +7,7 @@
 # bidirectional traffic (client <-> server and client <-> client via server).
 #
 # Usage: bash tests/interop/server_mode_e2e.sh
-set -uo pipefail
+set -euo pipefail
 
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 ROOT="$(cd "$(dirname "$SELF")/../.." && pwd)"
@@ -73,14 +73,24 @@ FAILED=0
 ok()  { echo "  PASS: $*"; }
 bad() { echo "  FAIL: $*" >&2; FAILED=$((FAILED + 1)); }
 
+CLEANED=0
 cleanup() {
-    local p ns
+    local rc=$?
+    [ "$CLEANED" = 1 ] && return 0
+    CLEANED=1
+    local p ns f
+    if [ "$rc" -ne 0 ] || [ "$FAILED" -ne 0 ]; then
+        for f in "$RUNDIR"/*.log; do
+            [ -f "$f" ] && { echo "--- $f ---" >&2; tail -n 30 "$f" >&2; }
+        done
+    fi
     for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done
     for ns in "$NS_SRV" "$NS_C1" "$NS_C2"; do
         ip netns pids "$ns" 2>/dev/null | xargs -r kill -9 2>/dev/null || true
         ip netns del "$ns" 2>/dev/null || true
     done
     rm -rf "$RUNDIR" 2>/dev/null || true
+    return 0
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -140,8 +150,11 @@ ip netns exec "$NS_C2" ip addr add 10.9.9.3/24 dev veth-c2
 ip netns exec "$NS_C2" ip link set veth-c2 up mtu "$VETH_MTU"
 ip netns exec "$NS_C2" ip link set lo up
 
-ip netns exec "$NS_C1" ping -c1 -W2 10.9.9.1 >/dev/null
-ip netns exec "$NS_C2" ping -c1 -W2 10.9.9.1 >/dev/null
+if ! ip netns exec "$NS_C1" ping -c1 -W2 10.9.9.1 >/dev/null 2>&1 \
+    || ! ip netns exec "$NS_C2" ping -c1 -W2 10.9.9.1 >/dev/null 2>&1; then
+    bad "underlay bridge connectivity check failed"
+    exit 1
+fi
 ok "underlay bridge connectivity verified"
 
 SRV_PRIV="$(newkey)"; SRV_PUB="$(pub_of "$SRV_PRIV")"
@@ -229,8 +242,10 @@ PersistentKeepalive = 1
 EOF
 
 echo "== converting server and Rust client .conf profiles"
-"$BIN" convert "$RUNDIR/server.conf" --out "$RUNDIR/server.uapi" --address-out "$RUNDIR/server.addr"
-"$BIN" convert "$RUNDIR/client1.conf" --out "$RUNDIR/client1.uapi" --address-out "$RUNDIR/client1.addr"
+"$BIN" convert "$RUNDIR/server.conf" --out "$RUNDIR/server.uapi" --address-out "$RUNDIR/server.addr" \
+    || { bad "failed to convert server.conf"; exit 1; }
+"$BIN" convert "$RUNDIR/client1.conf" --out "$RUNDIR/client1.uapi" --address-out "$RUNDIR/client1.addr" \
+    || { bad "failed to convert client1.conf"; exit 1; }
 
 if grep -q '^listen_port=51820$' "$RUNDIR/server.uapi" && ! grep -q '^endpoint=' "$RUNDIR/server.uapi"; then
     ok "server.conf converted cleanly with listen_port=51820 and no peer endpoints"
@@ -241,6 +256,11 @@ if [ "$(cat "$RUNDIR/server.addr")" = "10.8.0.1/24" ]; then
     ok "server.addr is 10.8.0.1/24"
 else
     bad "server.addr unexpected: $(cat "$RUNDIR/server.addr")"
+fi
+if [ -s "$RUNDIR/client1.uapi" ] && [ "$(cat "$RUNDIR/client1.addr")" = "10.8.0.2/24" ]; then
+    ok "client1.conf converted cleanly (client1.addr=10.8.0.2/24)"
+else
+    bad "client1 conversion unexpected (addr=$(cat "$RUNDIR/client1.addr" 2>/dev/null || true))"
 fi
 
 echo "== starting server (Rust amnezia-rs) and two clients (Rust + Go)"
@@ -258,11 +278,13 @@ wait_link "$NS_SRV" awgsrv || { bad "TUN awgsrv did not appear"; exit 1; }
 wait_link "$NS_C1" awgc1 || { bad "TUN awgc1 did not appear"; exit 1; }
 wait_link "$NS_C2" awgc2 || { bad "TUN awgc2 did not appear"; exit 1; }
 
-[ "$(readlink -f "/proc/$PID_SRV/exe")" = "$(readlink -f "$BIN")" ] \
-    && [ "$(readlink -f "/proc/$PID_C1/exe")" = "$(readlink -f "$BIN")" ] \
-    && [ "$(readlink -f "/proc/$PID_C2/exe")" = "$(readlink -f "$REF")" ] \
-    && ok "binaries verified (server=Rust, client1=Rust, client2=Go)" \
-    || bad "binary verification failed"
+if [ "$(readlink -f "/proc/$PID_SRV/exe" 2>/dev/null || true)" = "$(readlink -f "$BIN")" ] \
+    && [ "$(readlink -f "/proc/$PID_C1/exe" 2>/dev/null || true)" = "$(readlink -f "$BIN")" ] \
+    && [ "$(readlink -f "/proc/$PID_C2/exe" 2>/dev/null || true)" = "$(readlink -f "$REF")" ]; then
+    ok "binaries verified (server=Rust, client1=Rust, client2=Go)"
+else
+    bad "binary verification failed"
+fi
 
 ip netns exec "$NS_SRV" ip link set awgsrv up
 ip netns exec "$NS_SRV" ip addr add "$(cat "$RUNDIR/server.addr")" dev awgsrv
@@ -291,15 +313,22 @@ c2_out="$(uapi_set awgc2 "${c2_lines[@]}" \
     "endpoint=10.9.9.1:$PORT" \
     "allowed_ip=10.8.0.0/24" \
     "persistent_keepalive_interval=1")"
-printf '%s' "$c2_out" | grep -q '^errno=0' && ok "Go client configured via UAPI" || bad "Go client UAPI set failed: $c2_out"
+if grep -q '^errno=0' <<<"$c2_out"; then
+    ok "Go client configured via UAPI"
+else
+    bad "Go client UAPI set failed: $c2_out"
+fi
 
 echo "== waiting up to 10s for both handshakes"
 hs_ok=0
+c1_hs=""; c2_hs=""; srv_hs_cnt="0"
 for _ in $(seq 1 100); do
-    c1_hs="$(uapi_get awgc1 | awk -F= '$1=="last_handshake_time_sec"{print $2; exit}')"
-    c2_hs="$(uapi_get awgc2 | awk -F= '$1=="last_handshake_time_sec"{print $2; exit}')"
-    srv_hs_cnt="$(uapi_get awgsrv | awk -F= '$1=="last_handshake_time_sec" && $2>0{c++} END{print c+0}')"
-    if [ "${c1_hs:-0}" -gt 0 ] && [ "${c2_hs:-0}" -gt 0 ] && [ "${srv_hs_cnt:-0}" -eq 2 ]; then
+    c1_hs="$(uapi_get awgc1 | awk -F= '!f && $1=="last_handshake_time_sec"{v=$2; f=1} END{print v}' || true)"
+    c2_hs="$(uapi_get awgc2 | awk -F= '!f && $1=="last_handshake_time_sec"{v=$2; f=1} END{print v}' || true)"
+    srv_hs_cnt="$(uapi_get awgsrv | awk -F= '$1=="last_handshake_time_sec" && $2>0{c++} END{print c+0}' || true)"
+    if [ "${c1_hs:-0}" -gt 0 ] 2>/dev/null \
+        && [ "${c2_hs:-0}" -gt 0 ] 2>/dev/null \
+        && [ "${srv_hs_cnt:-0}" -eq 2 ] 2>/dev/null; then
         hs_ok=1
         break
     fi
@@ -308,25 +337,37 @@ done
 if [ "$hs_ok" = 1 ]; then
     ok "server completed AWG handshakes with both Rust client and Go client"
 else
-    bad "handshakes incomplete within 10s (c1=$c1_hs c2=$c2_hs srv_peers=$srv_hs_cnt)"
+    bad "handshakes incomplete within 10s (c1=${c1_hs:-?} c2=${c2_hs:-?} srv_peers=${srv_hs_cnt:-?})"
 fi
 
 # Verify server dynamically learned both client endpoints
-srv_uapi="$(uapi_get awgsrv)"
-printf '%s\n' "$srv_uapi" | grep -q '^endpoint=10\.9\.9\.2:' && ok "server learned Rust client endpoint" || bad "server missing Rust client endpoint"
-printf '%s\n' "$srv_uapi" | grep -q '^endpoint=10\.9\.9\.3:' && ok "server learned Go client endpoint" || bad "server missing Go client endpoint"
+if srv_uapi="$(uapi_get awgsrv)"; then
+    if grep -q '^endpoint=10\.9\.9\.2:' <<<"$srv_uapi"; then
+        ok "server learned Rust client endpoint"
+    else
+        bad "server missing Rust client endpoint"
+    fi
+    if grep -q '^endpoint=10\.9\.9\.3:' <<<"$srv_uapi"; then
+        ok "server learned Go client endpoint"
+    else
+        bad "server missing Go client endpoint"
+    fi
+else
+    bad "failed to query server UAPI state"
+fi
+
+ping_check() { # ns iface dst
+    local ns="$1" iface="$2" dst="$3" out rc=0
+    out="$(ip netns exec "$ns" ping -I "$iface" -c 5 -W 2 "$dst" 2>&1)" || rc=$?
+    [ "$rc" -eq 0 ] && grep -Eq '5 packets transmitted, 5 (packets )?received, 0(\.0+)?% packet loss' <<<"$out"
+}
 
 echo "== verifying bidirectional ping and concurrent data transfer"
-ip netns exec "$NS_C1" ping -I awgc1 -c 5 -W 2 10.8.0.1 | grep -q ', 0% packet loss,' \
-    && ok "Rust client -> server ping 5/5 (0% loss)" || bad "Rust client -> server ping failed"
-ip netns exec "$NS_C2" ping -I awgc2 -c 5 -W 2 10.8.0.1 | grep -q ', 0% packet loss,' \
-    && ok "Go client -> server ping 5/5 (0% loss)" || bad "Go client -> server ping failed"
-ip netns exec "$NS_SRV" ping -I awgsrv -c 5 -W 2 10.8.0.2 | grep -q ', 0% packet loss,' \
-    && ok "server -> Rust client ping 5/5 (0% loss)" || bad "server -> Rust client ping failed"
-ip netns exec "$NS_SRV" ping -I awgsrv -c 5 -W 2 10.8.0.3 | grep -q ', 0% packet loss,' \
-    && ok "server -> Go client ping 5/5 (0% loss)" || bad "server -> Go client ping failed"
-ip netns exec "$NS_C1" ping -I awgc1 -c 5 -W 2 10.8.0.3 | grep -q ', 0% packet loss,' \
-    && ok "Rust client <-> Go client via server ping 5/5 (0% loss)" || bad "Rust <-> Go client ping failed"
+if ping_check "$NS_C1" awgc1 10.8.0.1; then ok "Rust client -> server ping 5/5 (0% loss)"; else bad "Rust client -> server ping failed"; fi
+if ping_check "$NS_C2" awgc2 10.8.0.1; then ok "Go client -> server ping 5/5 (0% loss)"; else bad "Go client -> server ping failed"; fi
+if ping_check "$NS_SRV" awgsrv 10.8.0.2; then ok "server -> Rust client ping 5/5 (0% loss)"; else bad "server -> Rust client ping failed"; fi
+if ping_check "$NS_SRV" awgsrv 10.8.0.3; then ok "server -> Go client ping 5/5 (0% loss)"; else bad "server -> Go client ping failed"; fi
+if ping_check "$NS_C1" awgc1 10.8.0.3; then ok "Rust client <-> Go client via server ping 5/5 (0% loss)"; else bad "Rust <-> Go client ping failed"; fi
 
 # Bidirectional TCP payload verification between Rust client (10.8.0.2) and Go client (10.8.0.3) via server
 cat > "$RUNDIR/tcp_srv.py" <<'PY'
@@ -372,23 +413,25 @@ assert got.decode() == want, f"mismatch: got={got!r} want={want!r}"
 print("OK", len(payload))
 PY
 
-ip netns exec "$NS_C2" python3 "$RUNDIR/tcp_srv.py" 5250 &
+ip netns exec "$NS_C2" timeout -k 5 30 python3 "$RUNDIR/tcp_srv.py" 5250 &
 srv_tcp=$!; PIDS+=("$srv_tcp")
 sleep 0.3
-if ip netns exec "$NS_C1" python3 "$RUNDIR/tcp_cli.py" 10.8.0.3 5250 4194304 >/dev/null; then
+if ip netns exec "$NS_C1" timeout -k 5 30 python3 "$RUNDIR/tcp_cli.py" 10.8.0.3 5250 4194304 >/dev/null; then
     ok "Rust client -> Go client via server 4 MiB TCP transfer verified (SHA-256)"
 else
     bad "Rust client -> Go client TCP transfer failed"
+    kill "$srv_tcp" 2>/dev/null || true
 fi
 wait "$srv_tcp" 2>/dev/null || true
 
-ip netns exec "$NS_C1" python3 "$RUNDIR/tcp_srv.py" 5251 &
+ip netns exec "$NS_C1" timeout -k 5 30 python3 "$RUNDIR/tcp_srv.py" 5251 &
 srv_tcp2=$!; PIDS+=("$srv_tcp2")
 sleep 0.3
-if ip netns exec "$NS_C2" python3 "$RUNDIR/tcp_cli.py" 10.8.0.2 5251 4194304 >/dev/null; then
+if ip netns exec "$NS_C2" timeout -k 5 30 python3 "$RUNDIR/tcp_cli.py" 10.8.0.2 5251 4194304 >/dev/null; then
     ok "Go client -> Rust client via server 4 MiB TCP transfer verified (SHA-256)"
 else
     bad "Go client -> Rust client TCP transfer failed"
+    kill "$srv_tcp2" 2>/dev/null || true
 fi
 wait "$srv_tcp2" 2>/dev/null || true
 
@@ -397,8 +440,5 @@ if [ "$FAILED" -eq 0 ]; then
     exit 0
 else
     echo "SERVER MODE E2E FAILED: $FAILED assertion(s)" >&2
-    for f in "$RUNDIR"/*.log; do
-        [ -f "$f" ] && { echo "--- $f ---" >&2; tail -n 30 "$f" >&2; }
-    done
     exit 1
 fi
