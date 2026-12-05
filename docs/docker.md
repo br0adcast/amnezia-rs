@@ -73,7 +73,11 @@ If the tunnel carries IPv6 addresses, also add `--sysctl net.ipv6.conf.all.forwa
 2. Brings up the TUN interface (`awg0`), applies tunnel CIDRs, and enables IPv4/IPv6 forwarding.
 3. Unless `AWG_NAT=off`, adds source NAT (`SNAT --to-source <tun_ip>` or `MASQUERADE`) on egress out `awg0` (plus IPv6 `MASQUERADE` if an IPv6 tunnel address is present).
 4. Unconditionally clamps TCP MSS in both directions on `awg0` (this remains enabled even when `AWG_NAT=off`).
-5. For `0.0.0.0/0` or `::/0`, evaluates tunnel address availability and endpoint pinning independently by address family: a same-family peer endpoint is pinned (`/32` or `/128`) via the container's default gateway before installing the default route over `awg0`, while a cross-family endpoint (e.g. an IPv6 endpoint carrying an IPv4 full tunnel, or an IPv4 endpoint carrying an IPv6 full tunnel) installs the default route without needing an underlay pin in the other family. If a required same-family endpoint pin or default route cannot be installed, startup fails closed (`exit 1`) instead of leaving traffic on the underlay.
+5. For `0.0.0.0/0` or `::/0`, evaluates tunnel address availability and endpoint pinning independently by address family:
+   - Pins any same-family peer endpoint (`/32` or `/128`) via the container's default gateway before replacing default routes.
+   - Removes **all** existing underlay default routes in each requested full-tunnel family (including higher-metric routes) so traffic cannot fall back to the underlay while the tunnel is up or if `awg0` disappears in a surviving sidecar network namespace.
+   - Installs the default route via `awg0` when the tunnel carries an address in that family, or installs `unreachable` for a requested full-tunnel family that lacks a tunnel address (preventing underlay leaks for single-family tunnels with dual-stack `AllowedIPs = 0.0.0.0/0, ::/0`).
+   - Fails closed (`exit 1`) if a required same-family endpoint pin fails, underlay default removal fails, or no requested full-tunnel family has a tunnel address.
 
 ## Container sidecar pattern (`--network=container:...`)
 
