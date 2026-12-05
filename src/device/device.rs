@@ -768,6 +768,11 @@ pub struct Device {
     listen_port: u16,
     /// `SO_MARK` value reported by UAPI `get` (`device.net.fwmark`).
     fwmark: u32,
+    /// Whether an existing pre-created `self.bind` needs rebinding on `up()`
+    /// because `listen_port` was changed while `Down`.
+    bind_port_dirty: bool,
+    /// `SO_MARK` currently applied to `self.bind` (when `self.bind.is_some()`).
+    bind_fwmark: u32,
     /// UAPI UNIX-domain listener (T1.13); `None` until bound by the CLI/loop.
     pub(crate) uapi_listener: Option<crate::ipc::UapiListener>,
     /// Accepted UAPI client connections serviced by the epoll loop (T1.13),
@@ -873,6 +878,8 @@ impl Device {
             has_bind,
             listen_port,
             fwmark: 0,
+            bind_port_dirty: false,
+            bind_fwmark: 0,
             uapi_listener: None,
             uapi_clients: HashMap::new(),
             uapi_pending: VecDeque::new(),
@@ -1179,6 +1186,12 @@ impl Device {
     {
         if !self.is_up() || !self.has_bind {
             if let Some(port) = listen_port {
+                if let Some(bind) = self.bind.as_ref() {
+                    // A pre-created bind kept across `Down` must be reopened
+                    // on `up()` if `listen_port` differs from its bound port
+                    // or explicitly asks for a new ephemeral port (`0`).
+                    self.bind_port_dirty = port == 0 || port != bind.port();
+                }
                 self.listen_port = port;
             }
             if let Some(mark) = fwmark {
@@ -1193,13 +1206,14 @@ impl Device {
         match listen_port {
             None => {
                 if let Some(mark) = fwmark {
-                    if self.fwmark == mark {
+                    if self.fwmark == mark && self.bind_fwmark == mark {
                         return Ok(false);
                     }
                     if let Some(bind) = self.bind.as_ref() {
                         apply_mark(bind, mark).map_err(|err| ("fwmark", err))?;
                     }
                     self.fwmark = mark;
+                    self.bind_fwmark = mark;
                     self.mark_sources_for_clearing();
                 }
                 Ok(false)
@@ -1208,12 +1222,17 @@ impl Device {
                 let target_mark = fwmark.unwrap_or(self.fwmark);
                 // Re-specifying the currently bound non-zero port does not need
                 // to tear down the live sockets.
-                if port != 0 && port == self.listen_port && self.bind.is_some() {
-                    if target_mark != self.fwmark {
+                if port != 0
+                    && port == self.listen_port
+                    && self.bind.is_some()
+                    && !self.bind_port_dirty
+                {
+                    if target_mark != self.fwmark || target_mark != self.bind_fwmark {
                         if let Some(bind) = self.bind.as_ref() {
                             apply_mark(bind, target_mark).map_err(|err| ("fwmark", err))?;
                         }
                         self.fwmark = target_mark;
+                        self.bind_fwmark = target_mark;
                     }
                     self.mark_sources_for_clearing();
                     self.reopen_route_watch();
@@ -1247,6 +1266,8 @@ impl Device {
                 }
                 self.listen_port = actual;
                 self.fwmark = target_mark;
+                self.bind_port_dirty = false;
+                self.bind_fwmark = target_mark;
                 self.bind = Some(Arc::new(new_bind));
                 self.mark_sources_for_clearing();
                 self.reopen_route_watch();
@@ -1267,15 +1288,6 @@ impl Device {
     fn mark_sources_for_clearing(&self) {
         for peer in self.peers.values() {
             peer.mark_endpoint_src_for_clearing(ClearSrcReason::SocketsRebound);
-        }
-    }
-
-    /// Puts the configured mark on a socket that was just (re)opened, as
-    /// `BindUpdate` does right after `Open` (`device.go:557-563`).
-    fn apply_fwmark(&self) -> io::Result<()> {
-        match self.bind.as_ref() {
-            Some(bind) if self.fwmark != 0 => bind.set_mark(self.fwmark),
-            _ => Ok(()),
         }
     }
 
@@ -1649,6 +1661,7 @@ impl Device {
     /// Brings the device down (`downLocked`): closes the bind and stops peers.
     fn down_locked(&mut self) -> io::Result<()> {
         self.deregister_device_fds();
+        self.data.clear_staged_drains();
         let mut result = Ok(());
         if self.has_bind {
             if let Some(bind) = self.bind.take() {
@@ -1656,6 +1669,8 @@ impl Device {
                     result = bind.close();
                 }
             }
+            self.bind_port_dirty = false;
+            self.bind_fwmark = 0;
         }
 
         let keys: Vec<PublicKey> = self.peers.keys().copied().collect();
@@ -1676,17 +1691,56 @@ impl Device {
         result
     }
 
-    /// Reopens the bind after a `down` if one was configured.
+    /// Opens or synchronizes the bind when transitioning to `Up`: applies any
+    /// `listen_port` or `fwmark` configured while `Down`, and rolls back
+    /// `listen_port` cleanly if `SO_MARK` fails on a freshly opened socket.
     fn open_bind(&mut self) -> io::Result<()> {
-        if !self.has_bind || self.bind.is_some() {
+        self.open_bind_with_mark_fn(|bind, mark| bind.set_mark(mark))
+    }
+
+    fn open_bind_with_mark_fn<F>(&mut self, apply_mark: F) -> io::Result<()>
+    where
+        F: FnOnce(&UdpBind, u32) -> io::Result<()>,
+    {
+        if !self.has_bind {
             return Ok(());
         }
-        let (bind, port) = UdpBind::open(self.listen_port)?;
-        self.listen_port = port;
+        if self.bind.is_some() && !self.bind_port_dirty {
+            if self.bind_fwmark != self.fwmark {
+                if let Some(bind) = self.bind.as_ref() {
+                    apply_mark(bind, self.fwmark)?;
+                }
+                self.bind_fwmark = self.fwmark;
+                self.mark_sources_for_clearing();
+            }
+            return Ok(());
+        }
+
+        let requested_port = self.listen_port;
+        if let Some(old_bind) = self.bind.take() {
+            if let Ok(old_bind) = Arc::try_unwrap(old_bind) {
+                let _ = old_bind.close();
+            }
+        }
+        self.bind_fwmark = 0;
+
+        let (bind, actual_port) = UdpBind::open(requested_port)?;
+        if self.fwmark != 0 {
+            if let Err(err) = apply_mark(&bind, self.fwmark) {
+                let _ = bind.close();
+                // Preserve configured port (notably `0` for ephemeral) on rollback.
+                self.listen_port = requested_port;
+                return Err(err);
+            }
+        }
+
+        self.listen_port = actual_port;
         self.bind = Some(Arc::new(bind));
+        self.bind_port_dirty = false;
+        self.bind_fwmark = self.fwmark;
         self.mark_sources_for_clearing();
         self.reopen_route_watch();
-        self.apply_fwmark()
+        Ok(())
     }
 }
 
@@ -2735,5 +2789,119 @@ mod peer_handles {
             let year: i32 = future[..4].parse().unwrap();
             assert_eq!(year, 2049, "unexpected post-Y2038 year in {future:?}");
         }
+    }
+
+    #[test]
+    fn device_up_applies_down_configured_listen_port_and_fwmark() {
+        // 1. Pre-existing bind + fixed listen_port configured while Down.
+        let (initial_bind, initial_port) = UdpBind::open(0).unwrap();
+        let (probe_bind, target_port) = UdpBind::open(0).unwrap();
+        assert_ne!(initial_port, target_port);
+        probe_bind.close().unwrap();
+
+        let mut device = Device::new(None, Some(initial_bind), Logger::new());
+        let initial_bind_ref = Arc::clone(device.bind.as_ref().unwrap());
+        device.ipc_set_listen_port(target_port).unwrap();
+        assert!(device.is_down());
+        assert_eq!(device.ipc_listen_port(), target_port);
+
+        device.up().unwrap();
+        assert_eq!(device.ipc_listen_port(), target_port);
+        let live_bind = device.bind.as_ref().expect("live bind after up");
+        assert!(!Arc::ptr_eq(live_bind, &initial_bind_ref));
+        assert_eq!(live_bind.port(), target_port);
+
+        // Verify the newly bound port actually receives packets.
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender
+            .send_to(b"rebound-on-up", ("127.0.0.1", target_port))
+            .unwrap();
+        let mut rx_buf = [0u8; 32];
+        let (n, _) = live_bind
+            .recv(crate::conn::IpFamily::V4, &mut rx_buf)
+            .unwrap();
+        assert_eq!(&rx_buf[..n], b"rebound-on-up");
+
+        // 2. Pre-existing bind + listen_port=0 configured while Down must open
+        // a fresh socket and update listen_port to its actual ephemeral port.
+        let (bind2, port2) = UdpBind::open(0).unwrap();
+        let mut device2 = Device::new(None, Some(bind2), Logger::new());
+        let bind2_ref = Arc::clone(device2.bind.as_ref().unwrap());
+        device2.ipc_set_listen_port(0).unwrap();
+        device2.up().unwrap();
+        let live2 = device2.bind.as_ref().expect("live bind");
+        assert!(!Arc::ptr_eq(live2, &bind2_ref));
+        assert_ne!(live2.port(), 0);
+        assert_eq!(device2.ipc_listen_port(), live2.port());
+        let _ = port2;
+
+        // 3. Pre-existing bind + fwmark configured while Down must be applied on up().
+        let mut device3 = Device::new(None, Some(UdpBind::non_socket_for_test()), Logger::new());
+        device3.ipc_set_fwmark(0x55).unwrap();
+        let err = device3.up().unwrap_err();
+        assert_eq!(
+            err.raw_os_error(),
+            Some(libc::ENOTSOCK),
+            "Device::up() must apply Down-configured fwmark to pre-existing bind"
+        );
+        assert!(device3.is_down(), "failed up() must roll back to Down");
+
+        // Verify mark_fn receives the Down-configured fwmark cleanly without
+        // recreating the bind when the port was unchanged.
+        let (bind4, port4) = UdpBind::open(0).unwrap();
+        let mut device4 = Device::new(None, Some(bind4), Logger::new());
+        let bind4_ref = Arc::clone(device4.bind.as_ref().unwrap());
+        device4.ipc_set_fwmark(0x77).unwrap();
+        let mut seen_mark = None;
+        device4
+            .open_bind_with_mark_fn(|_bind, mark| {
+                seen_mark = Some(mark);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(seen_mark, Some(0x77));
+        assert_eq!(device4.bind_fwmark, 0x77);
+        assert_eq!(device4.ipc_listen_port(), port4);
+        assert!(
+            Arc::ptr_eq(device4.bind.as_ref().unwrap(), &bind4_ref),
+            "unchanged port keeps existing bind while applying Down-configured fwmark"
+        );
+    }
+
+    #[test]
+    fn open_bind_restores_ephemeral_listen_port_on_fwmark_failure() {
+        let (bind, _port) = UdpBind::open(0).unwrap();
+        let mut device = Device::new(None, Some(bind), Logger::new());
+        device.ipc_set_listen_port(0).unwrap();
+        device.ipc_set_fwmark(0x99).unwrap();
+
+        let err = device
+            .open_bind_with_mark_fn(|_bind, _mark| Err(io::Error::from_raw_os_error(libc::EPERM)))
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+        assert_eq!(
+            device.ipc_listen_port(),
+            0,
+            "failed apply_fwmark must not leak the temporary ephemeral port"
+        );
+        assert!(device.bind.is_none());
+        assert_eq!(device.bind_fwmark, 0);
+    }
+
+    #[test]
+    fn ipc_set_and_get_unmaps_ipv4_mapped_ipv6_endpoint() {
+        let mut device = Device::new(None, None, Logger::new());
+        let peer_hex = PublicKey::from_bytes([0x11; 32]).to_hex();
+        let body = format!("public_key={peer_hex}\nendpoint=[::ffff:192.0.2.1]:51820\n\n");
+        device.ipc_set(&body).unwrap();
+        let got = device.ipc_get().unwrap();
+        assert!(
+            got.contains("endpoint=192.0.2.1:51820\n"),
+            "ipc_get must render unmapped IPv4 endpoint, got:\n{got}"
+        );
+        assert!(
+            !got.contains("::ffff:"),
+            "ipc_get must not emit IPv4-mapped IPv6 address:\n{got}"
+        );
     }
 }

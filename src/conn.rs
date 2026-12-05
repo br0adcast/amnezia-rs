@@ -63,7 +63,10 @@ pub struct Endpoint {
 
 impl Endpoint {
     fn new(addr: SocketAddr) -> Endpoint {
-        Endpoint { addr, src: None }
+        Endpoint {
+            addr: unmap_socket_addr(addr),
+            src: None,
+        }
     }
 
     /// Parse `"ip:port"`, `"[v6]:port"`, `"[v6%scope]:port"`, or a bare
@@ -217,6 +220,19 @@ fn parse_numeric_socket_addr(s: &str) -> Option<SocketAddr> {
         index
     };
     Some(SocketAddr::V6(SocketAddrV6::new(ip, port, 0, scope_id)))
+}
+
+/// Normalize IPv4-mapped IPv6 addresses (`[::ffff:a.b.c.d]:port`) into plain
+/// IPv4 so they route through the IPv4 socket instead of failing with `EINVAL`
+/// on `IPV6_V6ONLY` and disabling IPv6 segmentation offload.
+fn unmap_socket_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::V4(SocketAddrV4::new(v4, v6.port())),
+            None => addr,
+        },
+        SocketAddr::V4(_) => addr,
+    }
 }
 
 /// Split `"[v6]:port"` / `"host:port"` into host and port.
@@ -473,7 +489,7 @@ impl RecvBatch {
         // SAFETY: the kernel wrote a valid sockaddr of `msg_namelen` bytes.
         let addr = unsafe { sockaddr_to_socket_addr(&self.addrs[index], msg.msg_hdr.msg_namelen) };
         Some(Endpoint {
-            addr: addr.ok()?,
+            addr: unmap_socket_addr(addr.ok()?),
             src: self.control(index).1,
         })
     }
@@ -801,6 +817,29 @@ impl UdpBind {
         group_starts: &[usize],
         ep: &mut Endpoint,
     ) -> io::Result<usize> {
+        self.send_grouped_inner(buffers, group_starts, ep, true)
+    }
+
+    /// Non-blocking counterpart of [`UdpBind::send_grouped`] for control-plane
+    /// sends: retries only on `EINTR` and returns `WouldBlock` immediately
+    /// without polling `POLLOUT`, so underlay congestion cannot stall UAPI,
+    /// timers, signals, or other peers.
+    pub fn send_grouped_nonblocking(
+        &self,
+        buffers: &[Vec<u8>],
+        group_starts: &[usize],
+        ep: &mut Endpoint,
+    ) -> io::Result<usize> {
+        self.send_grouped_inner(buffers, group_starts, ep, false)
+    }
+
+    fn send_grouped_inner(
+        &self,
+        buffers: &[Vec<u8>],
+        group_starts: &[usize],
+        ep: &mut Endpoint,
+        wait_on_wouldblock: bool,
+    ) -> io::Result<usize> {
         debug_assert!(
             group_starts.windows(2).all(|pair| pair[0] <= pair[1]),
             "group starts must ascend"
@@ -820,12 +859,32 @@ impl UdpBind {
         let (result, dropped) = send_with_fallbacks(
             offload,
             ep.src(),
-            |source| send_segmented(fd, &ss, len, buffers, group_starts, max_payload, source),
+            |index| buffers.get(index).is_some_and(|b| b.len() > max_payload),
+            |source| {
+                send_segmented(
+                    fd,
+                    &ss,
+                    len,
+                    buffers,
+                    group_starts,
+                    max_payload,
+                    source,
+                    wait_on_wouldblock,
+                )
+            },
             |from, source| {
                 // Every message carries the same source, so they share one block.
                 let mut ctrl = [0u64; CTRL_WORDS];
                 let ctrl_len = write_control(&mut ctrl, None, source);
-                send_plain(fd, &ss, len, &buffers[from..], &ctrl, ctrl_len)
+                send_plain(
+                    fd,
+                    &ss,
+                    len,
+                    &buffers[from..],
+                    &ctrl,
+                    ctrl_len,
+                    wait_on_wouldblock,
+                )
             },
         );
         if dropped {
@@ -921,6 +980,7 @@ type Sent = (usize, Option<io::Error>);
 fn send_with_fallbacks(
     offload: &AtomicBool,
     mut source: Option<Source>,
+    exceeds_max_payload: impl Fn(usize) -> bool,
     mut segmented: impl FnMut(Option<&Source>) -> Sent,
     mut plain: impl FnMut(usize, Option<&Source>) -> Sent,
 ) -> (io::Result<usize>, bool) {
@@ -943,11 +1003,13 @@ fn send_with_fallbacks(
         }
         match result {
             (done, None) => return (Ok(done), dropped),
-            (done, Some(err)) if disables_offload(&err) => {
+            (done, Some(err)) if disables_offload(&err) && !exceeds_max_payload(done) => {
                 // The device cannot segment (EIO) or a segment exceeds the
                 // path MTU (EINVAL, EMSGSIZE): from now on this socket sends
                 // one datagram per message, starting with the rest of this
-                // batch.
+                // batch. A datagram exceeding the family's absolute UDP
+                // payload limit (e.g. 65508-65527 B after V6->V4 roaming)
+                // cannot leave plain either and must not disable offload.
                 offload.store(false, Ordering::Relaxed);
                 sent = done;
             }
@@ -1000,15 +1062,19 @@ fn disables_offload(err: &io::Error) -> bool {
 /// Whether a send that carried a source failed because the kernel will not
 /// use that source: EINVAL (an IPv6 source that is not local, and an IPv4 one
 /// on older kernels; the errno wireguard-go's former Linux bind and the
-/// kernel's sticky-socket example retry on), ENETUNREACH (an IPv4 source that
-/// is not local, or an interface that is down, as Linux 6.8 reports them) and
-/// ENODEV (an interface that is gone). A send refused for another reason with
-/// one of these, such as an oversized segment on older kernels (EINVAL), goes
-/// again without its source, fails the same way and keeps it.
+/// kernel's sticky-socket example retry on), EADDRNOTAVAIL (a source address
+/// no longer assigned locally), ENETUNREACH (an IPv4 source that is not local,
+/// or an interface that is down, as Linux 6.8 reports them) and ENODEV (an
+/// interface that is gone). A send refused for another reason with one of
+/// these, such as an oversized segment on older kernels (EINVAL), goes again
+/// without its source, fails the same way and keeps it.
 fn refuses_source(err: &io::Error) -> bool {
     matches!(
         err.raw_os_error(),
-        Some(libc::EINVAL) | Some(libc::ENETUNREACH) | Some(libc::ENODEV)
+        Some(libc::EINVAL)
+            | Some(libc::EADDRNOTAVAIL)
+            | Some(libc::ENETUNREACH)
+            | Some(libc::ENODEV)
     )
 }
 
@@ -1058,13 +1124,14 @@ const SEND_WAIT_MS: libc::c_int = 100;
 const SEND_WAITS: usize = 10;
 
 /// Whether a failed `sendmmsg(2)` is worth another go: an interrupted call
-/// always, a full send buffer once there is room again (at most [`SEND_WAITS`]
-/// waits of [`SEND_WAIT_MS`] per batch). Go's runtime likewise parks a sender
-/// until its socket is writable, which holds the TUN reader back.
-fn retry_after(err: &io::Error, fd: RawFd, waits: &mut usize) -> bool {
+/// always; a full send buffer once there is room again (at most [`SEND_WAITS`]
+/// waits of [`SEND_WAIT_MS`] per batch) only when `wait_on_wouldblock` is true.
+/// Control-thread sends pass `false` so underlay congestion never stalls UAPI,
+/// timers, signals, or other peers.
+fn retry_after(err: &io::Error, fd: RawFd, waits: &mut usize, wait_on_wouldblock: bool) -> bool {
     match err.kind() {
         io::ErrorKind::Interrupted => true,
-        io::ErrorKind::WouldBlock if *waits < SEND_WAITS => {
+        io::ErrorKind::WouldBlock if wait_on_wouldblock && *waits < SEND_WAITS => {
             *waits += 1;
             let deadline =
                 std::time::Instant::now() + std::time::Duration::from_millis(SEND_WAIT_MS as u64);
@@ -1169,6 +1236,7 @@ fn plan_segmented(
 /// datagrams per `sendmmsg(2)`. Returns how many datagrams the kernel accepted
 /// and the error that stopped the send, if one did; a full send buffer is
 /// waited out first (see [`retry_after`]).
+#[allow(clippy::too_many_arguments)]
 fn send_segmented(
     fd: RawFd,
     ss: &libc::sockaddr_storage,
@@ -1177,6 +1245,7 @@ fn send_segmented(
     group_starts: &[usize],
     max_payload: usize,
     source: Option<&Source>,
+    wait_on_wouldblock: bool,
 ) -> (usize, Option<io::Error>) {
     let mut sent = 0usize;
     let mut waits = 0usize;
@@ -1239,7 +1308,7 @@ fn send_segmented(
         let n = unsafe { libc::sendmmsg(fd, msgs.as_mut_ptr(), messages as libc::c_uint, 0) };
         if n < 0 {
             let err = os_error();
-            if retry_after(&err, fd, &mut waits) {
+            if retry_after(&err, fd, &mut waits, wait_on_wouldblock) {
                 continue;
             }
             return (sent, Some(err));
@@ -1262,6 +1331,7 @@ fn send_plain(
     buffers: &[Vec<u8>],
     ctrl: &[u64],
     ctrl_len: usize,
+    wait_on_wouldblock: bool,
 ) -> (usize, Option<io::Error>) {
     let mut sent = 0usize;
     let mut waits = 0usize;
@@ -1295,7 +1365,7 @@ fn send_plain(
         let n = unsafe { libc::sendmmsg(fd, msgs.as_mut_ptr(), chunk as libc::c_uint, 0) };
         if n < 0 {
             let err = os_error();
-            if retry_after(&err, fd, &mut waits) {
+            if retry_after(&err, fd, &mut waits, wait_on_wouldblock) {
                 continue;
             }
             return (sent, Some(err));
@@ -1312,21 +1382,23 @@ fn send_plain(
 /// error). It is a parameter so the family-selection/retry logic is unit
 /// testable without needing to disable IPv6 on the host.
 ///
-/// Returns `(fd4, fd6, actual_port)`, with `-1` for an absent family. Only when
-/// both families fail is an error returned; it reports both causes. With
-/// `port == 0`, IPv4 picks the ephemeral port, IPv6 is bound to it, and a
-/// collision (`EADDRINUSE`) re-picks IPv4 up to 100 times before degrading to
-/// IPv4-only (Go's `bind_std.go:153-174` retry/à-la-carte behavior).
+/// Returns `(fd4, fd6, actual_port)`, with `-1` for an absent family.
+/// Single-stack degradation is permitted ONLY when a family is unavailable on
+/// the host (`EAFNOSUPPORT`, `EPROTONOSUPPORT`, or `EADDRNOTAVAIL`). Conflicts,
+/// permission errors, and fd exhaustion (`EADDRINUSE`, `EACCES`, `EMFILE`) are
+/// propagated after closing the other socket. With `port == 0`, IPv4 picks an
+/// ephemeral port, IPv6 binds the same port, and `EADDRINUSE` collisions retry
+/// with a fresh IPv4 port up to 100 times before returning the error.
 fn open_sockets<F>(port: u16, opener: &mut F) -> io::Result<(RawFd, RawFd, u16)>
 where
     F: FnMut(libc::c_int, u16) -> io::Result<RawFd>,
 {
     const MAX_TRIES: usize = 100;
 
-    // IPv4 first; if it is unavailable, try IPv6 alone.
+    // IPv4 first; only fall back to IPv6-only if IPv4 itself is unavailable.
     let mut fd4 = match opener(libc::AF_INET, port) {
         Ok(fd) => fd,
-        Err(e4) => {
+        Err(e4) if is_family_unavailable(&e4) => {
             return match opener(libc::AF_INET6, port) {
                 Ok(fd6) => match getsockname(fd6).map(|a| a.port()) {
                     Ok(actual) => Ok((-1, fd6, actual)),
@@ -1339,12 +1411,19 @@ where
                 Err(e6) => Err(both_families_failed(&e4, &e6)),
             };
         }
+        Err(e4) => return Err(e4),
     };
 
-    // A fixed port: one IPv6 attempt, degrade to IPv4-only on any failure.
+    // A fixed port: degrade to IPv4-only ONLY when IPv6 is unavailable.
     if port != 0 {
-        let fd6 = opener(libc::AF_INET6, port).unwrap_or(-1);
-        return Ok((fd4, fd6, port));
+        return match opener(libc::AF_INET6, port) {
+            Ok(fd6) => Ok((fd4, fd6, port)),
+            Err(e6) if is_family_unavailable(&e6) => Ok((fd4, -1, port)),
+            Err(e6) => {
+                close_fd(&mut fd4).ok();
+                Err(e6)
+            }
+        };
     }
 
     // port == 0: keep both families on the same actual port.
@@ -1360,6 +1439,7 @@ where
         };
         match opener(libc::AF_INET6, actual) {
             Ok(fd6) => return Ok((fd4, fd6, actual)),
+            Err(e6) if is_family_unavailable(&e6) => return Ok((fd4, -1, actual)),
             Err(e6) => {
                 if is_addr_in_use(&e6) && tries < MAX_TRIES {
                     tries += 1;
@@ -1373,11 +1453,20 @@ where
                         Err(e4) => return Err(both_families_failed(&e4, &e6)),
                     }
                 }
-                // Give up on IPv6 and keep the IPv4 bind.
-                return Ok((fd4, -1, actual));
+                close_fd(&mut fd4).ok();
+                return Err(e6);
             }
         }
     }
+}
+
+/// Whether `e` indicates that an address family is unavailable on this host
+/// rather than a bind conflict, permission error, or resource exhaustion.
+fn is_family_unavailable(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::EAFNOSUPPORT) | Some(libc::EPROTONOSUPPORT) | Some(libc::EADDRNOTAVAIL)
+    )
 }
 
 /// Whether `e` is `EADDRINUSE`.
@@ -1387,8 +1476,13 @@ fn is_addr_in_use(e: &io::Error) -> bool {
 
 /// Error returned when neither family could be opened, naming both causes.
 fn both_families_failed(e4: &io::Error, e6: &io::Error) -> io::Error {
+    let kind = if is_family_unavailable(e4) && !is_family_unavailable(e6) {
+        e6.kind()
+    } else {
+        e4.kind()
+    };
     io::Error::new(
-        e4.kind(),
+        kind,
         format!("could not open IPv4 ({e4}) or IPv6 ({e6}) UDP sockets"),
     )
 }
@@ -1946,7 +2040,7 @@ mod tests {
     }
 
     #[test]
-    fn open_sockets_degrades_to_v4_after_exhausting_retries() {
+    fn open_sockets_returns_error_after_exhausting_retries() {
         let mut opener = |family: libc::c_int, port: u16| -> io::Result<RawFd> {
             if family == libc::AF_INET6 {
                 Err(io::Error::from_raw_os_error(libc::EADDRINUSE))
@@ -1954,11 +2048,98 @@ mod tests {
                 create_udp_socket(family, port, false)
             }
         };
-        let (fd4, fd6, port) = open_sockets(0, &mut opener).unwrap();
-        assert!(fd4 >= 0);
-        assert_eq!(fd6, -1);
-        assert_ne!(port, 0);
-        close_raw(fd4);
+        let err = open_sockets(0, &mut opener).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EADDRINUSE));
+    }
+
+    #[test]
+    fn open_sockets_propagates_real_errors_and_only_degrades_on_unavailable_family() {
+        // Real errors on IPv6 for a fixed port must propagate (and close fd4).
+        for errno in [libc::EADDRINUSE, libc::EACCES, libc::EMFILE] {
+            let mut opener = |family: libc::c_int, port: u16| -> io::Result<RawFd> {
+                if family == libc::AF_INET6 {
+                    Err(io::Error::from_raw_os_error(errno))
+                } else {
+                    create_udp_socket(family, port, false)
+                }
+            };
+            // Bind a throwaway socket to discover a free fixed port.
+            let probe = create_udp_socket(libc::AF_INET, 0, false).unwrap();
+            let free_port = getsockname(probe).unwrap().port();
+            close_raw(probe);
+
+            let err = open_sockets(free_port, &mut opener).unwrap_err();
+            assert_eq!(
+                err.raw_os_error(),
+                Some(errno),
+                "fixed port v6 error {errno} must propagate"
+            );
+
+            // Non-EADDRINUSE real errors on port == 0 must also propagate immediately.
+            if errno != libc::EADDRINUSE {
+                let mut v6_calls = 0usize;
+                let mut opener0 = |family: libc::c_int, port: u16| -> io::Result<RawFd> {
+                    if family == libc::AF_INET6 {
+                        v6_calls += 1;
+                        Err(io::Error::from_raw_os_error(errno))
+                    } else {
+                        create_udp_socket(family, port, false)
+                    }
+                };
+                let err = open_sockets(0, &mut opener0).unwrap_err();
+                assert_eq!(err.raw_os_error(), Some(errno));
+                assert_eq!(v6_calls, 1, "non-EADDRINUSE must not retry");
+            }
+        }
+
+        // Real errors on IPv4 must propagate directly instead of degrading to IPv6-only.
+        for errno in [libc::EADDRINUSE, libc::EACCES, libc::EMFILE] {
+            let mut v6_called = false;
+            let mut opener = |family: libc::c_int, _port: u16| -> io::Result<RawFd> {
+                if family == libc::AF_INET {
+                    Err(io::Error::from_raw_os_error(errno))
+                } else {
+                    v6_called = true;
+                    create_udp_socket(family, 0, true)
+                }
+            };
+            let err = open_sockets(0, &mut opener).unwrap_err();
+            assert_eq!(
+                err.raw_os_error(),
+                Some(errno),
+                "v4 error {errno} must propagate"
+            );
+            assert!(!v6_called, "must not silently fall back to IPv6 on {errno}");
+        }
+
+        // Family-unavailable errors degrade cleanly to single-stack.
+        for errno in [
+            libc::EAFNOSUPPORT,
+            libc::EPROTONOSUPPORT,
+            libc::EADDRNOTAVAIL,
+        ] {
+            let mut opener_v6_unavail = |family: libc::c_int, port: u16| -> io::Result<RawFd> {
+                if family == libc::AF_INET6 {
+                    Err(io::Error::from_raw_os_error(errno))
+                } else {
+                    create_udp_socket(family, port, false)
+                }
+            };
+            let (fd4, fd6, port) = open_sockets(0, &mut opener_v6_unavail).unwrap();
+            assert!(fd4 >= 0 && fd6 == -1 && port != 0);
+            close_raw(fd4);
+
+            let mut opener_v4_unavail = |family: libc::c_int, port: u16| -> io::Result<RawFd> {
+                if family == libc::AF_INET {
+                    Err(io::Error::from_raw_os_error(errno))
+                } else {
+                    create_udp_socket(family, port, true)
+                }
+            };
+            let (fd4, fd6, port) = open_sockets(0, &mut opener_v4_unavail).unwrap();
+            assert!(fd4 == -1 && fd6 >= 0 && port != 0);
+            close_raw(fd6);
+        }
     }
 
     #[test]
@@ -2778,6 +2959,7 @@ mod tests {
         let (result, dropped) = send_with_fallbacks(
             &offload,
             Some(Source::new("10.0.0.2".parse().unwrap(), 3)),
+            |_| false,
             |source| {
                 calls.borrow_mut().push(("segmented", 0, source.is_some()));
                 answer(segmented.next())
@@ -2929,7 +3111,12 @@ mod tests {
     /// down) and ENODEV (an interface that is gone); not the others.
     #[test]
     fn which_errors_refuse_a_source() {
-        for errno in [libc::EINVAL, libc::ENETUNREACH, libc::ENODEV] {
+        for errno in [
+            libc::EINVAL,
+            libc::EADDRNOTAVAIL,
+            libc::ENETUNREACH,
+            libc::ENODEV,
+        ] {
             assert!(
                 refuses_source(&io::Error::from_raw_os_error(errno)),
                 "{errno}"
@@ -2948,6 +3135,142 @@ mod tests {
             );
         }
         assert!(!refuses_source(&io::Error::other("no errno")));
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_endpoints_unmap_to_ipv4_and_preserve_tx_offload6() {
+        let want: SocketAddr = "192.0.2.1:51820".parse().unwrap();
+        for raw in [
+            "[::ffff:192.0.2.1]:51820",
+            "[::ffff:c000:0201]:51820",
+            "::ffff:192.0.2.1:51820",
+        ] {
+            let parsed = Endpoint::parse(raw).unwrap();
+            assert_eq!(parsed.to_socket_addr(), want, "parse({raw:?})");
+            assert_eq!(parsed.family(), IpFamily::V4, "family({raw:?})");
+            assert_eq!(parsed.to_string(), "192.0.2.1:51820", "display({raw:?})");
+            assert_eq!(
+                parsed.dst_to_bytes(),
+                vec![192, 0, 2, 1, 0x6c, 0xca],
+                "dst_to_bytes({raw:?})"
+            );
+        }
+        let numeric = Endpoint::parse_numeric("[::ffff:192.0.2.1]:51820").unwrap();
+        assert_eq!(numeric.to_socket_addr(), want);
+        assert_eq!(numeric.family(), IpFamily::V4);
+
+        // Plain IPv6 addresses (including loopback ::1 and ::) must stay IPv6.
+        for raw in ["[::1]:51820", "[::]:51820", "[2001:db8::1]:51820"] {
+            let parsed = Endpoint::parse_numeric(raw).unwrap();
+            assert_eq!(parsed.family(), IpFamily::V6, "{raw:?} must stay IPv6");
+        }
+
+        // Sending to an IPv4-mapped loopback endpoint delivers via IPv4 and
+        // leaves tx_offload6 untouched.
+        let (a, _pa) = UdpBind::open(0).unwrap();
+        let (b, pb) = UdpBind::open(0).unwrap();
+        let offload6_before = a.tx_offload(IpFamily::V6);
+        let mut mapped = Endpoint::parse_numeric(&format!("[::ffff:127.0.0.1]:{pb}")).unwrap();
+        assert_eq!(mapped.family(), IpFamily::V4);
+        assert_eq!(
+            a.send_grouped(&[b"mapped-ok".to_vec()], &[], &mut mapped)
+                .unwrap(),
+            1
+        );
+        let mut buf = [0u8; 32];
+        let (n, _from) = recv_with_retry(&b, IpFamily::V4, &mut buf);
+        assert_eq!(&buf[..n], b"mapped-ok");
+        assert_eq!(
+            a.tx_offload(IpFamily::V6),
+            offload6_before,
+            "tx_offload6 must not be disabled"
+        );
+    }
+
+    #[test]
+    fn oversize_v4_datagram_from_v6_roaming_does_not_disable_tx_offload4() {
+        let offload = AtomicBool::new(true);
+        let (result, dropped) = send_with_fallbacks(
+            &offload,
+            None,
+            |index| index == 0,
+            |_| (0, Some(io::Error::from_raw_os_error(libc::EMSGSIZE))),
+            |_, _| panic!("plain fallback must not run for datagram > MAX_IPV4_PAYLOAD"),
+        );
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EMSGSIZE));
+        assert!(!dropped);
+        assert!(offload.load(Ordering::Relaxed), "offload must stay enabled");
+
+        // Real IPv4 socket with a 65510 B packet (valid for IPv6 <= 65527,
+        // oversized for IPv4 > 65507) must return EMSGSIZE without turning off
+        // tx_offload4.
+        let (a, _pa) = UdpBind::open(0).unwrap();
+        let (_b, pb) = UdpBind::open(0).unwrap();
+        let offload4_before = a.tx_offload(IpFamily::V4);
+        let mut to_b = ep(&format!("127.0.0.1:{pb}"));
+        let oversized = vec![vec![0xab; MAX_IPV4_PAYLOAD + 3]];
+        let err = a.send_grouped(&oversized, &[], &mut to_b).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EMSGSIZE));
+        assert_eq!(
+            a.tx_offload(IpFamily::V4),
+            offload4_before,
+            "tx_offload4 must stay intact after V6->V4 oversized packet"
+        );
+    }
+
+    #[test]
+    fn nonblocking_retry_after_never_polls_on_would_block() {
+        // Fill a non-blocking pipe so POLLOUT is unset (blocking poll would
+        // wait the full SEND_WAIT_MS = 100 ms).
+        let mut fds = [-1 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-int array for `pipe2`.
+        assert_eq!(
+            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) },
+            0
+        );
+        let chunk = [0u8; 4096];
+        loop {
+            // SAFETY: `fds[1]` is an open non-blocking write end; `chunk` is valid.
+            let n = unsafe { libc::write(fds[1], chunk.as_ptr().cast(), chunk.len()) };
+            if n < 0 {
+                assert_eq!(os_error().kind(), io::ErrorKind::WouldBlock);
+                break;
+            }
+        }
+
+        let would_block = io::Error::new(io::ErrorKind::WouldBlock, "full");
+        let mut waits = 0usize;
+        let start = std::time::Instant::now();
+        assert!(
+            !retry_after(&would_block, fds[1], &mut waits, false),
+            "non-blocking control sends must not retry on WouldBlock"
+        );
+        assert_eq!(waits, 0);
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(25),
+            "non-blocking retry_after must return immediately without poll(POLLOUT)"
+        );
+
+        // EINTR is still retried in non-blocking mode.
+        let eintr = io::Error::from(io::ErrorKind::Interrupted);
+        assert!(retry_after(&eintr, fds[1], &mut waits, false));
+        assert_eq!(waits, 0);
+
+        close_raw(fds[0]);
+        close_raw(fds[1]);
+
+        // Smoke-test send_grouped_nonblocking delivery on loopback.
+        let (a, _pa) = UdpBind::open(0).unwrap();
+        let (b, pb) = UdpBind::open(0).unwrap();
+        let mut to_b = ep(&format!("127.0.0.1:{pb}"));
+        assert_eq!(
+            a.send_grouped_nonblocking(&[b"ctrl-nb".to_vec()], &[], &mut to_b)
+                .unwrap(),
+            1
+        );
+        let mut buf = [0u8; 32];
+        let (n, _) = recv_with_retry(&b, IpFamily::V4, &mut buf);
+        assert_eq!(&buf[..n], b"ctrl-nb");
     }
 
     #[test]
