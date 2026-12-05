@@ -405,5 +405,38 @@ check_lacks "expanded default removed by -::/0: no v6 default flush" "-6 route d
 check_lacks "expanded default removed by -::/0: no v6 route" "::/0" "$FLOW_DIR/routes.expanded_v6def_removed"
 check_lacks "expanded default removed by -::/0: no raw expanded v6 route" "0:0:0:0:0:0:0:0/0" "$FLOW_DIR/routes.expanded_v6def_removed"
 
+# Issue #42: Non-canonical CIDR prefix lengths (signed `+0`/`+64`, leading
+# zeros `00`/`08`, hex `0x0`, or malformed strings) must fail closed before
+# starting the daemon or installing any routes, never passing through raw.
+before_bad_cidr=$(grep -c '' "$FLOW_DIR/daemon")
+for bad_case in \
+    "signed_v6_default|::/+0|4" \
+    "signed_v6_add_remove|2001:db8::/+64|4" \
+    "signed_v6_remove|-2001:db8::/+64|4" \
+    "leading_zero_v6|::/00|4" \
+    "hex_v6|::/0x0|4" \
+    "leading_zero_v4|192.0.2.0/08|4"
+do
+    cname=${bad_case%%|*}
+    rest=${bad_case#*|}
+    bad_val=${rest%%|*}
+    bad_line=${rest##*|}
+    if [ "$cname" = "signed_v6_add_remove" ]; then
+        printf 'private_key=x\npublic_key=y\nendpoint=198.51.100.7:51820\nallowed_ip=%s\nallowed_ip=-2001:db8::/64\n' "$bad_val" \
+            > "$FLOW_DIR/bad_${cname}.conf"
+    else
+        printf 'private_key=x\npublic_key=y\nendpoint=198.51.100.7:51820\nallowed_ip=%s\n' "$bad_val" \
+            > "$FLOW_DIR/bad_${cname}.conf"
+    fi
+    : > "$FLOW_DIR/routes.bad_${cname}"
+    start "bad_${cname}" AWG_CONF="$FLOW_DIR/bad_${cname}.conf" AWG_ADDR="10.8.1.2/32 fd00::2/128" FLOW_ROUTES="$FLOW_DIR/routes.bad_${cname}"
+    check_has "bad CIDR ($cname): FATAL" "FATAL:" "$FLOW_DIR/bad_${cname}"
+    check_has "bad CIDR ($cname): line number" "line $bad_line" "$FLOW_DIR/bad_${cname}"
+    check_has "bad CIDR ($cname): exit code" "rc=1" "$FLOW_DIR/bad_${cname}"
+    check_lacks "bad CIDR ($cname): value not logged" "$bad_val" "$FLOW_DIR/bad_${cname}"
+    check "bad CIDR ($cname): no routes installed" 0 "$(grep -c 'route replace' "$FLOW_DIR/routes.bad_${cname}" || true)"
+done
+check "bad CIDR inputs did not start daemon" "$before_bad_cidr" "$(grep -c '' "$FLOW_DIR/daemon")"
+
 rm -rf "$FLOW_DIR"
 exit "$failed"

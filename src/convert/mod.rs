@@ -293,11 +293,7 @@ fn cidr(text: &str) -> Result<String, ConvertError> {
     let address: IpAddr = address.parse().map_err(|_| invalid())?;
     let full = if address.is_ipv4() { 32 } else { 128 };
     let prefix = match prefix {
-        Some(prefix) => prefix
-            .parse::<u8>()
-            .ok()
-            .filter(|prefix| *prefix <= full)
-            .ok_or_else(invalid)?,
+        Some(prefix) => crate::ipc::parse_prefix_len(prefix, full).ok_or_else(invalid)?,
         None => full,
     };
     Ok(format!("{address}/{prefix}"))
@@ -1382,6 +1378,34 @@ allowed_ip=::/0\n"
             convert(&conf, true).unwrap().addresses,
             ["10.8.1.2/32", "fd00::2/128", "10.9.0.1/24"]
         );
+    }
+
+    #[test]
+    fn convert_rejects_signed_and_leading_zero_cidr_prefix_lengths() {
+        for bad_allowed in [
+            "::/+0",
+            "2001:db8::/+64",
+            "0.0.0.0/+0",
+            "::/00",
+            "10.0.0.0/08",
+        ] {
+            let conf = import_fixture("profile.conf").replace(
+                "AllowedIPs = 0.0.0.0/0, ::/0",
+                &format!("AllowedIPs = 0.0.0.0/0, {bad_allowed}"),
+            );
+            assert!(
+                convert(&conf, true).is_err(),
+                "expected convert to reject AllowedIPs {bad_allowed:?}"
+            );
+        }
+        for bad_addr in ["10.8.1.2/+32", "10.8.1.2/08", "fd00::2/+128", "fd00::2/064"] {
+            let conf = import_fixture("profile.conf")
+                .replace("Address = 10.8.1.2/32", &format!("Address = {bad_addr}"));
+            assert!(
+                convert(&conf, true).is_err(),
+                "expected convert to reject Address {bad_addr:?}"
+            );
+        }
     }
 
     #[test]
