@@ -262,6 +262,7 @@ impl Tun {
             // segmented packet, while writes may still ask it to segment.
             let _ = set_offload(fd);
         }
+        set_cloexec(fd)?;
         set_nonblocking(fd)?;
         if mtu > 0 {
             set_mtu(&name, mtu)?;
@@ -541,6 +542,27 @@ fn set_vnet_hdr_size(fd: RawFd, size: usize) -> io::Result<()> {
         return Err(io::Error::new(
             err.kind(),
             format!("ioctl(TUNSETVNETHDRSZ {size}): {err}"),
+        ));
+    }
+    Ok(())
+}
+
+fn set_cloexec(fd: RawFd) -> io::Result<()> {
+    // SAFETY: F_GETFD takes no argument.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        let err = io::Error::last_os_error();
+        return Err(io::Error::new(err.kind(), format!("fcntl(F_GETFD): {err}")));
+    }
+    if flags & libc::FD_CLOEXEC != 0 {
+        return Ok(());
+    }
+    // SAFETY: F_SETFD takes the int flags argument.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        let err = io::Error::last_os_error();
+        return Err(io::Error::new(
+            err.kind(),
+            format!("fcntl(F_SETFD, FD_CLOEXEC): {err}"),
         ));
     }
     Ok(())
@@ -1204,6 +1226,26 @@ mod tests {
         assert_eq!(writer.write(b"raw-thru-vnet").unwrap(), 13);
         let n = reader.read(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"raw-thru-vnet");
+    }
+
+    #[test]
+    fn set_cloexec_marks_inherited_fd_close_on_exec() {
+        let mut fds = [-1 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe2`.
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), 0) }, 0);
+        // SAFETY: both fds are open and closed before returning.
+        unsafe {
+            assert_eq!(libc::fcntl(fds[0], libc::F_GETFD) & libc::FD_CLOEXEC, 0);
+            set_cloexec(fds[0]).unwrap();
+            assert_ne!(libc::fcntl(fds[0], libc::F_GETFD) & libc::FD_CLOEXEC, 0);
+            // Calling a second time is an idempotent no-op.
+            set_cloexec(fds[0]).unwrap();
+            assert_ne!(libc::fcntl(fds[0], libc::F_GETFD) & libc::FD_CLOEXEC, 0);
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        assert!(set_cloexec(-1).is_err());
+        assert!(Tun::from_fd(-1, 0).is_err());
     }
 }
 

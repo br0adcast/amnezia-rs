@@ -99,7 +99,7 @@ impl Device {
     /// loop is running. Called from [`Device::up`] and [`Device::run`]. With
     /// data threads the TUN and the sockets are theirs: the threads are started
     /// instead, and this loop keeps only the control descriptors.
-    pub(super) fn register_device_fds(&mut self) {
+    pub(crate) fn register_device_fds(&mut self) {
         if self.poll_fd < 0 {
             return;
         }
@@ -124,7 +124,7 @@ impl Device {
         // are re-registered here because `up` may follow `bind_uapi`.
         if let Some(listener) = self.uapi_listener.as_ref() {
             epoll_add_ignore(self.poll_fd, listener.fd());
-            if self.uapi_accept_paused {
+            if self.uapi_accept_retry_at.is_some() {
                 epoll_mod_ignore(self.poll_fd, listener.fd(), 0);
             }
             if let Some(watch_fd) = listener.watch_fd() {
@@ -207,6 +207,8 @@ impl Device {
             let now = Instant::now();
             self.fire_due_timers(now);
             self.gc_ratelimiter_if_due(now);
+            self.reap_idle_uapi_clients(now);
+            self.resume_uapi_accept_if_due(now);
             if self.is_closed() {
                 break;
             }
@@ -214,13 +216,14 @@ impl Device {
             // before this thread goes to sleep.
             self.publish_snapshot();
 
-            let next_deadline = match (
+            let next_deadline = [
                 self.next_timer_deadline(),
                 self.next_ratelimiter_gc_deadline(),
-            ) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+                self.next_uapi_deadline(),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             let more_work = more_events || !self.uapi_pending.is_empty();
             let timeout = compute_wait_timeout_ms(Instant::now(), next_deadline, more_work);
 

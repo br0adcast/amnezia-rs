@@ -22,12 +22,13 @@
 use std::ffi::CString;
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 use crate::awg::ObfChain;
 use crate::conn::Endpoint;
@@ -108,6 +109,18 @@ const MAX_UAPI_ACCEPTS_PER_LOOP: usize = 128;
 /// as the client sends and leaves with the request, so memory stays
 /// proportional to the request; the cap only stops a runaway client.
 pub(crate) const MAX_UAPI_REQUEST: usize = 64 << 20;
+
+/// Aggregate buffered input+output bytes permitted across all connected UAPI
+/// clients at once, bounding worst-case memory even at [`MAX_UAPI_CLIENTS`].
+pub(crate) const MAX_UAPI_TOTAL_BYTES: usize = 128 << 20;
+
+/// Maximum idle duration (no bytes read or written) before a UAPI client is
+/// closed and reaped.
+pub(crate) const UAPI_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Backoff before re-arming `EPOLLIN` on the UAPI listener after
+/// `EMFILE`/`ENFILE` when no active client closes sooner.
+const UAPI_ACCEPT_RETRY_BACKOFF: Duration = Duration::from_millis(250);
 
 /// A UAPI protocol error, carrying the Go error code (a **negative** `errno`,
 /// exactly as printed on the wire by `uapi.go:783`).
@@ -387,7 +400,8 @@ impl Device {
         let mut device_config = true;
         let mut current: Option<StagedPeer> = None;
 
-        for line in text.split('\n') {
+        for (line_idx, line) in text.split('\n').enumerate() {
+            let line_no = line_idx + 1;
             if line.is_empty() {
                 // Blank line terminates the operation (`uapi.go:252-260`).
                 if let Some(peer) = current.take() {
@@ -396,9 +410,9 @@ impl Device {
                 return stage.commit(self);
             }
 
-            let (key, value) = line
-                .split_once('=')
-                .ok_or_else(|| IpcError::protocol(format!("failed to parse line {line:?}")))?;
+            let (key, value) = line.split_once('=').ok_or_else(|| {
+                IpcError::protocol(format!("failed to parse line {line_no}: missing '='"))
+            })?;
 
             if key == "public_key" {
                 device_config = false;
@@ -418,12 +432,12 @@ impl Device {
             }
 
             if device_config {
-                stage_device_line(&mut stage, key, value)?;
+                stage_device_line(&mut stage, key, value, line_no)?;
             } else {
                 let peer = current
                     .as_mut()
                     .ok_or_else(|| IpcError::protocol("peer key before public_key".to_string()))?;
-                stage_peer_line(peer, key, value)?;
+                stage_peer_line(peer, key, value, line_no)?;
             }
         }
 
@@ -667,11 +681,14 @@ impl Stage {
         params
             .validate()
             .map_err(|err| IpcError::invalid(format!("failed to merge with device: {err}")))?;
+        self.validate_peer_capacity(device)?;
 
         // 2. Bind-side effects first as one atomic operation: these are the
         //    only fallible commits, so a failure leaves the live bind, port,
-        //    fwmark, and remaining state untouched. Go logs each requested
-        //    update before trying it (`uapi.go:323`, `:339`).
+        //    fwmark, and remaining state untouched. Re-registering device fds /
+        //    restarting data threads is deferred until keys, params, and peers
+        //    are committed and published. Go logs each requested update before
+        //    trying it (`uapi.go:323`, `:339`).
         let logger = device.logger();
         if self.listen_port.is_some() {
             logger.verbosef(format_args!("UAPI: Updating listen port"));
@@ -679,14 +696,16 @@ impl Stage {
         if self.fwmark.is_some() {
             logger.verbosef(format_args!("UAPI: Updating fwmark"));
         }
-        if self.listen_port.is_some() || self.fwmark.is_some() {
+        let rebound = if self.listen_port.is_some() || self.fwmark.is_some() {
             device
-                .ipc_update_bind(self.listen_port, self.fwmark)
+                .ipc_update_bind_deferred(self.listen_port, self.fwmark)
                 .map_err(|(field, err)| match field {
                     "fwmark" => IpcError::port_in_use(format!("failed to update fwmark: {err}")),
                     _ => IpcError::port_in_use(format!("failed to set listen_port: {err}")),
-                })?;
-        }
+                })?
+        } else {
+            false
+        };
 
         // 3. Replace peers, then commit keys and the AWG params.
         if self.replace_peers {
@@ -705,19 +724,74 @@ impl Stage {
         //    the staged header and padding fields as the request ends, just
         //    before it starts the last block's peer (`uapi.go:252-258`).
         let count = self.peers.len();
+        let mut peer_result = Ok(());
         for (index, peer) in self.peers.drain(..).enumerate() {
-            let start = apply_peer(device, peer)?;
-            if index + 1 == count {
-                log_merge(logger);
-            }
-            if let Some(key) = start {
-                device.start_peer(&key);
+            match apply_peer(device, peer) {
+                Ok(start) => {
+                    if index + 1 == count {
+                        log_merge(logger);
+                    }
+                    if let Some(key) = start {
+                        device.start_peer(&key);
+                    }
+                }
+                Err(err) => {
+                    peer_result = Err(err);
+                    break;
+                }
             }
         }
-        if count == 0 {
+        if peer_result.is_ok() && count == 0 {
             log_merge(logger);
         }
         device.publish_snapshot();
+        if rebound {
+            device.register_device_fds();
+        }
+        peer_result
+    }
+
+    /// Pre-validates device lifecycle state and peak peer count across all
+    /// staged peer blocks before mutating sockets, keys, params, or peers.
+    fn validate_peer_capacity(&self, device: &Device) -> Result<(), IpcError> {
+        if device.is_closed() {
+            return Err(IpcError::invalid(format!(
+                "failed to apply UAPI config: {}",
+                crate::device::device::DeviceError::Closed
+            )));
+        }
+        if self.peers.is_empty() {
+            return Ok(());
+        }
+        let mut sim: std::collections::HashSet<PublicKey> = if self.replace_peers {
+            std::collections::HashSet::new()
+        } else {
+            device.ipc_peers().map(|(key, _)| *key).collect()
+        };
+        if let Some(private_key) = self.private_key {
+            if private_key != device.ipc_private_key() {
+                sim.remove(&private_key.public_key());
+            }
+        }
+        let limit = device.max_peers();
+        for peer in &self.peers {
+            if peer.dummy || (peer.update_only && !peer.exists) {
+                continue;
+            }
+            if peer.removed {
+                sim.remove(&peer.public_key);
+                continue;
+            }
+            if !sim.contains(&peer.public_key) {
+                if sim.len() >= limit {
+                    return Err(IpcError::invalid(format!(
+                        "failed to create new peer: {}",
+                        crate::device::device::DeviceError::TooManyPeers
+                    )));
+                }
+                sim.insert(peer.public_key);
+            }
+        }
         Ok(())
     }
 }
@@ -821,7 +895,12 @@ fn apply_peer(device: &mut Device, peer: StagedPeer) -> Result<Option<PublicKey>
 
 /// `handleDeviceLine` (`uapi.go:305-551`), validation only. A key that Go logs
 /// as it applies it leaves Go's line in `stage.notes`.
-fn stage_device_line(stage: &mut Stage, key: &str, value: &str) -> Result<(), IpcError> {
+fn stage_device_line(
+    stage: &mut Stage,
+    key: &str,
+    value: &str,
+    line_no: usize,
+) -> Result<(), IpcError> {
     match key {
         "private_key" => {
             let key = PrivateKey::from_maybe_zero_hex(value)
@@ -831,51 +910,46 @@ fn stage_device_line(stage: &mut Stage, key: &str, value: &str) -> Result<(), Ip
         }
         "listen_port" => {
             stage.listen_port = Some(parse_u16(value).ok_or_else(|| {
-                IpcError::invalid(format!("failed to parse listen_port: {value}"))
+                IpcError::invalid(format!("failed to parse listen_port on line {line_no}"))
             })?);
         }
         "fwmark" => {
-            stage.fwmark = Some(
-                parse_u32(value)
-                    .ok_or_else(|| IpcError::invalid(format!("invalid fwmark: {value}")))?,
-            );
+            stage.fwmark =
+                Some(parse_u32(value).ok_or_else(|| {
+                    IpcError::invalid(format!("invalid fwmark on line {line_no}"))
+                })?);
         }
         "replace_peers" => {
             if value != "true" {
                 return Err(IpcError::invalid(format!(
-                    "failed to set replace_peers, invalid value: {value}"
+                    "failed to set replace_peers, invalid value on line {line_no}"
                 )));
             }
             stage.replace_peers = true;
         }
         "jc" => {
-            stage.jc = Some(
-                parse_u32(value)
-                    .ok_or_else(|| IpcError::invalid(format!("failed to parse jc: {value}")))?,
-            );
+            stage.jc = Some(parse_u32(value).ok_or_else(|| {
+                IpcError::invalid(format!("failed to parse jc on line {line_no}"))
+            })?);
             stage.note("UAPI: Updating junk count");
         }
         "jmin" => {
-            stage.jmin = Some(
-                parse_u32(value)
-                    .ok_or_else(|| IpcError::invalid(format!("failed to parse jmin: {value}")))?,
-            );
+            stage.jmin = Some(parse_u32(value).ok_or_else(|| {
+                IpcError::invalid(format!("failed to parse jmin on line {line_no}"))
+            })?);
             stage.note("UAPI: Updating junk min");
         }
         "jmax" => {
-            stage.jmax = Some(
-                parse_u32(value)
-                    .ok_or_else(|| IpcError::invalid(format!("failed to parse jmax: {value}")))?,
-            );
+            stage.jmax = Some(parse_u32(value).ok_or_else(|| {
+                IpcError::invalid(format!("failed to parse jmax on line {line_no}"))
+            })?);
             stage.note("UAPI: Updating junk max");
         }
         "s1" | "s2" | "s3" | "s4" => {
             let index = (key.as_bytes()[1] - b'1') as usize;
-            stage.s[index] = Some(
-                parse_u16(value)
-                    .ok_or_else(|| IpcError::invalid(format!("failed to parse {key}: {value}")))?
-                    as u32,
-            );
+            stage.s[index] = Some(parse_u16(value).ok_or_else(|| {
+                IpcError::invalid(format!("failed to parse {key} on line {line_no}"))
+            })? as u32);
         }
         "h1" | "h2" | "h3" | "h4" => {
             let index = (key.as_bytes()[1] - b'1') as usize;
@@ -891,9 +965,9 @@ fn stage_device_line(stage: &mut Stage, key: &str, value: &str) -> Result<(), Ip
             // T2.3: validate by building the real chain (Go `newObfChain`).
             // Only the original spec string is stored (`obfChain.Spec`) so
             // `get` round-trips byte-for-byte; no randomness is drawn.
-            let chain = ObfChain::parse(value).map_err(|err| {
+            let chain = ObfChain::parse(value).map_err(|_| {
                 IpcError::invalid(format!(
-                    "failed to parse {}: {err}",
+                    "failed to parse {} on line {line_no}",
                     key.to_ascii_uppercase()
                 ))
             })?;
@@ -943,18 +1017,20 @@ fn stage_device_line(stage: &mut Stage, key: &str, value: &str) -> Result<(), Ip
         }
         "random_trailers" => {
             stage.random_trailers = Some(parse_bool(value).ok_or_else(|| {
-                IpcError::invalid(format!("failed to parse random trailers: {value}"))
+                IpcError::invalid(format!("failed to parse random trailers on line {line_no}"))
             })?);
             stage.note("UAPI: Updating random trailers");
         }
         "disable_cookies" => {
             stage.disable_cookies = Some(parse_bool(value).ok_or_else(|| {
-                IpcError::invalid(format!("failed to parse disable cookies: {value}"))
+                IpcError::invalid(format!("failed to parse disable cookies on line {line_no}"))
             })?);
             stage.note("UAPI: Updating disable cookies");
         }
         _ => {
-            return Err(IpcError::invalid(format!("invalid UAPI device key: {key}")));
+            return Err(IpcError::invalid(format!(
+                "invalid UAPI device key on line {line_no}"
+            )));
         }
     }
     Ok(())
@@ -962,12 +1038,17 @@ fn stage_device_line(stage: &mut Stage, key: &str, value: &str) -> Result<(), Ip
 
 /// `handlePeerLine` (`uapi.go:610-722`), validation only. Each line Go logs
 /// leaves Go's line in the block's notes.
-fn stage_peer_line(peer: &mut StagedPeer, key: &str, value: &str) -> Result<(), IpcError> {
+fn stage_peer_line(
+    peer: &mut StagedPeer,
+    key: &str,
+    value: &str,
+    line_no: usize,
+) -> Result<(), IpcError> {
     match key {
         "update_only" => {
             if value != "true" {
                 return Err(IpcError::invalid(format!(
-                    "failed to set update only, invalid value: {value}"
+                    "failed to set update only, invalid value on line {line_no}"
                 )));
             }
             peer.update_only = true;
@@ -975,7 +1056,7 @@ fn stage_peer_line(peer: &mut StagedPeer, key: &str, value: &str) -> Result<(), 
         "remove" => {
             if value != "true" {
                 return Err(IpcError::invalid(format!(
-                    "failed to set remove, invalid value: {value}"
+                    "failed to set remove, invalid value on line {line_no}"
                 )));
             }
             // Go logs and removes only a peer it has not dropped already.
@@ -993,12 +1074,12 @@ fn stage_peer_line(peer: &mut StagedPeer, key: &str, value: &str) -> Result<(), 
             peer.note("UAPI: Updating preshared key");
         }
         "endpoint" => {
-            // Match `netip.ParseAddrPort`: numeric `ip:port` only (no DNS).
-            let addr: SocketAddr = value.parse().map_err(|_| {
-                IpcError::invalid(format!("failed to set endpoint {value}: invalid address"))
-            })?;
-            let endpoint = Endpoint::parse(&addr.to_string()).map_err(|err| {
-                IpcError::invalid(format!("failed to set endpoint {value}: {err}"))
+            // Match `netip.ParseAddrPort`: numeric `ip:port` (including
+            // bracketed scoped IPv6 `[fe80::1%3]:port`), no DNS.
+            let endpoint = Endpoint::parse_numeric(value).map_err(|_| {
+                IpcError::invalid(format!(
+                    "failed to set endpoint on line {line_no}: invalid address"
+                ))
             })?;
             peer.endpoint = Some(endpoint);
             peer.note("UAPI: Updating endpoint");
@@ -1014,7 +1095,7 @@ fn stage_peer_line(peer: &mut StagedPeer, key: &str, value: &str) -> Result<(), 
         "replace_allowed_ips" => {
             if value != "true" {
                 return Err(IpcError::invalid(format!(
-                    "failed to replace allowedips, invalid value: {value}"
+                    "failed to replace allowedips, invalid value on line {line_no}"
                 )));
             }
             peer.allowed_ops.push(AllowedIpOp::Replace);
@@ -1025,8 +1106,9 @@ fn stage_peer_line(peer: &mut StagedPeer, key: &str, value: &str) -> Result<(), 
                 Some(rest) => (false, rest),
                 None => (true, value),
             };
-            let prefix = parse_prefix(prefix)
-                .map_err(|()| IpcError::invalid(format!("failed to set allowed ip: {prefix}")))?;
+            let prefix = parse_prefix(prefix).map_err(|()| {
+                IpcError::invalid(format!("failed to set allowed ip on line {line_no}"))
+            })?;
             if add {
                 peer.allowed_ops.push(AllowedIpOp::Add(prefix));
                 peer.note("UAPI: Adding allowedip");
@@ -1038,12 +1120,14 @@ fn stage_peer_line(peer: &mut StagedPeer, key: &str, value: &str) -> Result<(), 
         "protocol_version" => {
             if value != "1" {
                 return Err(IpcError::invalid(format!(
-                    "invalid protocol version: {value}"
+                    "invalid protocol version on line {line_no}"
                 )));
             }
         }
         _ => {
-            return Err(IpcError::invalid(format!("invalid UAPI peer key: {key}")));
+            return Err(IpcError::invalid(format!(
+                "invalid UAPI peer key on line {line_no}"
+            )));
         }
     }
     Ok(())
@@ -1111,6 +1195,10 @@ fn format_prefix(prefix: IpPrefix) -> String {
 pub struct UapiListener {
     fd: RawFd,
     path: PathBuf,
+    /// `(st_dev, st_ino)` of our bound socket file (`lstat`), verified before
+    /// unlinking in `Drop` even when [`UapiListener::watch_socket`] was not
+    /// installed or failed.
+    file: Option<(u64, u64)>,
     /// Clients served at once ([`uapi_client_limit`] when created).
     max_clients: usize,
     /// The watch on the socket file, once [`UapiListener::watch_socket`] has
@@ -1119,11 +1207,9 @@ pub struct UapiListener {
 }
 
 /// An inotify watch on the socket file (`UAPIListen`,
-/// `ipc/uapi_linux.go:75-113`), and the identity of the file it was set on.
+/// `ipc/uapi_linux.go:75-113`).
 struct SocketWatch {
     fd: RawFd,
-    /// `(st_dev, st_ino)` of the socket file.
-    file: (u64, u64),
 }
 
 /// Clients to serve at once under the open-file limit `soft_limit`: up to
@@ -1168,6 +1254,19 @@ fn file_identity(path: &Path) -> io::Result<(u64, u64)> {
     Ok((metadata.dev(), metadata.ino()))
 }
 
+/// `(st_dev, st_ino)` of `path` (`lstat`), verifying it is a UNIX socket (not
+/// a regular file, symlink, FIFO, or directory).
+fn socket_identity(path: &Path) -> io::Result<(u64, u64)> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a unix socket",
+        ));
+    }
+    Ok((metadata.dev(), metadata.ino()))
+}
+
 /// Reads and discards everything pending on the non-blocking `fd`.
 fn drain_fd(fd: RawFd) {
     let mut buffer = [0u8; 4096];
@@ -1184,18 +1283,27 @@ impl UapiListener {
     /// Wraps an already-listening UAPI socket fd (T1.14 `WG_UAPI_FD`, fd 4 after
     /// re-exec), analogous to Go's `UAPIListen(name, file)` wrapping
     /// `net.FileListener`. No `bind`/`listen` is performed, but the fd is set
-    /// non-blocking exactly like `net.FileListener`/`syscall.SetNonblock`; the
-    /// run loop's `accept_uapi_clients` depends on `EAGAIN` to stop draining.
-    /// The path is remembered so `Drop` unlinks it, matching
-    /// `SetUnlinkOnClose(true)`.
+    /// close-on-exec and non-blocking; the run loop's `accept_uapi_clients`
+    /// depends on `EAGAIN` to stop draining. The path and socket identity
+    /// `(st_dev, st_ino)` are remembered so `Drop` unlinks it only while it
+    /// still names our socket.
     pub fn from_fd(fd: RawFd, path: PathBuf) -> io::Result<UapiListener> {
+        if fd < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("from_fd: negative file descriptor {fd}"),
+            ));
+        }
+        set_cloexec(fd)?;
         set_nonblocking(fd)?;
-        Ok(UapiListener::new(fd, path))
+        let file = socket_identity(&path).ok();
+        Ok(UapiListener::new(fd, path, file))
     }
 
     /// Binds `<dir>/<iface>.sock`, creating `dir` with mode 0755 and the socket
     /// with mode 0700 (via `umask 077`), cleaning up a stale socket on
-    /// `EADDRINUSE` exactly like `uapi_unix.go`.
+    /// `EADDRINUSE` only when the existing entry is a UNIX socket that refuses
+    /// connection (`ECONNREFUSED`).
     pub fn bind(iface: &str, dir: &Path) -> io::Result<UapiListener> {
         if iface.is_empty() || iface.contains('/') || iface.contains('\0') {
             return Err(io::Error::new(
@@ -1236,22 +1344,49 @@ impl UapiListener {
         let mut result = bind_unix(fd, &addr).and_then(|()| listen_unix(fd));
         if let Err(err) = result.as_ref() {
             if err.raw_os_error() == Some(libc::EADDRINUSE) {
-                // A live listener answers `connect`; otherwise the path is stale.
-                if probe_unix(&path).is_ok() {
-                    result = Err(io::Error::new(
-                        io::ErrorKind::AddrInUse,
-                        "unix socket in use",
-                    ));
-                } else {
-                    let _ = std::fs::remove_file(&path);
-                    result = bind_unix(fd, &addr).and_then(|()| listen_unix(fd));
+                match std::fs::symlink_metadata(&path) {
+                    Ok(meta) if !meta.file_type().is_socket() => {
+                        result = Err(io::Error::new(
+                            io::ErrorKind::AddrInUse,
+                            "existing path is not a unix socket",
+                        ));
+                    }
+                    Ok(_) => match probe_unix(&path) {
+                        Ok(()) => {
+                            result = Err(io::Error::new(
+                                io::ErrorKind::AddrInUse,
+                                "unix socket in use",
+                            ));
+                        }
+                        Err(probe_err) if probe_err.raw_os_error() == Some(libc::ECONNREFUSED) => {
+                            let _ = std::fs::remove_file(&path);
+                            result = bind_unix(fd, &addr).and_then(|()| listen_unix(fd));
+                        }
+                        Err(probe_err) if probe_err.raw_os_error() == Some(libc::ENOENT) => {
+                            result = bind_unix(fd, &addr).and_then(|()| listen_unix(fd));
+                        }
+                        Err(probe_err) => {
+                            result = Err(probe_err);
+                        }
+                    },
+                    Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound => {
+                        result = bind_unix(fd, &addr).and_then(|()| listen_unix(fd));
+                    }
+                    Err(meta_err) => {
+                        result = Err(meta_err);
+                    }
                 }
             }
         }
+        let file = if result.is_ok() {
+            socket_identity(&path).ok()
+        } else {
+            None
+        };
         drop(_umask);
 
         match result {
-            Ok(()) => Ok(UapiListener::new(fd, path)),
+            Ok(()) => Ok(UapiListener::new(fd, path, file)),
             Err(err) => {
                 // SAFETY: `fd` was opened in this function and is not stored anywhere.
                 unsafe { libc::close(fd) };
@@ -1270,11 +1405,12 @@ impl UapiListener {
         &self.path
     }
 
-    fn new(fd: RawFd, path: PathBuf) -> UapiListener {
+    fn new(fd: RawFd, path: PathBuf, file: Option<(u64, u64)>) -> UapiListener {
         let soft_limit = open_file_limit().map_or(u64::MAX, |limit| limit.rlim_cur);
         UapiListener {
             fd,
             path,
+            file,
             max_clients: uapi_client_limit(soft_limit),
             watch: None,
         }
@@ -1282,12 +1418,18 @@ impl UapiListener {
 
     /// Watches the socket file so that the run loop can close the device once
     /// it is deleted, as `UAPIListen` does (`ipc/uapi_linux.go:75-113`), with
-    /// Go's mask `IN_ATTRIB | IN_DELETE | IN_DELETE_SELF`. Unlinking a socket
-    /// that is still bound raises `IN_ATTRIB` (its link count drops); the inode
-    /// itself lives on until the listener is closed.
+    /// `IN_ATTRIB | IN_DELETE | IN_DELETE_SELF | IN_DONT_FOLLOW`. Unlinking a
+    /// socket that is still bound raises `IN_ATTRIB` (its link count drops);
+    /// the inode itself lives on until the listener is closed.
     ///
-    /// Fails with `NotFound` when the file is gone already.
+    /// Fails with `NotFound` when the file is gone or has already been replaced.
     pub fn watch_socket(&mut self) -> io::Result<()> {
+        let Some(expected) = self.file else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "UAPI socket is missing",
+            ));
+        };
         let path = CString::new(self.path.as_os_str().as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in socket path"))?;
         // SAFETY: plain syscall.
@@ -1295,18 +1437,30 @@ impl UapiListener {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        let mask = libc::IN_ATTRIB | libc::IN_DELETE | libc::IN_DELETE_SELF;
-        // The identity is read once the watch is in place, as Go `Lstat`s
-        // after adding it, so a deletion in between cannot go unnoticed.
+        let mask = libc::IN_ATTRIB | libc::IN_DELETE | libc::IN_DELETE_SELF | libc::IN_DONT_FOLLOW;
+        // The identity is checked once the watch is in place, as Go `Lstat`s
+        // after adding it, so a deletion or replacement in between cannot go
+        // unnoticed.
         // SAFETY: `fd` is an inotify descriptor; `path` is NUL-terminated.
-        let file = if unsafe { libc::inotify_add_watch(fd, path.as_ptr(), mask) } < 0 {
+        let verified = if unsafe { libc::inotify_add_watch(fd, path.as_ptr(), mask) } < 0 {
             Err(io::Error::last_os_error())
         } else {
-            file_identity(&self.path)
+            match socket_identity(&self.path) {
+                Ok(current) if current == expected => Ok(()),
+                Ok(_) => Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "UAPI socket was replaced",
+                )),
+                Err(err) if err.kind() == io::ErrorKind::InvalidInput => Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "UAPI socket was replaced",
+                )),
+                Err(err) => Err(err),
+            }
         };
-        match file {
-            Ok(file) => {
-                if let Some(old) = self.watch.replace(SocketWatch { fd, file }) {
+        match verified {
+            Ok(()) => {
+                if let Some(old) = self.watch.replace(SocketWatch { fd }) {
                     // SAFETY: the replaced watch owned its descriptor.
                     unsafe { libc::close(old.fd) };
                 }
@@ -1335,8 +1489,11 @@ impl UapiListener {
             return false;
         };
         drain_fd(watch.fd);
+        let Some(expected) = self.file else {
+            return true;
+        };
         match file_identity(&self.path) {
-            Ok(file) => file != watch.file,
+            Ok(file) => file != expected,
             Err(err) => matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)),
         }
     }
@@ -1364,17 +1521,17 @@ impl Drop for UapiListener {
     fn drop(&mut self) {
         // SAFETY: `fd` is owned by this listener.
         unsafe { libc::close(self.fd) };
-        // Unlinked like Go's `SetUnlinkOnClose(true)`, but with a watch only
-        // while the path still names our socket: a file put there after ours
-        // was deleted belongs to someone else.
         if let Some(watch) = self.watch.take() {
             // SAFETY: the watch owns its descriptor.
             unsafe { libc::close(watch.fd) };
-            if file_identity(&self.path).ok() != Some(watch.file) {
-                return;
+        }
+        // Unlink only while the path still names the `(st_dev, st_ino)` we
+        // bound, even when `watch_socket()` was not installed or failed.
+        if let Some(expected) = self.file {
+            if file_identity(&self.path).ok() == Some(expected) {
+                let _ = std::fs::remove_file(&self.path);
             }
         }
-        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -1404,6 +1561,8 @@ pub struct UapiConn {
     /// No response for a malformed operation; close after flushing.
     close_on_drain: bool,
     closed: bool,
+    /// Last time this connection was accepted or made socket I/O progress.
+    last_activity: Instant,
     /// Bytes the request searches have looked at (a test pins it to linear).
     #[cfg(test)]
     examined: usize,
@@ -1423,6 +1582,7 @@ impl UapiConn {
             read_closed: false,
             close_on_drain: false,
             closed: false,
+            last_activity: Instant::now(),
             #[cfg(test)]
             examined: 0,
         }
@@ -1441,6 +1601,22 @@ impl UapiConn {
     /// Whether a response is still pending (EPOLLOUT interest).
     pub fn has_pending_output(&self) -> bool {
         self.out_pos < self.out_buf.len()
+    }
+
+    /// Total bytes currently held in this client's input and output buffers.
+    fn buffered_bytes(&self) -> usize {
+        self.in_buf.len().saturating_add(self.out_buf.len())
+    }
+
+    /// Marks the connection closed and drops both buffers immediately.
+    fn close_and_clear(&mut self) {
+        self.closed = true;
+        self.in_buf = Vec::new();
+        self.in_pos = 0;
+        self.line_scanned = 0;
+        self.scanned = 0;
+        self.out_buf = Vec::new();
+        self.out_pos = 0;
     }
 
     /// Whether parsing stopped at the per-wake request cap with buffered bytes remaining.
@@ -1485,8 +1661,10 @@ impl UapiConn {
         self.out_pos = 0;
     }
 
-    /// Reads up to [`MAX_UAPI_READ_PER_WAKE`] available bytes without blocking.
-    fn read_available(&mut self) {
+    /// Reads up to [`MAX_UAPI_READ_PER_WAKE`] available bytes without blocking,
+    /// closing the connection if per-client ([`MAX_UAPI_REQUEST`]) or aggregate
+    /// (`max_total_bytes`) buffer limits would be exceeded.
+    fn read_available(&mut self, max_total_bytes: usize) {
         if self.closed || self.close_on_drain || self.read_closed {
             return;
         }
@@ -1502,13 +1680,25 @@ impl UapiConn {
                 unsafe { libc::read(self.fd, buffer.as_mut_ptr() as *mut libc::c_void, chunk_len) };
             if n > 0 {
                 let n = n as usize;
-                let live = self.in_buf.len() - self.in_pos;
-                if live.saturating_add(n) > MAX_UAPI_REQUEST {
-                    self.closed = true;
+                self.last_activity = Instant::now();
+                let live_in = self.in_buf.len() - self.in_pos;
+                let live_out = self.out_buf.len() - self.out_pos;
+                let next_in = live_in.saturating_add(n);
+                if next_in > MAX_UAPI_REQUEST || next_in.saturating_add(live_out) > max_total_bytes
+                {
+                    self.close_and_clear();
                     return;
                 }
-                if self.in_buf.len() + n > MAX_UAPI_REQUEST {
+                if self.in_buf.len().saturating_add(n) > MAX_UAPI_REQUEST
+                    || self
+                        .in_buf
+                        .len()
+                        .saturating_add(n)
+                        .saturating_add(self.out_buf.len())
+                        > max_total_bytes
+                {
                     self.compact_in_buf();
+                    self.compact_out_buf();
                 }
                 self.in_buf.extend_from_slice(&buffer[..n]);
                 read_this_wake += n;
@@ -1523,7 +1713,7 @@ impl UapiConn {
                 Some(libc::EAGAIN) => return,
                 Some(libc::EINTR) => continue,
                 _ => {
-                    self.closed = true;
+                    self.close_and_clear();
                     return;
                 }
             }
@@ -1577,25 +1767,27 @@ impl UapiConn {
                 }
                 match end {
                     Some(end) => {
-                        let body = if start == 0 && end == self.in_buf.len() {
+                        let parsed = if start == 0 && end == self.in_buf.len() {
                             // Single request spanning the whole buffer: take without cloning.
                             let mut body = std::mem::take(&mut self.in_buf);
                             body.drain(..newline + 1);
                             self.in_pos = 0;
                             self.line_scanned = 0;
                             self.scanned = 0;
-                            String::from_utf8(body).unwrap_or_else(|err| {
-                                String::from_utf8_lossy(err.as_bytes()).into_owned()
-                            })
+                            String::from_utf8(body).ok()
                         } else {
-                            let body = String::from_utf8_lossy(&self.in_buf[newline + 1..end])
-                                .into_owned();
+                            let body = std::str::from_utf8(&self.in_buf[newline + 1..end])
+                                .ok()
+                                .map(str::to_owned);
                             self.in_pos = end;
                             self.line_scanned = end;
                             self.scanned = end;
                             body
                         };
-                        requests.push(UapiRequest::Set(body));
+                        match parsed {
+                            Some(body) => requests.push(UapiRequest::Set(body)),
+                            None => requests.push(UapiRequest::InvalidSetUtf8),
+                        }
                     }
                     None => {
                         // The last byte may be the first half of the "\n\n".
@@ -1619,10 +1811,10 @@ impl UapiConn {
                     requests.push(UapiRequest::Get);
                 }
             } else {
-                // Unknown operation: Go logs it and closes without a response
-                // (`uapi.go:770-772`).
-                let operation = String::from_utf8_lossy(header).into_owned();
-                requests.push(UapiRequest::InvalidOperation(operation));
+                // Unknown operation: log without echoing raw bytes (a caller
+                // might accidentally pipe a config starting with `private_key=`)
+                // and close without a response (`uapi.go:770-772`).
+                requests.push(UapiRequest::InvalidOperation);
                 self.close_on_drain = true;
                 self.in_buf = Vec::new();
                 self.in_pos = 0;
@@ -1643,25 +1835,44 @@ impl UapiConn {
         requests
     }
 
-    /// Queues response bytes, closing the connection if the buffer would exceed [`MAX_UAPI_REQUEST`].
+    #[cfg(test)]
     fn push_response(&mut self, bytes: &[u8]) {
+        self.push_response_with_budget(bytes, MAX_UAPI_TOTAL_BYTES);
+    }
+
+    /// Queues response bytes, closing the connection if the buffer would exceed
+    /// [`MAX_UAPI_REQUEST`] or the aggregate `max_total_bytes` budget.
+    fn push_response_with_budget(&mut self, bytes: &[u8], max_total_bytes: usize) {
+        let live_in = self.in_buf.len() - self.in_pos;
         let pending = self.out_buf.len() - self.out_pos;
-        if pending
-            .checked_add(bytes.len())
-            .is_none_or(|total| total > MAX_UAPI_REQUEST)
+        let Some(next_out) = pending.checked_add(bytes.len()) else {
+            self.close_and_clear();
+            return;
+        };
+        if next_out > MAX_UAPI_REQUEST
+            || live_in
+                .checked_add(next_out)
+                .is_none_or(|total| total > max_total_bytes)
         {
-            self.closed = true;
-            self.out_buf = Vec::new();
-            self.out_pos = 0;
+            self.close_and_clear();
             return;
         }
-        if self.out_buf.len() + bytes.len() > MAX_UAPI_REQUEST {
+        if self.out_buf.len().saturating_add(bytes.len()) > MAX_UAPI_REQUEST
+            || self
+                .in_buf
+                .len()
+                .saturating_add(self.out_buf.len())
+                .saturating_add(bytes.len())
+                > max_total_bytes
+        {
+            self.compact_in_buf();
             self.compact_out_buf();
         }
         self.out_buf.extend_from_slice(bytes);
     }
 
-    /// Writes as much of `out_buf` as the socket accepts, without blocking.
+    /// Writes as much of `out_buf` as the socket accepts, without blocking and
+    /// without raising `SIGPIPE` (`MSG_NOSIGNAL`).
     fn flush(&mut self) {
         if self.closed {
             self.out_buf = Vec::new();
@@ -1672,14 +1883,16 @@ impl UapiConn {
             let remaining = &self.out_buf[self.out_pos..];
             // SAFETY: `fd` is an open non-blocking stream socket; `remaining` is valid.
             let n = unsafe {
-                libc::write(
+                libc::send(
                     self.fd,
                     remaining.as_ptr() as *const libc::c_void,
                     remaining.len(),
+                    libc::MSG_NOSIGNAL,
                 )
             };
             if n > 0 {
                 self.out_pos += n as usize;
+                self.last_activity = Instant::now();
                 continue;
             }
             if n == 0 {
@@ -1690,9 +1903,7 @@ impl UapiConn {
                 Some(libc::EAGAIN) => break,
                 Some(libc::EINTR) => continue,
                 _ => {
-                    self.closed = true;
-                    self.out_buf = Vec::new();
-                    self.out_pos = 0;
+                    self.close_and_clear();
                     return;
                 }
             }
@@ -1720,11 +1931,13 @@ impl Drop for UapiConn {
 /// One parsed UAPI operation.
 enum UapiRequest {
     Set(String),
+    /// A `set=1` body containing invalid UTF-8 bytes.
+    InvalidSetUtf8,
     Get,
     /// A `get` followed by this byte instead of its blank line.
     InvalidGetTrailing(u8),
-    /// An operation line other than `get=1` or `set=1`, without its newline.
-    InvalidOperation(String),
+    /// An operation line other than `get=1` or `set=1` (raw bytes omitted).
+    InvalidOperation,
 }
 
 /// The end (exclusive) of the first `"\n\n"` in `buf` at or after `from`, or
@@ -1800,6 +2013,23 @@ fn listen_unix(fd: RawFd) -> io::Result<()> {
     }
 }
 
+/// Sets `FD_CLOEXEC` on `fd`.
+fn set_cloexec(fd: RawFd) -> io::Result<()> {
+    // SAFETY: `fcntl` on an open fd.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if flags & libc::FD_CLOEXEC != 0 {
+        return Ok(());
+    }
+    // SAFETY: `fcntl` on an open fd.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Sets `O_NONBLOCK` on `fd` (Go `syscall.SetNonblock`).
 fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     // SAFETY: `fcntl` on an open fd.
@@ -1869,7 +2099,7 @@ impl Device {
     /// Binds the UAPI UDS for `iface` under `dir` and remembers it for the run
     /// loop. A previously bound listener is replaced (and unlinked).
     pub fn bind_uapi(&mut self, iface: &str, dir: &Path) -> io::Result<()> {
-        self.uapi_accept_paused = false;
+        self.uapi_accept_retry_at = None;
         self.uapi_listener = Some(UapiListener::bind(iface, dir)?);
         Ok(())
     }
@@ -1878,7 +2108,7 @@ impl Device {
     /// bound socket or one wrapping `WG_UAPI_FD` ([`UapiListener::from_fd`]).
     /// The run loop owns and services it; [`Device::close`] releases it.
     pub fn set_uapi_listener(&mut self, listener: UapiListener) {
-        self.uapi_accept_paused = false;
+        self.uapi_accept_retry_at = None;
         self.uapi_listener = Some(listener);
     }
 
@@ -1913,18 +2143,86 @@ impl Device {
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => return,
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) if matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
-                    self.logger()
-                        .errorf(format_args!("UAPI accept failed: {err}"));
-                    if self.poll_fd() >= 0 && !self.uapi_clients.is_empty() {
-                        // Pause listener EPOLLIN until an active client closes so
-                        // level-triggered epoll does not spin on EMFILE/ENFILE.
-                        self.uapi_accept_paused = true;
-                        crate::device::run::epoll_mod_ignore(self.poll_fd(), listener_fd, 0);
-                    }
+                    self.pause_uapi_accept(&err, listener_fd, Instant::now());
                     return;
                 }
                 Err(_) => return,
             }
+        }
+    }
+
+    /// Pauses listener `EPOLLIN` on `EMFILE`/`ENFILE` (even with 0 active
+    /// clients, avoiding level-triggered epoll spin) and arms a bounded retry
+    /// deadline so accepts resume even if no existing client closes.
+    fn pause_uapi_accept(&mut self, err: &io::Error, listener_fd: RawFd, now: Instant) {
+        self.logger()
+            .errorf(format_args!("UAPI accept failed: {err}"));
+        self.uapi_accept_retry_at = Some(now + UAPI_ACCEPT_RETRY_BACKOFF);
+        if self.poll_fd() >= 0 {
+            crate::device::run::epoll_mod_ignore(self.poll_fd(), listener_fd, 0);
+        }
+    }
+
+    /// Re-arms listener `EPOLLIN` once an `EMFILE`/`ENFILE` retry backoff has
+    /// elapsed.
+    pub(crate) fn resume_uapi_accept_if_due(&mut self, now: Instant) {
+        if self.uapi_accept_retry_at.is_some_and(|at| now >= at) {
+            self.resume_uapi_accept();
+        }
+    }
+
+    fn resume_uapi_accept(&mut self) {
+        if self.uapi_accept_retry_at.take().is_some() {
+            let poll_fd = self.poll_fd();
+            if poll_fd >= 0 {
+                if let Some(listener) = self.uapi_listener.as_ref() {
+                    crate::device::run::epoll_mod_ignore(
+                        poll_fd,
+                        listener.fd(),
+                        libc::EPOLLIN as u32,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Closes and reaps any UAPI clients that have exceeded
+    /// `self.uapi_idle_timeout` without socket I/O progress.
+    pub(crate) fn reap_idle_uapi_clients(&mut self, now: Instant) {
+        if self.uapi_clients.is_empty() {
+            return;
+        }
+        let timeout = self.uapi_idle_timeout;
+        let expired: Vec<RawFd> = self
+            .uapi_clients
+            .iter()
+            .filter_map(|(&fd, conn)| {
+                (now.saturating_duration_since(conn.last_activity) >= timeout).then_some(fd)
+            })
+            .collect();
+        for fd in expired {
+            if let Some(conn) = self.uapi_clients.remove(&fd) {
+                self.uapi_buffered_bytes = self
+                    .uapi_buffered_bytes
+                    .saturating_sub(conn.buffered_bytes());
+                drop(conn);
+                self.reap_uapi_client(fd);
+            }
+        }
+    }
+
+    /// Next deadline at which the run loop must wake for UAPI housekeeping
+    /// (idle client timeout or `EMFILE`/`ENFILE` accept backoff).
+    pub(crate) fn next_uapi_deadline(&self) -> Option<Instant> {
+        let timeout = self.uapi_idle_timeout;
+        let idle = self
+            .uapi_clients
+            .values()
+            .map(|conn| conn.last_activity + timeout)
+            .min();
+        match (idle, self.uapi_accept_retry_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
     }
 
@@ -1952,7 +2250,14 @@ impl Device {
         let Some(mut conn) = self.uapi_clients.remove(&fd) else {
             return;
         };
-        conn.read_available();
+        self.uapi_buffered_bytes = self
+            .uapi_buffered_bytes
+            .saturating_sub(conn.buffered_bytes());
+        let conn_budget = self
+            .uapi_max_total_bytes
+            .saturating_sub(self.uapi_buffered_bytes);
+
+        conn.read_available(conn_budget);
         if conn.is_closed() {
             self.reap_uapi_client(fd);
             return;
@@ -1964,6 +2269,10 @@ impl Device {
                     Ok(()) => b"errno=0\n\n".to_vec(),
                     Err(err) => self.ipc_error_response(&err),
                 },
+                UapiRequest::InvalidSetUtf8 => {
+                    let err = IpcError::invalid("invalid UTF-8 in UAPI set request");
+                    self.ipc_error_response(&err)
+                }
                 UapiRequest::Get => match self.ipc_get() {
                     Ok(text) => {
                         let mut response = text.into_bytes();
@@ -1979,13 +2288,12 @@ impl Device {
                     ));
                     self.ipc_error_response(&err)
                 }
-                UapiRequest::InvalidOperation(operation) => {
-                    self.logger()
-                        .errorf(format_args!("invalid UAPI operation: {operation}"));
+                UapiRequest::InvalidOperation => {
+                    self.logger().errorf(format_args!("invalid UAPI operation"));
                     continue;
                 }
             };
-            conn.push_response(&response);
+            conn.push_response_with_budget(&response, conn_budget);
             if conn.is_closed() {
                 break;
             }
@@ -2014,6 +2322,9 @@ impl Device {
         if conn.has_unparsed_requests() && !self.uapi_pending.contains(&fd) {
             self.uapi_pending.push_back(fd);
         }
+        self.uapi_buffered_bytes = self
+            .uapi_buffered_bytes
+            .saturating_add(conn.buffered_bytes());
         self.uapi_clients.insert(fd, conn);
     }
 
@@ -2040,18 +2351,7 @@ impl Device {
         if poll_fd >= 0 {
             crate::device::run::epoll_del_ignore(poll_fd, fd);
         }
-        if self.uapi_accept_paused {
-            self.uapi_accept_paused = false;
-            if poll_fd >= 0 {
-                if let Some(listener) = self.uapi_listener.as_ref() {
-                    crate::device::run::epoll_mod_ignore(
-                        poll_fd,
-                        listener.fd(),
-                        libc::EPOLLIN as u32,
-                    );
-                }
-            }
-        }
+        self.resume_uapi_accept();
     }
 
     /// Releases the UAPI listener and every client connection. Called from
@@ -2070,7 +2370,8 @@ impl Device {
             }
         }
         self.uapi_pending.clear();
-        self.uapi_accept_paused = false;
+        self.uapi_accept_retry_at = None;
+        self.uapi_buffered_bytes = 0;
         self.uapi_clients.clear();
         self.uapi_listener = None;
     }
@@ -2902,7 +3203,7 @@ mod tests {
             (LogLevel::Error, set_error.clone()),
             (LogLevel::Error, set_error),
             (LogLevel::Error, trailing.to_string()),
-            (LogLevel::Error, "invalid UAPI operation: foo=1".to_string()),
+            (LogLevel::Error, "invalid UAPI operation".to_string()),
         ];
         assert_eq!(lines, expected);
 
@@ -3041,8 +3342,8 @@ mod tests {
         // A lookalike note staged before the real "remove" line: splitting at
         // the first text match would cut right after this one instead.
         peer.notes.push((false, REMOVING_NOTE));
-        stage_peer_line(&mut peer, "remove", "true").unwrap();
-        stage_peer_line(&mut peer, "endpoint", "192.0.2.9:51820").unwrap();
+        stage_peer_line(&mut peer, "remove", "true", 1).unwrap();
+        stage_peer_line(&mut peer, "endpoint", "192.0.2.9:51820", 2).unwrap();
 
         let lines = log_capture::capture(|| {
             apply_peer(&mut device, peer).unwrap();
@@ -3072,9 +3373,10 @@ mod tests {
             .iter()
             .map(|request| match request {
                 UapiRequest::Set(body) => format!("set {body:?}"),
+                UapiRequest::InvalidSetUtf8 => "invalid set utf8".to_string(),
                 UapiRequest::Get => "get".to_string(),
                 UapiRequest::InvalidGetTrailing(_) => "get with a trailing byte".to_string(),
-                UapiRequest::InvalidOperation(operation) => format!("invalid {operation:?}"),
+                UapiRequest::InvalidOperation => "invalid op".to_string(),
             })
             .collect()
     }
@@ -3191,12 +3493,17 @@ mod tests {
     struct CloseGuard {
         events: EventSender,
         conn: UnixStream,
+        path: PathBuf,
     }
 
     impl Drop for CloseGuard {
         fn drop(&mut self) {
             let _ = self.events.send(Event::Close);
-            let _ = self.conn.write_all(b"get=1\n\n");
+            if self.conn.write_all(b"get=1\n\n").is_err() {
+                if let Ok(mut wake) = UnixStream::connect(&self.path) {
+                    let _ = wake.write_all(b"get=1\n\n");
+                }
+            }
         }
     }
 
@@ -3210,6 +3517,7 @@ mod tests {
         let guard = CloseGuard {
             events: device.event_sender(),
             conn: UnixStream::connect(path).unwrap(),
+            path: path.to_path_buf(),
         };
         let path = path.to_path_buf();
         let handle = thread::spawn(move || {
@@ -3924,5 +4232,490 @@ mod tests {
         assert_eq!(dev.ipc_listen_port(), initial_port);
         assert_eq!(dev.device_public_key(), initial_key);
         drop((s6, s4));
+    }
+
+    #[test]
+    fn malformed_uapi_errors_and_logs_never_leak_secret_material() {
+        const SENTINEL: &str = "SYNTHETIC_SECRET_MARKER_9F3A7C";
+        const SENTINEL_B64: &str = "U1lOVEhFVElDX1NFQ1JFVF9NQVJLRVJfOUYzQTdD123=";
+
+        let logger = Logger::with_level(LogLevel::Error, "(redact) ");
+        let mut dev = Device::new(None, None, logger);
+
+        let peer_prefix = format!("public_key={PUBLIC_HEX}");
+        let cases: Vec<(i64, String)> = vec![
+            (
+                IpcError::PROTOCOL,
+                body(&[&format!("private_key {SENTINEL}")]),
+            ),
+            (IpcError::INVALID, body(&[SENTINEL_B64])),
+            (
+                IpcError::INVALID,
+                body(&[&peer_prefix, &format!("{SENTINEL}=1")]),
+            ),
+            (
+                IpcError::INVALID,
+                body(&[&format!("listen_port=51820private_key={SENTINEL}")]),
+            ),
+            (IpcError::INVALID, body(&[&format!("i1=<x {SENTINEL}>")])),
+            (
+                IpcError::INVALID,
+                body(&[&peer_prefix, &format!("endpoint={SENTINEL}")]),
+            ),
+            (
+                IpcError::INVALID,
+                body(&[&peer_prefix, &format!("allowed_ip={SENTINEL}")]),
+            ),
+        ];
+
+        for (expected_code, req) in cases {
+            let mut captured_err = None;
+            let lines = log_capture::capture(|| {
+                captured_err = Some(dev.ipc_set(&req).unwrap_err());
+            });
+            let err = captured_err.unwrap();
+            assert_eq!(err.code(), expected_code);
+            let msg = err.to_string();
+            assert!(
+                !msg.contains(SENTINEL) && !msg.contains("U1lOVEhFVElDX1NFQ1JFVA"),
+                "error leaked secret: {msg}"
+            );
+            for (_, line) in &lines {
+                assert!(
+                    !line.contains(SENTINEL) && !line.contains("U1lOVEhFVElDX1NFQ1JFVA"),
+                    "log leaked secret: {line}"
+                );
+            }
+        }
+
+        // Piping a config line directly to the UAPI socket as an unknown operation
+        // must never log the raw header line.
+        let dir = temp_dir("redact-op");
+        let _ = std::fs::remove_dir_all(&dir);
+        dev.bind_uapi("redact0", &dir).unwrap();
+        let mut client = UnixStream::connect(dir.join("redact0.sock")).unwrap();
+        let conn = dev.uapi_listener.as_ref().unwrap().accept().unwrap();
+        let fd = conn.fd();
+        dev.uapi_clients.insert(fd, conn);
+        let lines = log_capture::capture(|| {
+            client
+                .write_all(format!("private_key={SENTINEL}\n").as_bytes())
+                .unwrap();
+            dev.service_uapi_client(fd);
+        });
+        assert_eq!(
+            lines,
+            [(LogLevel::Error, "invalid UAPI operation".to_string())]
+        );
+        for (_, line) in &lines {
+            assert!(!line.contains(SENTINEL), "op log leaked secret: {line}");
+        }
+        drop(client);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uapi_listener_bind_refuses_to_unlink_regular_file_symlink_or_unprobeable_socket() {
+        let dir = temp_dir("bind-safe");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Regular file at <dir>/<iface>.sock must NEVER be unlinked.
+        let regular_path = dir.join("reg0.sock");
+        std::fs::write(&regular_path, b"keep-me").unwrap();
+        let err = UapiListener::bind("reg0", &dir).err().expect("must fail");
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+        assert_eq!(std::fs::read(&regular_path).unwrap(), b"keep-me");
+
+        // 2. Symlink pointing at a stale socket must NEVER be unlinked.
+        let target = dir.join("stale-target.sock");
+        {
+            let _stale = std::os::unix::net::UnixListener::bind(&target).unwrap();
+        }
+        let link_path = dir.join("sym0.sock");
+        std::os::unix::fs::symlink(&target, &link_path).unwrap();
+        let err = UapiListener::bind("sym0", &dir).err().expect("must fail");
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+        assert!(
+            std::fs::symlink_metadata(&link_path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlink must remain untouched"
+        );
+
+        // 3. Socket that fails probe with EACCES (e.g. another user's live socket)
+        // must NOT be unlinked. (Root bypasses mode 0000 permissions.)
+        // SAFETY: plain syscall with no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            let eacces_path = dir.join("eacces0.sock");
+            let _live = std::os::unix::net::UnixListener::bind(&eacces_path).unwrap();
+            std::fs::set_permissions(&eacces_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let err = UapiListener::bind("eacces0", &dir)
+                .err()
+                .expect("must fail");
+            assert_eq!(err.raw_os_error(), Some(libc::EACCES));
+            assert!(
+                std::fs::symlink_metadata(&eacces_path).is_ok(),
+                "unprobeable socket must not be unlinked"
+            );
+            let _ = std::fs::set_permissions(&eacces_path, std::fs::Permissions::from_mode(0o600));
+            drop(_live);
+        }
+
+        // 4. Genuine stale socket (ECONNREFUSED) IS cleaned up and replaced.
+        let stale_path = dir.join("stale0.sock");
+        {
+            let _stale = std::os::unix::net::UnixListener::bind(&stale_path).unwrap();
+        }
+        let bound = UapiListener::bind("stale0", &dir).unwrap();
+        assert!(probe_unix(&stale_path).is_ok());
+        drop(bound);
+        assert!(!stale_path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uapi_listener_drop_verifies_identity_even_without_watch_socket() {
+        let dir = temp_dir("drop-nowatch");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Without calling `watch_socket()` (simulating ENOSPC watch failure),
+        // replacing the path with a new socket or regular file must prevent
+        // Drop from unlinking the replacement.
+        let listener = UapiListener::bind("nw0", &dir).unwrap();
+        let path = dir.join("nw0.sock");
+        std::fs::remove_file(&path).unwrap();
+        let replacement = UapiListener::bind("nw0", &dir).unwrap();
+
+        drop(listener);
+        assert!(
+            std::fs::symlink_metadata(&path).is_ok(),
+            "old listener Drop must not unlink replacement daemon's socket"
+        );
+        assert!(probe_unix(&path).is_ok());
+
+        drop(replacement);
+        assert!(
+            !path.exists(),
+            "replacement listener Drop should unlink its own socket"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uapi_listener_watch_socket_rejects_symlink_replacement() {
+        let dir = temp_dir("watch-sym");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut listener = UapiListener::bind("ws0", &dir).unwrap();
+        let path = dir.join("ws0.sock");
+        let decoy = dir.join("decoy.sock");
+        let _decoy_listener = std::os::unix::net::UnixListener::bind(&decoy).unwrap();
+
+        // Replace our socket with a symlink to decoy before `watch_socket()` runs.
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&decoy, &path).unwrap();
+        let err = listener.watch_socket().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        drop(listener);
+        assert!(
+            std::fs::symlink_metadata(&path).is_ok(),
+            "Drop must not remove symlink replacement"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uapi_listener_from_fd_sets_cloexec_and_nonblocking_and_guards_drop() {
+        use std::os::fd::IntoRawFd;
+
+        let dir = temp_dir("from-fd-cloexec");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fd0.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let fd = listener.into_raw_fd();
+        // Clear FD_CLOEXEC explicitly to simulate a supervisor-inherited fd.
+        // SAFETY: `fd` is open.
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) }, 0);
+
+        let uapi = UapiListener::from_fd(fd, path.clone()).unwrap();
+        // SAFETY: `uapi.fd()` is open.
+        let fd_flags = unsafe { libc::fcntl(uapi.fd(), libc::F_GETFD) };
+        let fl_flags = unsafe { libc::fcntl(uapi.fd(), libc::F_GETFL) };
+        assert_ne!(fd_flags & libc::FD_CLOEXEC, 0, "FD_CLOEXEC must be set");
+        assert_ne!(fl_flags & libc::O_NONBLOCK, 0, "O_NONBLOCK must be set");
+
+        // Replacing the path before Drop must prevent unlinking the replacement.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"new-owner").unwrap();
+        drop(uapi);
+        assert_eq!(std::fs::read(&path).unwrap(), b"new-owner");
+
+        assert!(UapiListener::from_fd(-1, path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipc_set_is_atomic_on_too_many_peers_and_closed_device() {
+        let (bind, initial_port) = crate::conn::UdpBind::open(0).unwrap();
+        let mut dev = Device::new(None, Some(bind), Logger::new());
+        dev.set_max_peers(2);
+        dev.up().unwrap();
+
+        let p1 = public_key(1);
+        let p2 = public_key(2);
+        let p3 = public_key(3);
+        dev.new_peer(p1).unwrap();
+        let initial_key = dev.device_public_key();
+
+        // 1. Direct overflow past max_peers must fail BEFORE rebinding port,
+        // changing private_key, replacing peers, or mutating AWG params.
+        let err = dev
+            .ipc_set(&body(&[
+                &format!("private_key={PRIVATE_HEX}"),
+                "listen_port=0",
+                "s1=16",
+                &format!("public_key={}", p2.to_hex()),
+                &format!("public_key={}", p3.to_hex()),
+            ]))
+            .unwrap_err();
+        assert_eq!(err.code(), IpcError::INVALID);
+        assert_eq!(dev.ipc_listen_port(), initial_port);
+        assert_eq!(dev.device_public_key(), initial_key);
+        assert_eq!(dev.params().s1, 0);
+        assert_eq!(dev.peer_count(), 1);
+        assert!(dev.lookup_peer(&p1).is_some());
+        assert!(dev.lookup_peer(&p2).is_none());
+
+        // 2. Peak count exceeding max_peers even if a later block removes p1
+        // must also fail atomically without touching device state.
+        let err = dev
+            .ipc_set(&body(&[
+                "s1=24",
+                &format!("public_key={}", p2.to_hex()),
+                &format!("public_key={}", p3.to_hex()),
+                &format!("public_key={}", p1.to_hex()),
+                "remove=true",
+            ]))
+            .unwrap_err();
+        assert_eq!(err.code(), IpcError::INVALID);
+        assert_eq!(dev.params().s1, 0);
+        assert_eq!(dev.peer_count(), 1);
+        assert!(dev.lookup_peer(&p1).is_some());
+
+        // 3. Removing p1 BEFORE adding p2 and p3 stays within max_peers=2 and succeeds.
+        dev.ipc_set(&body(&[
+            &format!("public_key={}", p1.to_hex()),
+            "remove=true",
+            &format!("public_key={}", p2.to_hex()),
+            &format!("public_key={}", p3.to_hex()),
+        ]))
+        .unwrap();
+        assert_eq!(dev.peer_count(), 2);
+        assert!(dev.lookup_peer(&p1).is_none());
+        assert!(dev.lookup_peer(&p2).is_some());
+        assert!(dev.lookup_peer(&p3).is_some());
+
+        // 4. Closed device rejects ipc_set atomically without mutating state.
+        dev.close();
+        let closed_key = dev.device_public_key();
+        let err = dev
+            .ipc_set(&body(&[
+                &format!("private_key={PRIVATE_HEX}"),
+                "s1=32",
+                &format!("public_key={}", p1.to_hex()),
+            ]))
+            .unwrap_err();
+        assert_eq!(err.code(), IpcError::INVALID);
+        assert_eq!(dev.device_public_key(), closed_key);
+        assert_eq!(dev.params().s1, 0);
+        assert_eq!(dev.peer_count(), 0);
+    }
+
+    #[test]
+    fn ipc_set_with_scoped_link_local_ipv6_round_trips_through_ipc_get() {
+        let mut dev = device();
+        dev.ipc_set(&body(&[
+            &format!("public_key={PUBLIC_HEX}"),
+            "endpoint=[fe80::1%3]:51820",
+        ]))
+        .unwrap();
+        let got = dev.ipc_get().unwrap();
+        assert!(
+            got.contains("endpoint=[fe80::1%3]:51820\n"),
+            "ipc_get output missing scoped endpoint:\n{got}"
+        );
+
+        // Feed the exact emitted endpoint back into `ipc_set`.
+        let mut dev2 = device();
+        let endpoint_line = got
+            .lines()
+            .find(|line| line.starts_with("endpoint="))
+            .expect("endpoint line");
+        dev2.ipc_set(&body(&[&format!("public_key={PUBLIC_HEX}"), endpoint_line]))
+            .unwrap();
+        assert_eq!(
+            dev2.lookup_peer(&PublicKey::from_hex(PUBLIC_HEX).unwrap())
+                .unwrap()
+                .endpoint()
+                .unwrap()
+                .to_string(),
+            "[fe80::1%3]:51820"
+        );
+    }
+
+    #[test]
+    fn uapi_set_rejects_invalid_utf8_in_single_and_pipelined_requests() {
+        let dir = temp_dir("utf8");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut dev = device();
+        dev.bind_uapi("utf80", &dir).unwrap();
+        let mut client = UnixStream::connect(dir.join("utf80.sock")).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let conn = dev.uapi_listener.as_ref().unwrap().accept().unwrap();
+        let fd = conn.fd();
+        dev.uapi_clients.insert(fd, conn);
+
+        // 1. Single-request path (`start == 0 && end == in_buf.len()`).
+        client.write_all(b"set=1\ni1=<r 4>\xff\n\n").unwrap();
+        dev.service_uapi_client(fd);
+        assert_eq!(read_reply(&mut client), "errno=-22\n\n");
+        assert!(dev.params().ipackets[0].is_none());
+
+        // 2. Pipelined multi-request path followed by a valid `get=1`.
+        client
+            .write_all(b"set=1\ni1=<r 4>\xfe\x80\n\nget=1\n\n")
+            .unwrap();
+        dev.service_uapi_client(fd);
+        let pipelined = read_reply(&mut client);
+        assert!(
+            pipelined.starts_with("errno=-22\n\n") && pipelined.ends_with("errno=0\n\n"),
+            "unexpected pipelined replies: {pipelined:?}"
+        );
+        assert!(dev.params().ipackets[0].is_none());
+
+        drop(client);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uapi_aggregate_buffer_cap_and_epipe_flush_are_enforced() {
+        let dir = temp_dir("agg-cap");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut dev = device();
+        dev.uapi_max_total_bytes = 8192;
+        dev.bind_uapi("agg0", &dir).unwrap();
+        let path = dir.join("agg0.sock");
+
+        let mut c1 = UnixStream::connect(&path).unwrap();
+        dev.accept_uapi_clients();
+        assert_eq!(dev.uapi_clients.len(), 1);
+        let fd1 = *dev.uapi_clients.keys().next().unwrap();
+
+        let mut c2 = UnixStream::connect(&path).unwrap();
+        dev.accept_uapi_clients();
+        assert_eq!(dev.uapi_clients.len(), 2);
+        let fd2 = *dev.uapi_clients.keys().find(|&&fd| fd != fd1).unwrap();
+
+        // Client 1 holds an incomplete 5 KiB `set=1` request (under the 8 KiB cap).
+        let chunk = vec![b'a'; 5000];
+        c1.write_all(b"set=1\n").unwrap();
+        c1.write_all(&chunk).unwrap();
+        dev.service_uapi_client(fd1);
+        assert!(
+            dev.uapi_clients.contains_key(&fd1),
+            "client 1 under aggregate cap should remain open"
+        );
+        assert!(dev.uapi_buffered_bytes >= 5000);
+
+        // Client 2 sends 5 KiB, pushing aggregate buffered bytes over 8 KiB -> closed!
+        c2.write_all(b"set=1\n").unwrap();
+        c2.write_all(&chunk).unwrap();
+        dev.service_uapi_client(fd2);
+        assert!(
+            !dev.uapi_clients.contains_key(&fd2),
+            "client exceeding aggregate buffer cap must be closed"
+        );
+        assert!(dev.uapi_buffered_bytes <= dev.uapi_max_total_bytes);
+
+        // `flush` against a closed peer must close cleanly via MSG_NOSIGNAL (no SIGPIPE).
+        use std::os::fd::IntoRawFd;
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        drop(theirs);
+        let mut conn = UapiConn::new(ours.into_raw_fd());
+        conn.push_response(b"errno=0\n\n");
+        conn.flush();
+        assert!(conn.is_closed());
+
+        drop((c1, c2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uapi_idle_timeout_and_emfile_backoff_work_without_spin_or_permanent_pause() {
+        let dir = temp_dir("idle-emfile");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut dev = device();
+        dev.uapi_idle_timeout = Duration::from_millis(80);
+        dev.bind_uapi("idle0", &dir).unwrap();
+        let path = dir.join("idle0.sock");
+
+        // 1. EMFILE with 0 active clients still pauses listener and arms backoff deadline.
+        let listener_fd = dev.uapi_listener.as_ref().unwrap().fd();
+        let t0 = Instant::now();
+        dev.pause_uapi_accept(&io::Error::from_raw_os_error(libc::EMFILE), listener_fd, t0);
+        assert!(dev.uapi_accept_retry_at.is_some());
+        assert_eq!(
+            dev.next_uapi_deadline(),
+            Some(t0 + UAPI_ACCEPT_RETRY_BACKOFF)
+        );
+        // Backoff elapsing resumes accept even with no clients closing.
+        dev.resume_uapi_accept_if_due(t0 + UAPI_ACCEPT_RETRY_BACKOFF);
+        assert!(dev.uapi_accept_retry_at.is_none());
+
+        // 2. Idle client is automatically reaped in `Device::run`.
+        let reaped = run_with_client(&mut dev, &path, |path| {
+            let mut idle = UnixStream::connect(path).unwrap();
+            idle.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut buf = [0u8; 1];
+            matches!(idle.read(&mut buf), Ok(0))
+        });
+        assert!(reaped, "idle UAPI client must be closed after idle timeout");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipc_set_publishes_updated_snapshot_after_rebind_and_peer_commit() {
+        let (bind, initial_port) = crate::conn::UdpBind::open(0).unwrap();
+        let mut dev = Device::new(None, Some(bind), Logger::new());
+        dev.set_workers(2);
+        dev.up().unwrap();
+        dev.publish_snapshot();
+        let peer_key = PublicKey::from_hex(PUBLIC_HEX).unwrap();
+        let before = dev.snapshot();
+        assert_eq!(before.params().s1, 0);
+        assert!(before.peer(&peer_key).is_none());
+
+        dev.ipc_set(&body(&[
+            "listen_port=0",
+            &format!("private_key={PRIVATE_HEX}"),
+            "s1=24",
+            &format!("public_key={PUBLIC_HEX}"),
+        ]))
+        .unwrap();
+        assert_ne!(dev.ipc_listen_port(), 0);
+        let _ = initial_port;
+        let published = dev
+            .published_snapshot()
+            .expect("snapshot must be published");
+        assert_eq!(published.params().s1, 24);
+        assert!(published.peer(&peer_key).is_some());
     }
 }

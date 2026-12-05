@@ -85,9 +85,7 @@ pub fn parse_mtu(value: &str) -> Result<u32, String> {
     let digits = !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
     match value.parse::<u32>() {
         Ok(mtu) if digits && (MIN_MTU..=MAX_MTU).contains(&mtu) => Ok(mtu),
-        _ => Err(format!(
-            "expected an integer from {MIN_MTU} to {MAX_MTU}, got {value:?}"
-        )),
+        _ => Err(format!("expected an integer from {MIN_MTU} to {MAX_MTU}")),
     }
 }
 
@@ -106,6 +104,12 @@ impl ConfigFile {
     /// [`MAX_UAPI_REQUEST`].
     pub fn read(path: &Path) -> Result<ConfigFile, ConfigError> {
         let file = std::fs::File::open(path)?;
+        ConfigFile::read_file(file)
+    }
+
+    /// Reads and splits an already-open `file` (such as a regular file, pipe,
+    /// or `memfd`), capping size at [`MAX_UAPI_REQUEST`].
+    pub fn read_file(file: std::fs::File) -> Result<ConfigFile, ConfigError> {
         if let Ok(meta) = file.metadata() {
             if meta.is_file() && meta.len() > MAX_UAPI_REQUEST as u64 {
                 return Err(io::Error::new(
@@ -141,6 +145,10 @@ impl ConfigFile {
     /// [`parse_mtu`], and the rest is the UAPI body, untouched. An `mtu=` line
     /// anywhere else is refused with a pointer to where it belongs, rather
     /// than left to the UAPI parser to call an unknown key.
+    ///
+    /// Any non-empty line appearing after a blank line is also refused: UAPI
+    /// `set` stops at the first blank line, so trailing content after a blank
+    /// line would otherwise be silently ignored.
     pub fn parse(text: &str) -> Result<ConfigFile, ConfigError> {
         let (mtu, body) = match text.strip_prefix(MTU_PREFIX) {
             Some(rest) => {
@@ -149,15 +157,36 @@ impl ConfigFile {
             }
             None => (None, text),
         };
-        if body.lines().any(|line| line.starts_with(MTU_PREFIX)) {
+        if body.split('\n').any(|line| line.starts_with(MTU_PREFIX)) {
             return Err(ConfigError::Mtu(
                 "it must be the first line of the file".to_string(),
             ));
+        }
+        let body_line_offset = usize::from(mtu.is_some());
+        let mut seen_blank = false;
+        for (idx, line) in body.split('\n').enumerate() {
+            if line.is_empty() {
+                seen_blank = true;
+            } else if seen_blank {
+                let line_no = body_line_offset + idx + 1;
+                return Err(ConfigError::Ipc(IpcError::protocol(format!(
+                    "unexpected non-empty line {line_no} after blank line"
+                ))));
+            }
         }
         Ok(ConfigFile {
             mtu,
             uapi: body.to_string(),
         })
+    }
+
+    /// Serializes this config back into `--config` text (`mtu=N\n` if present,
+    /// followed by the UAPI body).
+    pub fn to_text(&self) -> String {
+        match self.mtu {
+            Some(mtu) => format!("{MTU_PREFIX}{mtu}\n{}", self.uapi),
+            None => self.uapi.clone(),
+        }
     }
 
     /// Applies the UAPI body to `device`. On any error the device is left
@@ -412,5 +441,73 @@ mod tests {
         assert!(matches!(cfg.validate(), Err(ConfigError::Ipc(_))));
         let valid = ConfigFile::parse(&format!("mtu=1400\nprivate_key={PRIVATE_HEX}\n")).unwrap();
         valid.validate().unwrap();
+    }
+
+    #[test]
+    fn config_file_parse_rejects_non_empty_lines_after_blank_line() {
+        const SENTINEL: &str = "SYNTHETIC_SECRET_AFTER_BLANK_77A9";
+        let cases = [
+            (format!("\nprivate_key={SENTINEL}\n"), "line 2"),
+            (format!("mtu=1400\n\nprivate_key={SENTINEL}\n"), "line 3"),
+            (
+                format!("private_key={PRIVATE_HEX}\n\npublic_key={SENTINEL}\n"),
+                "line 3",
+            ),
+            (
+                format!("mtu=1400\nprivate_key={PRIVATE_HEX}\n\npublic_key={SENTINEL}\n"),
+                "line 4",
+            ),
+        ];
+        for (text, expected_line) in cases {
+            let err = ConfigFile::parse(&text).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Ipc(ref ipc) if ipc.code() == IpcError::PROTOCOL),
+                "unexpected error for {text:?}: {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains(expected_line),
+                "expected {expected_line} in error, got: {msg}"
+            );
+            assert!(
+                !msg.contains(SENTINEL),
+                "trailing-line error leaked secret: {msg}"
+            );
+        }
+
+        // Trailing blank-line terminators at EOF remain valid.
+        for ok in [
+            format!("private_key={PRIVATE_HEX}\n\n"),
+            format!("mtu=1280\nprivate_key={PRIVATE_HEX}\n\n"),
+            "mtu=1280\n\n".to_string(),
+            "\n".to_string(),
+            String::new(),
+        ] {
+            assert!(
+                ConfigFile::parse(&ok).is_ok(),
+                "expected trailing blank line to be accepted: {ok:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_mtu_error_does_not_leak_secret_material() {
+        const SENTINEL: &str = "SYNTHETIC_MTU_SECRET_44B2";
+        let err = ConfigFile::parse(&format!("mtu=1280private_key={SENTINEL}\n")).unwrap_err();
+        let msg = err.to_string();
+        assert!(!msg.contains(SENTINEL), "mtu error leaked secret: {msg}");
+    }
+
+    #[test]
+    fn config_file_to_text_round_trips() {
+        let with_mtu =
+            ConfigFile::parse(&format!("mtu=1400\nprivate_key={PRIVATE_HEX}\n")).unwrap();
+        assert_eq!(ConfigFile::parse(&with_mtu.to_text()).unwrap(), with_mtu);
+
+        let without_mtu = ConfigFile::parse(&format!("private_key={PRIVATE_HEX}\n")).unwrap();
+        assert_eq!(
+            ConfigFile::parse(&without_mtu.to_text()).unwrap(),
+            without_mtu
+        );
     }
 }

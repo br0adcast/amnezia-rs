@@ -66,7 +66,8 @@ impl Endpoint {
         Endpoint { addr, src: None }
     }
 
-    /// Parse `"ip:port"`, `"[v6]:port"`, or a bare `"v6:port"`.
+    /// Parse `"ip:port"`, `"[v6]:port"`, `"[v6%scope]:port"`, or a bare
+    /// `"v6:port"`.
     ///
     /// Numeric addresses are tried first (cheap and unambiguous); a hostname
     /// (including a bracketed one such as `"[host]:port"`) is then resolved
@@ -83,14 +84,14 @@ impl Endpoint {
             return Err(invalid("endpoint is empty"));
         }
 
-        // 1. Fast path: `SocketAddr` handles `1.2.3.4:port` and `[v6]:port`.
-        if let Ok(addr) = s.parse::<SocketAddr>() {
+        // 1. Fast path: numeric `1.2.3.4:port`, `[v6]:port`, or `[v6%scope]:port`.
+        if let Some(addr) = parse_numeric_socket_addr(s) {
             return Ok(Endpoint::new(addr));
         }
 
         // 2. Bare IPv6 literal with a trailing `:port`.
         if let Some((host, port)) = s.rsplit_once(':') {
-            if !host.is_empty() && !port.is_empty() {
+            if !host.is_empty() && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
                 if let Ok(ip) = host.parse::<Ipv6Addr>() {
                     if let Ok(port) = port.parse::<u16>() {
                         return Ok(Endpoint::new(SocketAddr::new(IpAddr::V6(ip), port)));
@@ -114,6 +115,14 @@ impl Endpoint {
             .next()
             .map(Endpoint::new)
             .ok_or_else(|| invalid(format!("endpoint {s:?}: no address for {host:?}")))
+    }
+
+    /// Parse a strictly numeric `"ip:port"`, `"[v6]:port"`, or
+    /// `"[v6%scope]:port"` endpoint without invoking DNS resolution.
+    pub fn parse_numeric(s: &str) -> io::Result<Endpoint> {
+        parse_numeric_socket_addr(s)
+            .map(Endpoint::new)
+            .ok_or_else(|| invalid("invalid numeric endpoint"))
     }
 
     /// The destination as a `SocketAddr`.
@@ -176,6 +185,38 @@ impl std::fmt::Display for Endpoint {
         // is exactly the WireGuard endpoint text.
         write!(f, "{}", self.addr)
     }
+}
+
+/// Parse a numeric `SocketAddr`, extending `std::net::SocketAddr::from_str`
+/// with bracketed scoped IPv6 endpoints (`[fe80::1%3]:51820` or
+/// `[fe80::1%eth0]:51820`).
+fn parse_numeric_socket_addr(s: &str) -> Option<SocketAddr> {
+    if let Ok(addr) = s.parse::<SocketAddr>() {
+        return Some(addr);
+    }
+    let rest = s.strip_prefix('[')?;
+    let (host, port_str) = rest.split_once("]:")?;
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok()?;
+    let (ip_str, zone) = host.split_once('%')?;
+    if zone.is_empty() || zone.bytes().any(|b| b == 0 || b == b'%') {
+        return None;
+    }
+    let ip: Ipv6Addr = ip_str.parse().ok()?;
+    let scope_id = if zone.bytes().all(|b| b.is_ascii_digit()) {
+        zone.parse::<u32>().ok()?
+    } else {
+        let c_zone = std::ffi::CString::new(zone).ok()?;
+        // SAFETY: `c_zone` is NUL-terminated and outlives the call.
+        let index = unsafe { libc::if_nametoindex(c_zone.as_ptr()) };
+        if index == 0 {
+            return None;
+        }
+        index
+    };
+    Some(SocketAddr::V6(SocketAddrV6::new(ip, port, 0, scope_id)))
 }
 
 /// Split `"[v6]:port"` / `"host:port"` into host and port.
@@ -1665,6 +1706,45 @@ mod tests {
     fn parse_bracketed_ipv6() {
         let e = ep("[2001:db8::1]:51820");
         assert_eq!(e.to_socket_addr(), "[2001:db8::1]:51820".parse().unwrap());
+    }
+
+    #[test]
+    fn parse_scoped_link_local_ipv6_round_trips() {
+        let e = Endpoint::parse_numeric("[fe80::1%3]:51820").unwrap();
+        assert_eq!(
+            e.to_socket_addr(),
+            SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 51820, 0, 3))
+        );
+        assert_eq!(e.to_string(), "[fe80::1%3]:51820");
+        assert_eq!(Endpoint::parse(&e.to_string()).unwrap(), e);
+        assert_eq!(Endpoint::parse_numeric(&e.to_string()).unwrap(), e);
+
+        // Interface-name zone resolves through `if_nametoindex`.
+        let lo = Endpoint::parse_numeric("[fe80::1%lo]:51820").unwrap();
+        assert_eq!(
+            lo.to_socket_addr(),
+            SocketAddr::V6(SocketAddrV6::new(
+                "fe80::1".parse().unwrap(),
+                51820,
+                0,
+                loopback_index(),
+            ))
+        );
+
+        // Malformed scoped literals must be rejected.
+        for bad in [
+            "[fe80::1%]:51820",
+            "[fe80::1%3]:+51820",
+            "[fe80::1%+3]:51820",
+            "[fe80::1%3%4]:51820",
+            "[fe80::1%nonexistent_iface_99999]:51820",
+            "localhost:51820",
+        ] {
+            assert!(
+                Endpoint::parse_numeric(bad).is_err(),
+                "expected parse_numeric to reject {bad:?}"
+            );
+        }
     }
 
     #[test]
