@@ -151,6 +151,7 @@ fn type_in(packet: &[u8], type_hash: &[u8; 4], padding: u32, header: UintRange) 
 ///   first, and that kind's exact test too when it comes later in Go's order:
 ///   a loss neither Go nor PR #183 has, for the one trailer length out of the
 ///   `udpWindow - size` the sender draws from.
+#[cfg(test)]
 pub(super) fn determine_packet_type_and_padding(
     params: &AwgParams,
     packet: &[u8],
@@ -314,11 +315,103 @@ enum Datagram {
     Handshake(u32, Range<usize>),
 }
 
-/// Rebuilds the header-protection keystream, recovers `(msgSize, msgType, S
-/// padding)` via [`determine_packet_type_and_padding`] and un-XORs the
+/// Returns the exact-size handshake/cookie classification if `packet.len()`
+/// equals `S1 + 148`, `S2 + 92`, or `S3 + 64` and the corresponding `Type`
+/// matches `H1`–`H3`.
+#[inline]
+fn exact_handshake_match(
+    params: &AwgParams,
+    packet: &[u8],
+    type_hash: &[u8; 4],
+) -> Option<(usize, u32, u32)> {
+    let size = packet.len();
+    if size == params.s1 as usize + MESSAGE_INITIATION_SIZE
+        && type_in(packet, type_hash, params.s1, params.h1)
+    {
+        return Some((MESSAGE_INITIATION_SIZE, MESSAGE_INITIATION_TYPE, params.s1));
+    }
+    if size == params.s2 as usize + MESSAGE_RESPONSE_SIZE
+        && type_in(packet, type_hash, params.s2, params.h2)
+    {
+        return Some((MESSAGE_RESPONSE_SIZE, MESSAGE_RESPONSE_TYPE, params.s2));
+    }
+    if size == params.s3 as usize + MESSAGE_COOKIE_REPLY_SIZE
+        && type_in(packet, type_hash, params.s3, params.h3)
+    {
+        return Some((
+            MESSAGE_COOKIE_REPLY_SIZE,
+            MESSAGE_COOKIE_REPLY_TYPE,
+            params.s3,
+        ));
+    }
+    None
+}
+
+/// Returns the relaxed (`size > S + message`) handshake/cookie classification
+/// used when `random_trailers` is enabled.
+#[inline]
+fn relaxed_handshake_match(
+    params: &AwgParams,
+    packet: &[u8],
+    type_hash: &[u8; 4],
+) -> Option<(usize, u32, u32)> {
+    let size = packet.len();
+    if size > params.s1 as usize + MESSAGE_INITIATION_SIZE
+        && type_in(packet, type_hash, params.s1, params.h1)
+    {
+        return Some((MESSAGE_INITIATION_SIZE, MESSAGE_INITIATION_TYPE, params.s1));
+    }
+    if size > params.s2 as usize + MESSAGE_RESPONSE_SIZE
+        && type_in(packet, type_hash, params.s2, params.h2)
+    {
+        return Some((MESSAGE_RESPONSE_SIZE, MESSAGE_RESPONSE_TYPE, params.s2));
+    }
+    if size > params.s3 as usize + MESSAGE_COOKIE_REPLY_SIZE
+        && type_in(packet, type_hash, params.s3, params.h3)
+    {
+        return Some((
+            MESSAGE_COOKIE_REPLY_SIZE,
+            MESSAGE_COOKIE_REPLY_TYPE,
+            params.s3,
+        ));
+    }
+    None
+}
+
+/// Peeks the un-masked 32-bit transport receiver index at `S4 + 4..S4 + 8`
+/// without mutating `packet`, XORing bytes `4..8` of `keystream` when header
+/// protection is enabled.
+#[inline]
+fn peek_transport_receiver(packet: &[u8], s4: u32, keystream: Option<&[u8; 64]>) -> Option<u32> {
+    let off = s4 as usize + MESSAGE_TRANSPORT_OFFSET_RECEIVER;
+    let raw: [u8; 4] = packet.get(off..off + 4)?.try_into().ok()?;
+    let bytes = match keystream {
+        Some(ks) => [
+            raw[0] ^ ks[4],
+            raw[1] ^ ks[5],
+            raw[2] ^ ks[6],
+            raw[3] ^ ks[7],
+        ],
+        None => raw,
+    };
+    Some(u32::from_le_bytes(bytes))
+}
+
+/// Rebuilds the header-protection keystream, classifies the datagram (using an
+/// `O(1)` active-keypair index lookup only when handshake and transport tests
+/// both match, so exact-size transport collisions and trailed handshakes are
+/// disambiguated without extra crypto or DoS exposure), and un-XORs the
 /// obfuscated fields where the datagram lies (`receive.go:136-263`). `None`
 /// for anything to drop.
-fn unmask(params: &AwgParams, logger: Logger, packet: &mut [u8]) -> Option<Datagram> {
+fn unmask_with<F>(
+    params: &AwgParams,
+    logger: Logger,
+    packet: &mut [u8],
+    mut has_active_keypair: F,
+) -> Option<Datagram>
+where
+    F: FnMut(u32) -> bool,
+{
     // `MinMessageSize` (`constants.go:31`).
     if packet.len() < MESSAGE_KEEPALIVE_SIZE {
         return None;
@@ -341,8 +434,41 @@ fn unmask(params: &AwgParams, logger: Logger, packet: &mut [u8]) -> Option<Datag
         None => &[0u8; 4],
     };
 
-    let (msg_size, msg_type, padding) =
-        determine_packet_type_and_padding(params, packet, type_hash);
+    let is_transport = packet.len() >= params.s4 as usize + MESSAGE_TRANSPORT_SIZE
+        && type_in(packet, type_hash, params.s4, params.h4);
+    let ks_ref = keystream.as_deref();
+    let (msg_size, msg_type, padding) = if let Some(exact) =
+        exact_handshake_match(params, packet, type_hash)
+    {
+        if is_transport
+            && peek_transport_receiver(packet, params.s4, ks_ref)
+                .is_some_and(&mut has_active_keypair)
+        {
+            (MESSAGE_TRANSPORT_SIZE, MESSAGE_TRANSPORT_TYPE, params.s4)
+        } else {
+            exact
+        }
+    } else if is_transport {
+        if params.random_trailers {
+            if let Some(relaxed) = relaxed_handshake_match(params, packet, type_hash) {
+                if peek_transport_receiver(packet, params.s4, ks_ref)
+                    .is_some_and(&mut has_active_keypair)
+                {
+                    (MESSAGE_TRANSPORT_SIZE, MESSAGE_TRANSPORT_TYPE, params.s4)
+                } else {
+                    relaxed
+                }
+            } else {
+                (MESSAGE_TRANSPORT_SIZE, MESSAGE_TRANSPORT_TYPE, params.s4)
+            }
+        } else {
+            (MESSAGE_TRANSPORT_SIZE, MESSAGE_TRANSPORT_TYPE, params.s4)
+        }
+    } else if params.random_trailers {
+        relaxed_handshake_match(params, packet, type_hash).unwrap_or((0, MESSAGE_UNKNOWN_TYPE, 0))
+    } else {
+        (0, MESSAGE_UNKNOWN_TYPE, 0)
+    };
     if msg_type == MESSAGE_UNKNOWN_TYPE {
         logger.verbosef(format_args!("Received message with unknown type"));
         return None;
@@ -394,6 +520,42 @@ fn unmask(params: &AwgParams, logger: Logger, packet: &mut [u8]) -> Option<Datag
     Some(Datagram::Handshake(msg_type, padding..padding + msg_size))
 }
 
+/// Zero-allocation wrapper around [`unmask_with`] that borrows `snapshot`
+/// directly on the hot path and refreshes `snapshot` at most once on a rare
+/// handshake/transport ambiguity miss.
+fn unmask<S: Sink>(
+    sink: &mut S,
+    snapshot: &mut Arc<Snapshot>,
+    logger: Logger,
+    packet: &mut [u8],
+) -> Option<Datagram> {
+    let mut refreshed: Option<Arc<Snapshot>> = None;
+    let kind = {
+        let snap = &**snapshot;
+        unmask_with(snap.params(), logger, packet, |receiver| {
+            if snap
+                .lookup_index(receiver)
+                .is_some_and(|e| e.kind == IndexKind::Keypair)
+            {
+                return true;
+            }
+            let fresh = sink.current_snapshot();
+            if Arc::ptr_eq(&fresh, snapshot) {
+                return false;
+            }
+            let hit = fresh
+                .lookup_index(receiver)
+                .is_some_and(|e| e.kind == IndexKind::Keypair);
+            refreshed = Some(fresh);
+            hit
+        })
+    };
+    if let Some(fresh) = refreshed {
+        *snapshot = fresh;
+    }
+    kind
+}
+
 /// Dispatches one received datagram on the calling thread: un-masks it, then
 /// hands transport messages to [`handle_transport`] and everything else to the
 /// control plane.
@@ -408,7 +570,7 @@ fn handle_datagram<S: Sink>(
     now: Instant,
     scratch: &mut RxScratch,
 ) {
-    let kind = unmask(snapshot.params(), io.logger, packet);
+    let kind = unmask(sink, snapshot, io.logger, packet);
     match kind {
         Some(Datagram::Transport(at)) => handle_transport(
             sink,
@@ -1526,7 +1688,7 @@ pub(super) fn recv_pipelined<S: Sink>(
             for packet in payload.chunks_mut(step) {
                 let at = start;
                 start += packet.len();
-                match unmask(snapshot.params(), logger, packet) {
+                match unmask(sink, &mut snapshot, logger, packet) {
                     Some(Datagram::Transport(offset)) => {
                         let message = &packet[offset..];
                         let Some((receiver, counter)) = parse_transport_header(message) else {
@@ -2814,5 +2976,82 @@ mod tests {
             "buffers_made ({buffers_made}) exceeded bounded O(RX_BATCHES) pool"
         );
         assert!(line.lock().in_flight.is_empty());
+    }
+
+    #[test]
+    fn unmask_disambiguates_exact_size_and_trailed_collisions_with_random_trailers() {
+        let params = AwgParams {
+            s1: 40,
+            s2: 24,
+            s3: 60,
+            s4: 20,
+            h1: UintRange::from_u32(1, 1),
+            h2: UintRange::from_u32(5, u32::MAX),
+            h3: UintRange::from_u32(2, 2),
+            h4: UintRange::from_u32(3, 3),
+            random_trailers: true,
+            ..AwgParams::default()
+        };
+        params.validate().unwrap();
+
+        let active_keypair_index: u32 = 0x1234_5678;
+        assert!(params.h2.contains(active_keypair_index));
+        let has_keypair = |idx: u32| idx == active_keypair_index;
+
+        // 1. Exact-size transport packet (116 bytes == S2 + 92) from an unpatched
+        //    peer with active keypair receiver index in H2 -> Transport(20).
+        let mut transport_pkt = vec![0u8; params.s2 as usize + MESSAGE_RESPONSE_SIZE];
+        transport_pkt[20..24].copy_from_slice(&3u32.to_le_bytes());
+        transport_pkt[24..28].copy_from_slice(&active_keypair_index.to_le_bytes());
+        assert!(matches!(
+            unmask_with(&params, Logger::new(), &mut transport_pkt, has_keypair),
+            Some(Datagram::Transport(20))
+        ));
+
+        // 2. Genuine exact-size handshake response (116 bytes) where S4 happens to
+        //    contain H4 by chance, but S2 (= S4+4) is not an active keypair index
+        //    -> Handshake(Response).
+        let mut response_pkt = vec![0u8; params.s2 as usize + MESSAGE_RESPONSE_SIZE];
+        response_pkt[20..24].copy_from_slice(&3u32.to_le_bytes());
+        response_pkt[24..28].copy_from_slice(&0x0000_0099u32.to_le_bytes());
+        assert!(matches!(
+            unmask_with(&params, Logger::new(), &mut response_pkt, has_keypair),
+            Some(Datagram::Handshake(MESSAGE_RESPONSE_TYPE, _))
+        ));
+
+        // 3. Handshake initiation with random trailer whose bytes at S4 happen to
+        //    match H4, while S4+4 is NOT an active keypair index -> falls back to
+        //    Handshake(Initiation) instead of dropping in transport.
+        let mut trailed_init = vec![0u8; params.s1 as usize + MESSAGE_INITIATION_SIZE + 32];
+        trailed_init[20..24].copy_from_slice(&3u32.to_le_bytes());
+        trailed_init[24..28].copy_from_slice(&0x0000_0077u32.to_le_bytes());
+        trailed_init[40..44].copy_from_slice(&1u32.to_le_bytes());
+        assert!(matches!(
+            unmask_with(&params, Logger::new(), &mut trailed_init, has_keypair),
+            Some(Datagram::Handshake(MESSAGE_INITIATION_TYPE, _))
+        ));
+
+        // 4. Same disambiguation works with header_protection_key enabled.
+        let hp_params = AwgParams {
+            header_protection_key: crate::crypto::HeaderCipherKey::from_bytes([0xABu8; 32]),
+            ..params
+        };
+        hp_params.validate().unwrap();
+        let mut hp_transport = vec![0u8; hp_params.s2 as usize + MESSAGE_RESPONSE_SIZE];
+        hp_transport[..12].copy_from_slice(&[0x11u8; 12]);
+        hp_transport[20..24].copy_from_slice(&3u32.to_le_bytes());
+        hp_transport[24..28].copy_from_slice(&active_keypair_index.to_le_bytes());
+        // Protect 16-byte transport header in place.
+        let (pad, rest) = hp_transport.split_at_mut(20);
+        hdrprot::apply_with_pad(&hp_params.header_protection_key, pad, &mut rest[..16]);
+        assert!(matches!(
+            unmask_with(&hp_params, Logger::new(), &mut hp_transport, has_keypair),
+            Some(Datagram::Transport(20))
+        ));
+        // Unmask restored the cleartext receiver index at S4+4.
+        assert_eq!(
+            u32::from_le_bytes(hp_transport[24..28].try_into().unwrap()),
+            active_keypair_index
+        );
     }
 }
