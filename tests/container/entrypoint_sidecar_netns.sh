@@ -190,4 +190,24 @@ allowed_ip=::/0
     "10.8.1.2/32" \
     check_v4only_dual_allowed
 
+run_case dual_v4ep_expanded_v6def \
+    "private_key=x
+public_key=y
+endpoint=198.51.100.7:51820
+allowed_ip=0.0.0.0/0
+allowed_ip=0:0:0:0:0:0:0:0/0
+" \
+    "10.8.1.2/32 fd00::2/128" \
+    check_dual_v4ep
+
+run_case v4only_expanded_v6def \
+    "private_key=x
+public_key=y
+endpoint=198.51.100.7:51820
+allowed_ip=0.0.0.0/0
+allowed_ip=0:0:0:0:0:0:0:0/0
+" \
+    "10.8.1.2/32" \
+    check_v4only_dual_allowed
+
 exit "$failed"

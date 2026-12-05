@@ -63,6 +63,7 @@ public_key=d0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeef
 allowed_ip=10.8.0.3/32
 UAPI
     case "$data" in
+        *EXPANDED_DEFAULT_TEST*) printf 'allowed_ip=1.2.3.4/0\nallowed_ip=0:0:0:0:0:0:0:0/0\n' >> "$out" ;;
         *DEFAULT_TEST*) printf 'allowed_ip=0.0.0.0/0\nallowed_ip=::/0\n' >> "$out" ;;
         *V6_TEST*) printf 'allowed_ip=fd00::3/128\n' >> "$out" ;;
     esac
@@ -170,6 +171,20 @@ check_has "server default ignore: warned ::/0" "ignoring default allowed_ip ::/0
 check_lacks "server default ignore: no 0.0.0.0/0 route" "0.0.0.0/0" "$S_DIR/routes"
 check_lacks "server default ignore: no ::/0 route" "::/0" "$S_DIR/routes"
 check_has "server default ignore: NAT on eth0" "nat POSTROUTING -o eth0 -j MASQUERADE" "$S_DIR/rules.iptables-legacy"
+
+# 2b. Server .conf with expanded default spellings (1.2.3.4/0 and 0:0:0:0:0:0:0:0/0):
+#     normalized and ignored with warning, no default hijack.
+mkdir -p "$S_DIR/config_expdef"
+cp "$S_DIR/config/server.conf" "$S_DIR/config_expdef/server.conf"
+echo "# EXPANDED_DEFAULT_TEST" >> "$S_DIR/config_expdef/server.conf"
+start srv_expdef "AWG_CONFIG_DIR=$S_DIR/config_expdef" AWG_NAT=on
+check_has "server expanded default ignore: exit code" "rc=0" "$S_DIR/srv_expdef"
+check_has "server expanded default ignore: warned 0.0.0.0/0" "ignoring default allowed_ip 0.0.0.0/0" "$S_DIR/srv_expdef"
+check_has "server expanded default ignore: warned ::/0" "ignoring default allowed_ip ::/0" "$S_DIR/srv_expdef"
+check_lacks "server expanded default ignore: no 0.0.0.0/0 route" "0.0.0.0/0" "$S_DIR/routes"
+check_lacks "server expanded default ignore: no 1.2.3.4/0 route" "1.2.3.4/0" "$S_DIR/routes"
+check_lacks "server expanded default ignore: no ::/0 route" "::/0" "$S_DIR/routes"
+check_lacks "server expanded default ignore: no expanded v6 route" "0:0:0:0:0:0:0:0/0" "$S_DIR/routes"
 
 # 3. AWG_NAT=off disables egress NAT while preserving routes & MSS clamping
 start srv_nat_off "AWG_CONFIG_DIR=$S_DIR/config" AWG_NAT=off
