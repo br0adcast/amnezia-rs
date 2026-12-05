@@ -31,6 +31,10 @@ use amnezia_rs::tun::Tun;
 
 const ENV_WG_TUN_FD: &str = "WG_TUN_FD";
 const ENV_WG_UAPI_FD: &str = "WG_UAPI_FD";
+/// Internal `(st_dev, st_ino)` identity passed alongside `WG_UAPI_FD` across
+/// `daemonize()` re-exec so the child verifies the socket path still names the
+/// listener bound by the parent before claiming `watch_socket`/`Drop` ownership.
+const ENV_WG_UAPI_FILE_ID: &str = "WG_UAPI_FILE_ID";
 /// Internal descriptor passed from the daemonizing parent to the re-exec'd
 /// child carrying the pre-validated `--config` payload (avoids re-reading
 /// FIFOs/process substitutions or hitting parent/child TOCTOU).
@@ -924,18 +928,22 @@ fn run(cli: Cli) -> i32 {
 
     // `UAPIListen` (`ipc/uapi_linux.go:75-113`): watch the socket file so that
     // deleting it shuts the device down. The daemonizing parent above never
-    // serves the socket, so it does not watch it either, as in Go.
+    // serves the socket, so it does not watch it either, as in Go. External
+    // supervisors passing `WG_UAPI_FD` without a verified bind-time identity
+    // retain ownership of the socket path lifecycle (`file_identity() == None`).
     let mut uapi = uapi;
-    match uapi.watch_socket() {
-        Ok(()) => {}
-        // Deleted already: nothing could ever reach the device.
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            logger.errorf(format_args!("Failed to listen on uapi socket: {err}"));
-            return EXIT_SETUP_FAILED;
+    if uapi.file_identity().is_some() {
+        match uapi.watch_socket() {
+            Ok(()) => {}
+            // Deleted already: nothing could ever reach the device.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                logger.errorf(format_args!("Failed to listen on uapi socket: {err}"));
+                return EXIT_SETUP_FAILED;
+            }
+            // Go refuses to start without the watch; a tunnel that merely goes on
+            // running after its socket is deleted is the lesser harm.
+            Err(err) => logger.errorf(format_args!("Failed to watch the UAPI socket: {err}")),
         }
-        // Go refuses to start without the watch; a tunnel that merely goes on
-        // running after its socket is deleted is the lesser harm.
-        Err(err) => logger.errorf(format_args!("Failed to watch the UAPI socket: {err}")),
     }
 
     let (bind, _port) = match UdpBind::open(0) {
@@ -1024,6 +1032,44 @@ fn parse_fd_env(value: Option<&str>) -> io::Result<Option<RawFd>> {
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err)),
         _ => Ok(None),
     }
+}
+
+/// Reads an internal `<dev>:<ino>` socket identity from `name`.
+fn read_file_id_env(name: &str) -> io::Result<Option<(u64, u64)>> {
+    let value = std::env::var(name).ok();
+    parse_file_id_env(value.as_deref())
+}
+
+fn parse_file_id_env(value: Option<&str>) -> io::Result<Option<(u64, u64)>> {
+    let Some(raw) = value.filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let Some((dev_s, ino_s)) = raw.split_once(':') else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid {ENV_WG_UAPI_FILE_ID}: {raw}"),
+        ));
+    };
+    let valid_dec = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !valid_dec(dev_s) || !valid_dec(ino_s) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid {ENV_WG_UAPI_FILE_ID}: {raw}"),
+        ));
+    }
+    let dev = dev_s.parse::<u64>().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid {ENV_WG_UAPI_FILE_ID}: {raw}"),
+        )
+    })?;
+    let ino = ino_s.parse::<u64>().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid {ENV_WG_UAPI_FILE_ID}: {raw}"),
+        )
+    })?;
+    Ok(Some((dev, ino)))
 }
 
 /// Reads and pre-validates a `--config` file before opening interfaces or daemonizing.
@@ -1190,18 +1236,30 @@ fn resolve_udp_offload_from(value: Option<&str>) -> io::Result<bool> {
     }
 }
 
-/// `ipc.UAPIOpen` / supplied fd (`main.go:157-171`). The socket path is
-/// remembered for the env-fd case so `Drop` unlinks it like Go's
-/// `SetUnlinkOnClose(true)`.
+/// `ipc.UAPIOpen` / supplied fd (`main.go:157-171`). When `WG_UAPI_FILE_ID` is
+/// also supplied (our own `daemonize()` handoff), verifies the bind-time
+/// `(st_dev, st_ino)` identity before claiming `watch_socket`/`Drop` ownership.
 fn open_uapi(iface: &str) -> io::Result<UapiListener> {
     match read_fd_env(ENV_WG_UAPI_FD)? {
         Some(fd) => {
-            UapiListener::from_fd(fd, UapiListener::socket_path(iface, Path::new(UAPI_DIR)))
+            let path = UapiListener::socket_path(iface, Path::new(UAPI_DIR));
+            match read_file_id_env(ENV_WG_UAPI_FILE_ID)? {
+                Some(expected) => UapiListener::from_fd_with_identity(fd, path, expected),
+                None => UapiListener::from_fd(fd, path),
+            }
         }
         None => UapiListener::bind(iface, Path::new(UAPI_DIR)),
     }
 }
 
+/// Descriptors and verified socket ownership passed to the daemonized child.
+#[derive(Clone, Copy)]
+struct ChildFds {
+    tun: RawFd,
+    uapi: RawFd,
+    uapi_file_id: Option<(u64, u64)>,
+    config: Option<RawFd>,
+}
 /// `os.StartProcess` of ourselves with fds 3/4 (and optional config memfd on
 /// fd 5) (`main.go:179-223`).
 fn daemonize(
@@ -1236,9 +1294,12 @@ fn daemonize(
     let mut command = build_child_command(
         &exe,
         &argv,
-        tun.fd(),
-        uapi.fd(),
-        staged_config.as_ref().map(AsRawFd::as_raw_fd),
+        ChildFds {
+            tun: tun.fd(),
+            uapi: uapi.fd(),
+            uapi_file_id: uapi.file_identity(),
+            config: staged_config.as_ref().map(AsRawFd::as_raw_fd),
+        },
         log_level,
         log_level_set,
     )?;
@@ -1300,9 +1361,7 @@ fn child_args(argv: &[OsString]) -> &[OsString] {
 fn build_child_command(
     exe: &Path,
     argv: &[OsString],
-    tun_fd: RawFd,
-    uapi_fd: RawFd,
-    config_fd: Option<RawFd>,
+    fds: ChildFds,
     log_level: LogLevel,
     log_level_set: bool,
 ) -> io::Result<Command> {
@@ -1319,7 +1378,12 @@ fn build_child_command(
     command.args(child_args(argv));
     command.env(ENV_WG_TUN_FD, "3");
     command.env(ENV_WG_UAPI_FD, "4");
-    if config_fd.is_some() {
+    if let Some((dev, ino)) = fds.uapi_file_id {
+        command.env(ENV_WG_UAPI_FILE_ID, format!("{dev}:{ino}"));
+    } else {
+        command.env_remove(ENV_WG_UAPI_FILE_ID);
+    }
+    if fds.config.is_some() {
         command.env(ENV_WG_CONFIG_FD, "5");
     } else {
         command.env_remove(ENV_WG_CONFIG_FD);
@@ -1335,7 +1399,7 @@ fn build_child_command(
         command.stderr(Stdio::from(open_dev_null()?));
     }
 
-    configure_child_fds(&mut command, tun_fd, uapi_fd, config_fd);
+    configure_child_fds(&mut command, fds.tun, fds.uapi, fds.config);
     Ok(command)
 }
 
@@ -1922,9 +1986,12 @@ mod tests {
         let command = build_child_command(
             Path::new("/usr/bin/amnezia-rs"),
             &argv(&["amnezia-rs", "-f", "awg0"]),
-            -1,
-            -1,
-            None,
+            ChildFds {
+                tun: -1,
+                uapi: -1,
+                uapi_file_id: None,
+                config: None,
+            },
             LogLevel::Error,
             false,
         )
@@ -1940,6 +2007,7 @@ mod tests {
             .collect();
         assert_eq!(envs.get(ENV_WG_TUN_FD).unwrap().as_deref(), Some("3"));
         assert_eq!(envs.get(ENV_WG_UAPI_FD).unwrap().as_deref(), Some("4"));
+        assert_eq!(envs.get(ENV_WG_UAPI_FILE_ID).unwrap().as_deref(), None);
         assert_eq!(envs.get(ENV_WG_CONFIG_FD).unwrap().as_deref(), None);
         assert_eq!(
             envs.get(ENV_WG_PROCESS_FOREGROUND).unwrap().as_deref(),
@@ -1950,13 +2018,17 @@ mod tests {
         let args: Vec<_> = command.get_args().collect();
         assert_eq!(args, argv(&["-f", "awg0"]));
 
-        // When a staged config memfd is supplied, WG_CONFIG_FD=5 is passed.
+        // When bind-time socket identity and staged config memfd are supplied,
+        // WG_UAPI_FILE_ID and WG_CONFIG_FD=5 are propagated.
         let with_cfg = build_child_command(
             Path::new("/usr/bin/amnezia-rs"),
             &argv(&["amnezia-rs", "awg0", "--config", "/dev/fd/63"]),
-            -1,
-            -1,
-            Some(9),
+            ChildFds {
+                tun: -1,
+                uapi: -1,
+                uapi_file_id: Some((42, 9001)),
+                config: Some(9),
+            },
             LogLevel::Error,
             false,
         )
@@ -1966,6 +2038,40 @@ mod tests {
             .find(|(k, _)| *k == OsStr::new(ENV_WG_CONFIG_FD))
             .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
         assert_eq!(cfg_env.as_deref(), Some("5"));
+        let id_env = with_cfg
+            .get_envs()
+            .find(|(k, _)| *k == OsStr::new(ENV_WG_UAPI_FILE_ID))
+            .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+        assert_eq!(id_env.as_deref(), Some("42:9001"));
+    }
+
+    #[test]
+    fn uapi_file_id_env_parsing_matrix() {
+        assert_eq!(parse_file_id_env(None).unwrap(), None);
+        assert_eq!(parse_file_id_env(Some("")).unwrap(), None);
+        assert_eq!(
+            parse_file_id_env(Some("12:3456")).unwrap(),
+            Some((12, 3456))
+        );
+        assert_eq!(
+            parse_file_id_env(Some("0:18446744073709551615")).unwrap(),
+            Some((0, u64::MAX))
+        );
+        for bad in [
+            "12",
+            "12:",
+            ":34",
+            "12:34:56",
+            "+12:34",
+            "-1:2",
+            "abc:1",
+            "1:18446744073709551616",
+        ] {
+            assert!(
+                parse_file_id_env(Some(bad)).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
     }
 
     #[test]
@@ -2024,9 +2130,12 @@ mod tests {
         let mut command = build_child_command(
             Path::new("/bin/sh"),
             &argv(&["amnezia-rs", "-c", &script]),
-            src_tun.as_raw_fd(),
-            uapi.as_raw_fd(),
-            Some(cfg_memfd.as_raw_fd()),
+            ChildFds {
+                tun: src_tun.as_raw_fd(),
+                uapi: uapi.as_raw_fd(),
+                uapi_file_id: None,
+                config: Some(cfg_memfd.as_raw_fd()),
+            },
             LogLevel::Error,
             true,
         )
@@ -2118,9 +2227,12 @@ mod tests {
             Path::new("/bin/sh"),
             // `argv[0]` is the program name; only `-c <script>` is forwarded.
             &argv(&["amnezia-rs", "-c", script]),
-            tun.as_raw_fd(),
-            uapi.as_raw_fd(),
-            None,
+            ChildFds {
+                tun: tun.as_raw_fd(),
+                uapi: uapi.as_raw_fd(),
+                uapi_file_id: None,
+                config: None,
+            },
             LogLevel::Error,
             true,
         )
