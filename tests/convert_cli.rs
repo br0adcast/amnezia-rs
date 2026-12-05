@@ -407,3 +407,39 @@ fn failed_address_out_leaves_out_untouched_and_cleans_temp_files() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn trailing_slash_nonexistent_address_out_fails_without_overwriting_existing_out() {
+    let dir = scratch("trailing-slash");
+    let out = dir.join("awg0.conf");
+    std::fs::write(&out, "keep-existing-profile").unwrap();
+    let bad_addr = format!("{}/nonexistent/", dir.display());
+    let input = fixture("amnezia_awg_client.json");
+
+    let output = run(
+        &[
+            input.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--address-out",
+            &bad_addr,
+        ],
+        None,
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        "keep-existing-profile",
+        "trailing-slash --address-out must not overwrite --out"
+    );
+    let entries: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        entries.len(),
+        1,
+        "no temporary or backup files should remain: {entries:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

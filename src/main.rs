@@ -379,16 +379,29 @@ fn run_convert(cli: &ConvertCli) -> i32 {
         }
         None => None,
     };
-    if let Some(staged) = staged_out {
-        if let Err(message) = staged.commit() {
-            return fail(message);
+    match (staged_out, staged_addr) {
+        (Some(out), Some(addr)) => {
+            if let Err(message) = commit_staged_pair(out, addr) {
+                return fail(message);
+            }
         }
-    } else if let Err(message) = write_stdout(&conversion.config) {
-        return fail(message);
-    }
-    if let Some(staged) = staged_addr {
-        if let Err(message) = staged.commit() {
-            return fail(message);
+        (Some(out), None) => {
+            if let Err(message) = out.commit() {
+                return fail(message);
+            }
+        }
+        (None, Some(addr)) => {
+            if let Err(message) = write_stdout(&conversion.config) {
+                return fail(message);
+            }
+            if let Err(message) = addr.commit() {
+                return fail(message);
+            }
+        }
+        (None, None) => {
+            if let Err(message) = write_stdout(&conversion.config) {
+                return fail(message);
+            }
         }
     }
     eprintln!("note: input: {}", conversion.input.describe());
@@ -458,22 +471,116 @@ impl StagedPrivateFile {
     }
 }
 
-/// Stages `text` into a fresh `0600` sibling file without truncating an
-/// existing destination or leaving a permission window.
-fn stage_private(path: &Path, text: &str) -> Result<StagedPrivateFile, String> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+/// Allocates a unique sibling path in `parent` using `prefix` and `file_name`.
+fn next_sibling_path(parent: &Path, file_name: &std::ffi::OsStr, tag: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
-
     static SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(
+        ".{}.amnezia-rs-{tag}.{pid}.{seq}",
+        file_name.to_string_lossy()
+    ))
+}
 
+/// Commits two staged files, rolling back `first` (restoring its prior inode
+/// via a same-directory hardlink backup if it existed, or removing it if it
+/// was newly created) if renaming `second` fails.
+fn commit_staged_pair(
+    mut first: StagedPrivateFile,
+    second: StagedPrivateFile,
+) -> Result<(), String> {
+    let first_parent = first
+        .dest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let first_name = first.dest_path.file_name().ok_or_else(|| {
+        format!(
+            "failed to write {}: invalid destination path",
+            first.dest_path.display()
+        )
+    })?;
+
+    let mut backup_path: Option<PathBuf> = None;
+    let mut first_existed = false;
+    match std::fs::symlink_metadata(&first.dest_path) {
+        Ok(_) => {
+            first_existed = true;
+            for _ in 0..64 {
+                let candidate = next_sibling_path(first_parent, first_name, "bak");
+                match std::fs::hard_link(&first.dest_path, &candidate) {
+                    Ok(()) => {
+                        backup_path = Some(candidate);
+                        break;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "failed to write {}: {err}",
+                first.dest_path.display()
+            ));
+        }
+    }
+
+    if let Err(err) = std::fs::rename(&first.temp_path, &first.dest_path) {
+        if let Some(bak) = backup_path {
+            let _ = std::fs::remove_file(bak);
+        }
+        return Err(format!(
+            "failed to write {}: {err}",
+            first.dest_path.display()
+        ));
+    }
+    first.committed = true;
+
+    match second.commit() {
+        Ok(()) => {
+            if let Some(bak) = backup_path {
+                let _ = std::fs::remove_file(bak);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if let Some(bak) = backup_path {
+                let _ = std::fs::rename(&bak, &first.dest_path);
+            } else if !first_existed {
+                let _ = std::fs::remove_file(&first.dest_path);
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Validates that `path` names a writable file destination (rejecting trailing
+/// slashes, `.`/`..`/root paths, and existing directories) before staging.
+fn validate_output_path(path: &Path) -> Result<(&Path, &std::ffi::OsStr), String> {
+    use std::path::Component;
+    let raw = path.as_os_str().as_encoded_bytes();
+    if raw.is_empty() || raw.ends_with(b"/") {
+        return Err(format!(
+            "failed to write {}: destination path must name a file, not a directory",
+            path.display()
+        ));
+    }
+    if !matches!(path.components().next_back(), Some(Component::Normal(_))) {
+        return Err(format!(
+            "failed to write {}: invalid destination path",
+            path.display()
+        ));
+    }
     let file_name = path.file_name().ok_or_else(|| {
         format!(
             "failed to write {}: invalid destination path",
             path.display()
         )
     })?;
-    if path.is_dir() {
+    if path.is_dir() || std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
         return Err(format!(
             "failed to write {}: Is a directory",
             path.display()
@@ -483,15 +590,19 @@ fn stage_private(path: &Path, text: &str) -> Result<StagedPrivateFile, String> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let pid = std::process::id();
+    Ok((parent, file_name))
+}
+
+/// Stages `text` into a fresh `0600` sibling file without truncating an
+/// existing destination or leaving a permission window.
+fn stage_private(path: &Path, text: &str) -> Result<StagedPrivateFile, String> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let (parent, file_name) = validate_output_path(path)?;
 
     for _ in 0..64 {
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let temp_name = format!(
-            ".{}.amnezia-rs-tmp.{pid}.{seq}",
-            file_name.to_string_lossy()
-        );
-        let temp_path = parent.join(temp_name);
+        let temp_path = next_sibling_path(parent, file_name, "tmp");
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1515,5 +1626,40 @@ mod tests {
         assert!(next.as_raw_fd() > 4, "got fd {}", next.as_raw_fd());
         drop(next);
         drop(reserved);
+    }
+
+    #[test]
+    fn commit_staged_pair_rolls_back_first_when_second_rename_fails() {
+        let dir = std::env::temp_dir().join(format!("awg-commit-rollback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Case 1: Pre-existing first output is restored verbatim on second rename failure.
+        let out = dir.join("awg0.conf");
+        let addr = dir.join("awg0.addr");
+        std::fs::write(&out, "original-profile").unwrap();
+        let staged_out = stage_private(&out, "replacement-profile").unwrap();
+        let staged_addr = stage_private(&addr, "10.8.0.2/32\n").unwrap();
+        // Force second rename to fail at commit time (EISDIR).
+        std::fs::create_dir(&addr).unwrap();
+        assert!(commit_staged_pair(staged_out, staged_addr).is_err());
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "original-profile");
+        let _ = std::fs::remove_dir(&addr);
+        let _ = std::fs::remove_file(&out);
+
+        // Case 2: Newly created first output is unlinked on second rename failure.
+        let staged_out = stage_private(&out, "fresh-profile").unwrap();
+        let staged_addr = stage_private(&addr, "10.8.0.2/32\n").unwrap();
+        std::fs::create_dir(&addr).unwrap();
+        assert!(commit_staged_pair(staged_out, staged_addr).is_err());
+        assert!(!out.exists(), "newly created --out must be rolled back");
+        let _ = std::fs::remove_dir(&addr);
+        let remaining: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert!(
+            remaining.is_empty(),
+            "no temporary or backup files should remain"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
