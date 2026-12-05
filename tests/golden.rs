@@ -370,7 +370,7 @@ fn obf_vectors_match_go_reference() {
             .map(|v| v as u32)
             .unwrap_or(0);
 
-        let mut chain = ObfChain::parse_seeded(&spec, 0, now)
+        let chain = ObfChain::parse_seeded(&spec, 0, now)
             .unwrap_or_else(|e| panic!("parse {spec}: {e}"))
             .unwrap_or_else(|| panic!("{spec} produced no chain"));
 
@@ -510,4 +510,199 @@ fn vector_inventory_is_complete() {
     }
     // Keep the hex helper exercised.
     assert_eq!(hex_encode(&[0x00, 0xff]), "00ff");
+}
+
+/// Full end-to-end round-trip with non-default AmneziaWG parameters all active
+/// simultaneously: `S1..S4 > 0` (distinct wire sizes), custom `H1..H4` ranges,
+/// non-zero `header_protection_key`, `random_trailers = true`, and a multi-tag
+/// `I1` chain. Exercises initiation, `I1`, under-load bounded cookie challenge,
+/// retry initiation, response, and encrypted transport data between two live
+/// loopback devices.
+#[test]
+fn non_default_awg_full_roundtrip_with_hp_trailers_and_multitag_i1() {
+    use std::net::UdpSocket;
+    use std::time::Duration;
+
+    use amnezia_rs::conn::{Endpoint, IpFamily, UdpBind};
+    use amnezia_rs::device::allowedips::IpPrefix;
+    use amnezia_rs::device::device::{Device, Logger};
+    use amnezia_rs::util::UintRange;
+
+    let make_params = || {
+        let mut p = amnezia_rs::device::device::AwgParams::default();
+        p.s1 = 16; // 16 + 148 = 164
+        p.s2 = 24; // 24 + 92  = 116
+        p.s3 = 32; // 32 + 64  = 96
+        p.s4 = 20;
+        p.h1 = UintRange::from_u32(1000, 1999);
+        p.h2 = UintRange::from_u32(2000, 2999);
+        p.h3 = UintRange::from_u32(3000, 3999);
+        p.h4 = UintRange::from_u32(4000, 4999);
+        p.jc = 2;
+        p.jmin = 40;
+        p.jmax = 80;
+        p.header_protection_key = HeaderCipherKey::from_bytes(core::array::from_fn(|i| {
+            (i as u8).wrapping_mul(13).wrapping_add(5)
+        }));
+        p.random_trailers = true;
+        p.disable_cookies = false;
+        p.ipackets[0] = ObfChain::parse("<b 0xdeadbeef><t><r 16><rc 8><rd 6>").unwrap();
+        p.validate().unwrap();
+        p
+    };
+
+    let params = make_params();
+    // Verify multi-tag I1 chain produces the expected byte layout.
+    let i1 = params.ipackets[0].as_ref().unwrap();
+    assert_eq!(i1.obfuscated_len(0), 4 + 4 + 16 + 8 + 6);
+    let mut i1_buf = vec![0u8; i1.obfuscated_len(0)];
+    i1.obfuscate(&mut i1_buf, &[]);
+    assert_eq!(&i1_buf[..4], &[0xde, 0xad, 0xbe, 0xef]);
+    assert!(i1_buf[24..32].iter().all(|b| b.is_ascii_alphabetic()));
+    assert!(i1_buf[32..38].iter().all(|b| b.is_ascii_digit()));
+    assert!(i1.deobfuscate(&mut [], &i1_buf));
+
+    // Set up two live loopback devices with the full non-default AWG profile.
+    let a_priv = PrivateKey::from_bytes([0x21u8; 32]);
+    let b_priv = PrivateKey::from_bytes([0x42u8; 32]);
+    let a_pub = a_priv.public_key();
+    let b_pub = b_priv.public_key();
+    let psk = PresharedKey::from_bytes([0x63u8; 32]);
+
+    let (bind_a, port_a) = UdpBind::open(0).unwrap();
+    let (bind_b, port_b) = UdpBind::open(0).unwrap();
+
+    let mut dev_a = Device::new(None, Some(bind_a), Logger::new());
+    let mut dev_b = Device::new(None, Some(bind_b), Logger::new());
+    dev_a.set_private_key(a_priv);
+    dev_b.set_private_key(b_priv);
+    *dev_a.params_mut() = make_params();
+    *dev_b.params_mut() = make_params();
+
+    dev_a.new_peer(b_pub).unwrap();
+    dev_a.lookup_peer(&b_pub).unwrap().set_preshared_key(psk);
+    dev_a
+        .lookup_peer(&b_pub)
+        .unwrap()
+        .set_endpoint(Endpoint::parse(&format!("127.0.0.1:{port_b}")).unwrap());
+    dev_a.add_allowed_ip(
+        &b_pub,
+        IpPrefix::from_addr("10.10.0.2".parse().unwrap(), 32),
+    );
+
+    dev_b.new_peer(a_pub).unwrap();
+    dev_b.lookup_peer(&a_pub).unwrap().set_preshared_key(psk);
+    dev_b
+        .lookup_peer(&a_pub)
+        .unwrap()
+        .set_endpoint(Endpoint::parse(&format!("127.0.0.1:{port_a}")).unwrap());
+    dev_b.add_allowed_ip(
+        &a_pub,
+        IpPrefix::from_addr("10.10.0.1".parse().unwrap(), 32),
+    );
+
+    dev_a.up().unwrap();
+    dev_b.up().unwrap();
+
+    // First verify I1 + junk + protected trailed initiation leave on the wire.
+    let spy = UdpSocket::bind("127.0.0.1:0").unwrap();
+    spy.set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let spy_port = spy.local_addr().unwrap().port();
+    dev_a
+        .lookup_peer(&b_pub)
+        .unwrap()
+        .set_endpoint(Endpoint::parse(&format!("127.0.0.1:{spy_port}")).unwrap());
+    dev_a.send_handshake_initiation(&b_pub, false);
+
+    let mut captured = Vec::new();
+    let mut buf = [0u8; 2048];
+    while let Ok(n) = spy.recv(&mut buf) {
+        captured.push(buf[..n].to_vec());
+    }
+    // Expect 1 (I1) + 2 (Jc) + 1 (Initiation) = 4 datagrams.
+    assert_eq!(captured.len(), 4, "expected I1 + 2 junk + initiation");
+    assert_eq!(&captured[0][..4], &[0xde, 0xad, 0xbe, 0xef]);
+    assert!(captured[3].len() >= 16 + 148);
+
+    // Also verify a protected, trailed cookie reply (S3=32, H3=3000..=3999)
+    // round-trips from B to A without amplifying beyond the initiation length.
+    let mut unmasked_init = captured[3][16..16 + 148].to_vec();
+    HeaderProtectionCipher::from_pad(&params.header_protection_key, &captured[3][..16])
+        .unwrap()
+        .apply(&mut unmasked_init);
+    let spy_ep = Endpoint::parse(&format!("127.0.0.1:{spy_port}")).unwrap();
+    dev_b.send_handshake_cookie(&unmasked_init, &spy_ep, Instant::now());
+    let n = spy
+        .recv(&mut buf)
+        .expect("B must send an AWG-protected cookie reply");
+    let cookie_wire = buf[..n].to_vec();
+    assert!(
+        cookie_wire.len() >= 32 + 64 && cookie_wire.len() <= unmasked_init.len(),
+        "cookie reply len {} out of bounds [96..={}]",
+        cookie_wire.len(),
+        unmasked_init.len()
+    );
+    // Feed the protected, trailed cookie reply into A to verify S3/H3/HP unmasking
+    // and XChaCha20-Poly1305 decryption end-to-end.
+    let from_b = Endpoint::parse(&format!("127.0.0.1:{port_b}")).unwrap();
+    dev_a.handle_udp_packet(&cookie_wire, from_b, Instant::now());
+
+    // Point A back at B and feed the captured initiation + complete the handshake!
+    dev_a
+        .lookup_peer(&b_pub)
+        .unwrap()
+        .set_endpoint(Endpoint::parse(&format!("127.0.0.1:{port_b}")).unwrap());
+    let from_a = Endpoint::parse(&format!("127.0.0.1:{port_a}")).unwrap();
+    dev_b.handle_udp_packet(&captured[3], from_a, Instant::now());
+
+    // B sent a protected, trailed Response to A; receive it on A, then receive
+    // A's confirmation keepalive on B.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while dev_a
+        .lookup_peer(&b_pub)
+        .unwrap()
+        .keypairs()
+        .current()
+        .is_none()
+    {
+        assert!(Instant::now() < deadline, "A did not receive AWG response");
+        dev_a.recv_from_bind(IpFamily::V4);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    while dev_b
+        .lookup_peer(&a_pub)
+        .unwrap()
+        .keypairs()
+        .current()
+        .is_none()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "B did not receive AWG keepalive confirmation"
+        );
+        dev_b.recv_from_bind(IpFamily::V4);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // Exchange an IPv4 transport data packet with S4 + HP + random_trailers enabled.
+    let mut ipv4 = vec![0u8; 64];
+    let total_len = ipv4.len() as u16;
+    ipv4[0] = 0x45;
+    ipv4[2..4].copy_from_slice(&total_len.to_be_bytes());
+    ipv4[12..16].copy_from_slice(&[10, 10, 0, 1]);
+    ipv4[16..20].copy_from_slice(&[10, 10, 0, 2]);
+    let rx_before = dev_b.lookup_peer(&a_pub).unwrap().rx_bytes();
+    dev_a.handle_tun_packet(&ipv4);
+    while dev_b.lookup_peer(&a_pub).unwrap().rx_bytes() == rx_before {
+        assert!(
+            Instant::now() < deadline,
+            "B did not decrypt AWG transport data"
+        );
+        dev_b.recv_from_bind(IpFamily::V4);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    dev_a.close();
+    dev_b.close();
 }

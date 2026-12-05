@@ -75,6 +75,18 @@ fn derive_encryption_key(public_key: &PublicKey) -> [u8; KEY_SIZE] {
     blake2s256_concat(WG_LABEL_COOKIE.as_bytes(), public_key.as_bytes())
 }
 
+/// Verifies WireGuard MAC1 (`CheckMAC1`) directly against a precomputed
+/// `mac1_key` (`BLAKE2s("mac1----" || recipient_public_key)`).
+///
+/// Short inputs return `false` rather than panicking.
+pub(crate) fn verify_mac1(mac1_key: &[u8; KEY_SIZE], msg: &[u8]) -> bool {
+    let Some((smac1, _)) = mac_offsets(msg.len()) else {
+        return false;
+    };
+    let computed = blake2s128(mac1_key, &msg[..smac1]);
+    mac_eq(&computed, &msg[smac1..smac1 + MAC_SIZE])
+}
+
 /// The responding side (`CookieChecker` in `cookie.go:18-28`).
 pub struct CookieChecker {
     mac1_key: [u8; KEY_SIZE],
@@ -108,14 +120,17 @@ impl CookieChecker {
         self.mac2_secret_set = None;
     }
 
+    /// The precomputed MAC1 key (`BLAKE2s("mac1----" || local_public_key)`),
+    /// derived solely from the device's public key so data threads can reject
+    /// invalid-MAC1 floods before touching the control-plane handshake queue.
+    pub(crate) fn mac1_key(&self) -> [u8; KEY_SIZE] {
+        self.mac1_key
+    }
+
     /// Verifies MAC1 (`CheckMAC1`): keyed BLAKE2s-128 over everything before the
     /// 16-byte MAC1 field. Short input returns `false` rather than panicking.
     pub fn check_mac1(&self, msg: &[u8]) -> bool {
-        let Some((smac1, _)) = mac_offsets(msg.len()) else {
-            return false;
-        };
-        let computed = blake2s128(&self.mac1_key, &msg[..smac1]);
-        mac_eq(&computed, &msg[smac1..smac1 + MAC_SIZE])
+        verify_mac1(&self.mac1_key, msg)
     }
 
     /// Verifies MAC2 (`CheckMAC2`): derives the cookie from the secret and

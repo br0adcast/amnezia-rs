@@ -91,12 +91,31 @@ pub fn parse_mtu(value: &str) -> Result<u32, String> {
 
 /// A `--config` file: the TUN MTU of its `mtu=` first line, if any, and the
 /// UAPI `set` body that follows.
-#[derive(Debug, PartialEq, Eq)]
+///
+/// Redacts `uapi` in [`fmt::Debug`] and volatile-zeros its backing bytes on
+/// [`Drop`] so startup private keys and preshared keys do not linger in memory
+/// or diagnostic output.
+#[derive(PartialEq, Eq)]
 pub struct ConfigFile {
     /// The MTU of a first line `mtu=N`.
     pub mtu: Option<u32>,
     /// The rest of the file, for [`Device::ipc_set`].
     pub uapi: String,
+}
+
+impl fmt::Debug for ConfigFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfigFile")
+            .field("mtu", &self.mtu)
+            .field("uapi", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for ConfigFile {
+    fn drop(&mut self) {
+        crate::util::volatile_zero_string(&mut self.uapi);
+    }
 }
 
 impl ConfigFile {
@@ -119,7 +138,7 @@ impl ConfigFile {
                 .into());
             }
         }
-        let mut bytes = Vec::new();
+        let mut bytes = crate::util::ZeroizeGuard::new(Vec::new());
         file.take((MAX_UAPI_REQUEST as u64) + 1)
             .read_to_end(&mut bytes)?;
         if bytes.len() > MAX_UAPI_REQUEST {
@@ -129,8 +148,19 @@ impl ConfigFile {
             )
             .into());
         }
-        let text = String::from_utf8(bytes)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        let raw = std::mem::take(&mut *bytes);
+        let text = match String::from_utf8(raw) {
+            Ok(s) => crate::util::ZeroizeGuard::new(s),
+            Err(err) => {
+                let mut invalid = err.into_bytes();
+                crate::util::volatile_zero(&mut invalid);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "config file is not valid UTF-8",
+                )
+                .into());
+            }
+        };
         ConfigFile::parse(&text)
     }
 
@@ -187,6 +217,16 @@ impl ConfigFile {
             Some(mtu) => format!("{MTU_PREFIX}{mtu}\n{}", self.uapi),
             None => self.uapi.clone(),
         }
+    }
+
+    /// Writes this config directly into `writer` (`mtu=N\n` if present,
+    /// followed by the UAPI body) without allocating an extra copy of key
+    /// material on the heap.
+    pub fn write_to<W: io::Write>(&self, writer: &mut W) -> io::Result<()> {
+        if let Some(mtu) = self.mtu {
+            writeln!(writer, "{MTU_PREFIX}{mtu}")?;
+        }
+        writer.write_all(self.uapi.as_bytes())
     }
 
     /// Applies the UAPI body to `device`. On any error the device is left
@@ -509,5 +549,22 @@ mod tests {
             ConfigFile::parse(&without_mtu.to_text()).unwrap(),
             without_mtu
         );
+    }
+
+    #[test]
+    fn config_file_debug_redacts_uapi_and_write_to_matches_to_text() {
+        const SENTINEL: &str = "SYNTHETIC_DEBUG_SECRET_99E1";
+        let cfg = ConfigFile::parse(&format!("mtu=1360\nprivate_key={SENTINEL}\n")).unwrap();
+        let dbg = format!("{cfg:?}");
+        assert!(
+            !dbg.contains(SENTINEL),
+            "ConfigFile Debug leaked raw uapi: {dbg}"
+        );
+        assert!(dbg.contains("<redacted>"), "expected <redacted> in {dbg}");
+        assert!(dbg.contains("1360"), "expected mtu in {dbg}");
+
+        let mut buf = Vec::new();
+        cfg.write_to(&mut buf).unwrap();
+        assert_eq!(String::from_utf8(buf).unwrap(), cfg.to_text());
     }
 }

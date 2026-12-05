@@ -827,7 +827,7 @@ fn run(cli: Cli) -> i32 {
     // already-loaded config to the child via a private memfd (`WG_CONFIG_FD=5`)
     // so FIFOs, process substitutions (`<(...)`), and parent/child TOCTOU are
     // handled safely.
-    let config = match &cli.config {
+    let mut config = match &cli.config {
         Some(path) => {
             let loaded = if is_reexec_child {
                 match read_fd_env(ENV_WG_CONFIG_FD) {
@@ -976,9 +976,13 @@ fn run(cli: Cli) -> i32 {
 
     // `--config` is applied after `up()` so peers added by the file start
     // immediately and a configured `listen_port` rebinds, exactly as a `set`
-    // arriving right after daemon start would.
-    if let Some((path, config)) = &config {
-        if let Err(err) = config.apply(&mut device) {
+    // arriving right after daemon start would. Consume, wipe (`ConfigFile`'s
+    // `Drop`), and drop the plaintext config before entering `device.run()` so
+    // startup keys do not sit in heap memory for the daemon's lifetime.
+    if let Some((path, config)) = config.take() {
+        let apply_result = config.apply(&mut device);
+        drop(config);
+        if let Err(err) = apply_result {
             // Config errors are a startup failure: report on stderr (the Go
             // logger writes to stdout, but this file is a Rust-only extension)
             // and exit 1. No private key material is included in the message.
@@ -1069,7 +1073,7 @@ fn load_config_fd(fd: RawFd) -> Result<ConfigFile, amnezia_rs::config::ConfigErr
 /// (`memfd_create`, `MFD_CLOEXEC`) rewound to offset 0 for hand-off to the
 /// daemonized child.
 fn stage_config_memfd(config: &ConfigFile) -> io::Result<OwnedFd> {
-    use std::io::{Seek, SeekFrom, Write};
+    use std::io::{Seek, SeekFrom};
     // SAFETY: static NUL-terminated name; `MFD_CLOEXEC` keeps the fd out of
     // unrelated execs until `dup_child_fds` places it on fd 5.
     let fd = unsafe { libc::memfd_create(c"amnezia-rs-config".as_ptr(), libc::MFD_CLOEXEC) };
@@ -1078,7 +1082,7 @@ fn stage_config_memfd(config: &ConfigFile) -> io::Result<OwnedFd> {
     }
     // SAFETY: `fd` was just returned open and exclusively owned by `memfd_create`.
     let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-    file.write_all(config.to_text().as_bytes())?;
+    config.write_to(&mut file)?;
     file.seek(SeekFrom::Start(0))?;
     Ok(OwnedFd::from(file))
 }

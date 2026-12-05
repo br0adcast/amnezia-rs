@@ -21,7 +21,9 @@ use crate::conn::{Endpoint, IpFamily, UdpBind};
 use crate::crypto::PublicKey;
 use crate::tun::Tun;
 
+use super::cookie::verify_mac1;
 use super::device::{Device, DeviceState, Logger, QUEUE_HANDSHAKE_SIZE};
+use super::noise::{MESSAGE_COOKIE_REPLY_TYPE, MESSAGE_INITIATION_TYPE, MESSAGE_RESPONSE_TYPE};
 use super::peer::Peer;
 use super::pool::Pool;
 use super::queue::{DataEvent, Event, EventSender};
@@ -35,8 +37,15 @@ use super::snapshot::Snapshot;
 
 /// What the control thread shares with the data threads.
 pub(super) struct DataShared {
-    /// The routing view the control thread published last.
-    snapshot: Mutex<Arc<Snapshot>>,
+    /// The routing view the control thread published last, paired with its
+    /// monotonically increasing generation number.
+    snapshot: Mutex<(u64, Arc<Snapshot>)>,
+    /// Atomic mirror of the published snapshot generation so worker threads
+    /// only acquire [`Self::snapshot`] when a new snapshot was actually
+    /// published (eliminating mutex contention on unknown-receiver floods).
+    snapshot_gen: AtomicU64,
+    #[cfg(test)]
+    snapshot_locks: AtomicU64,
     /// The device state, mirrored on every transition.
     state: AtomicU8,
     /// Raised while the control thread stops the data threads, so that a
@@ -78,7 +87,10 @@ fn decode_state(value: u8) -> DeviceState {
 impl DataShared {
     pub(super) fn new() -> DataShared {
         DataShared {
-            snapshot: Mutex::new(Arc::new(Snapshot::empty())),
+            snapshot: Mutex::new((0, Arc::new(Snapshot::empty()))),
+            snapshot_gen: AtomicU64::new(0),
+            #[cfg(test)]
+            snapshot_locks: AtomicU64::new(0),
             state: AtomicU8::new(encode_state(DeviceState::Down)),
             stopping: AtomicBool::new(false),
             split_reads: AtomicU64::new(0),
@@ -106,16 +118,39 @@ impl DataShared {
         self.stopping.store(stopping, Ordering::Release);
     }
 
-    /// Replaces the published view.
+    /// Replaces the published view and advances [`Self::snapshot_gen`].
     pub(super) fn publish(&self, snapshot: Arc<Snapshot>) {
         // Swapping an `Arc` cannot leave the slot half-written, so a lock
         // poisoned by a panic elsewhere still holds a usable value.
-        *self.snapshot.lock().unwrap_or_else(PoisonError::into_inner) = snapshot;
+        let mut guard = self.snapshot.lock().unwrap_or_else(PoisonError::into_inner);
+        let next_gen = guard.0.wrapping_add(1);
+        *guard = (next_gen, snapshot);
+        self.snapshot_gen.store(next_gen, Ordering::Release);
+    }
+
+    /// Current published snapshot generation (lock-free).
+    pub(super) fn snapshot_gen(&self) -> u64 {
+        self.snapshot_gen.load(Ordering::Acquire)
+    }
+
+    /// The published view and its generation. The lock is held only to clone
+    /// the `Arc`.
+    pub(super) fn snapshot_with_gen(&self) -> (u64, Arc<Snapshot>) {
+        #[cfg(test)]
+        self.snapshot_locks.fetch_add(1, Ordering::Relaxed);
+        let guard = self.snapshot.lock().unwrap_or_else(PoisonError::into_inner);
+        (guard.0, Arc::clone(&guard.1))
     }
 
     /// The published view. The lock is held only to clone the `Arc`.
+    #[cfg(test)]
     pub(super) fn snapshot(&self) -> Arc<Snapshot> {
-        Arc::clone(&self.snapshot.lock().unwrap_or_else(PoisonError::into_inner))
+        self.snapshot_with_gen().1
+    }
+
+    #[cfg(test)]
+    pub(super) fn snapshot_lock_count(&self) -> u64 {
+        self.snapshot_locks.load(Ordering::Relaxed)
     }
 
     /// Accounts a TUN read that carried a segmentation-offload packet, split
@@ -333,6 +368,11 @@ const ACTIVITY_INTERVAL: Duration = Duration::from_millis(1);
 /// The [`Sink`] a worker thread runs the per-packet path with.
 pub(super) struct WorkerSink {
     shared: Arc<DataShared>,
+    /// Thread-local cached snapshot paired with its published generation so
+    /// lookups never acquire `DataShared::snapshot` unless a newer generation
+    /// was actually published.
+    cached_snapshot: Arc<Snapshot>,
+    cached_snapshot_gen: u64,
     events: EventSender,
     waker: Waker,
     logger: Logger,
@@ -361,8 +401,11 @@ impl WorkerSink {
         waker: Waker,
         logger: Logger,
     ) -> WorkerSink {
+        let (cached_snapshot_gen, cached_snapshot) = shared.snapshot_with_gen();
         WorkerSink {
             shared,
+            cached_snapshot,
+            cached_snapshot_gen,
             events,
             waker,
             logger,
@@ -375,6 +418,62 @@ impl WorkerSink {
             fatal: false,
             #[cfg(test)]
             tun_writes: Vec::new(),
+        }
+    }
+
+    /// Updates the cached snapshot iff `DataShared::snapshot_gen` moved.
+    fn sync_cached_snapshot(&mut self) -> bool {
+        let current_gen = self.shared.snapshot_gen();
+        if current_gen == self.cached_snapshot_gen {
+            return false;
+        }
+        let (gen, snap) = self.shared.snapshot_with_gen();
+        self.cached_snapshot_gen = gen;
+        self.cached_snapshot = snap;
+        true
+    }
+
+    /// Pre-filters handshake/cookie datagrams on the RX worker thread before
+    /// admitting them to `handshakes_waiting` or copying bytes:
+    /// - Initiation/Response must carry a valid `MAC1` for the device's
+    ///   public key (retried once if the device key rotated).
+    /// - Cookie replies must reference a live local receiver index in
+    ///   `index_table` (retried once if a newer snapshot was published).
+    fn handshake_precheck(&mut self, msg_type: u32, message: &[u8]) -> bool {
+        self.sync_cached_snapshot();
+        match msg_type {
+            MESSAGE_INITIATION_TYPE | MESSAGE_RESPONSE_TYPE => {
+                let Some(mac1_key) = self.cached_snapshot.mac1_key() else {
+                    // Synthetic test sinks on `Snapshot::empty()` have no key.
+                    return true;
+                };
+                if verify_mac1(mac1_key, message) {
+                    return true;
+                }
+                if self.sync_cached_snapshot() {
+                    if let Some(mac1_key) = self.cached_snapshot.mac1_key() {
+                        return verify_mac1(mac1_key, message);
+                    }
+                }
+                false
+            }
+            MESSAGE_COOKIE_REPLY_TYPE => {
+                if self.cached_snapshot.mac1_key().is_none() {
+                    return true;
+                }
+                let Some(raw_recv) = message.get(4..8) else {
+                    return false;
+                };
+                let receiver = u32::from_le_bytes(raw_recv.try_into().unwrap());
+                if self.cached_snapshot.lookup_index(receiver).is_some() {
+                    return true;
+                }
+                if self.sync_cached_snapshot() {
+                    return self.cached_snapshot.lookup_index(receiver).is_some();
+                }
+                false
+            }
+            _ => false,
         }
     }
 
@@ -486,16 +585,28 @@ impl Drop for WorkerSink {
 
 impl Sink for WorkerSink {
     fn current_snapshot(&mut self) -> Arc<Snapshot> {
-        self.shared.snapshot()
+        self.sync_cached_snapshot();
+        Arc::clone(&self.cached_snapshot)
+    }
+
+    fn newer_snapshot(&mut self, current: &Arc<Snapshot>) -> Option<Arc<Snapshot>> {
+        if !self.sync_cached_snapshot() && Arc::ptr_eq(&self.cached_snapshot, current) {
+            return None;
+        }
+        (!Arc::ptr_eq(&self.cached_snapshot, current)).then(|| Arc::clone(&self.cached_snapshot))
     }
 
     fn handshake_message(
         &mut self,
         msg_type: u32,
         message: &[u8],
+        wire_len: usize,
         endpoint: Endpoint,
         now: Instant,
     ) {
+        if !self.handshake_precheck(msg_type, message) {
+            return;
+        }
         // Bounded, as Go's handshake queue is: a flood the control thread
         // cannot keep up with is dropped here, before anything is copied.
         if !self.shared.admit_handshake() {
@@ -504,6 +615,7 @@ impl Sink for WorkerSink {
         self.pending.push(DataEvent::HandshakeMessage {
             msg_type,
             packet: message.to_vec(),
+            wire_len,
             endpoint,
             now,
         });
@@ -556,7 +668,7 @@ impl Sink for WorkerSink {
         // Coalesce across batches per peer so sustained TUN traffic to an
         // unestablished peer queues at most one HandshakeNeeded event until
         // the control thread handles it.
-        if let Some(peer_handle) = self.shared.snapshot().peer(peer).cloned() {
+        if let Some(peer_handle) = self.current_snapshot().peer(peer).cloned() {
             if !peer_handle.claim_handshake_needed() {
                 return;
             }
@@ -615,9 +727,10 @@ impl Device {
             DataEvent::HandshakeMessage {
                 msg_type,
                 packet,
+                wire_len,
                 endpoint,
                 now,
-            } => self.handle_handshake_message(msg_type, &packet, endpoint, now),
+            } => self.handle_handshake_message(msg_type, &packet, wire_len, endpoint, now),
             DataEvent::KeypairConfirmed {
                 peer,
                 removed,
@@ -1286,7 +1399,13 @@ mod tests {
         sink.handshake_needed(&b);
         sink.keypair_confirmed(&a, vec![7, 9], 42);
         sink.handshake_needed(&b);
-        sink.handshake_message(1, &[1, 2, 3], Endpoint::parse("127.0.0.1:1").unwrap(), now);
+        sink.handshake_message(
+            1,
+            &[1, 2, 3],
+            3,
+            Endpoint::parse("127.0.0.1:1").unwrap(),
+            now,
+        );
         sink.tun_read_failed();
         assert!(sink.flush());
 
@@ -1871,7 +1990,7 @@ mod tests {
             }
         };
         for _ in 0..QUEUE_HANDSHAKE_SIZE + 10 {
-            sink.handshake_message(1, &[1; 148], endpoint.clone(), now);
+            sink.handshake_message(1, &[1; 148], 148, endpoint.clone(), now);
         }
         sink.flush();
         assert_eq!(count_handshakes(&mut queue), QUEUE_HANDSHAKE_SIZE);
@@ -1879,8 +1998,8 @@ mod tests {
 
         // The control thread takes one: room for one more, and no more.
         assert_eq!(shared.handshake_taken(), QUEUE_HANDSHAKE_SIZE - 1);
-        sink.handshake_message(1, &[1; 148], endpoint.clone(), now);
-        sink.handshake_message(1, &[1; 148], endpoint.clone(), now);
+        sink.handshake_message(1, &[1; 148], 148, endpoint.clone(), now);
+        sink.handshake_message(1, &[1; 148], 148, endpoint.clone(), now);
         sink.flush();
         assert_eq!(count_handshakes(&mut queue), 1);
 
@@ -1888,7 +2007,7 @@ mod tests {
         for _ in 0..QUEUE_HANDSHAKE_SIZE {
             shared.handshake_taken();
         }
-        sink.handshake_message(1, &[1; 148], endpoint.clone(), now);
+        sink.handshake_message(1, &[1; 148], 148, endpoint.clone(), now);
         assert_eq!(shared.handshakes_waiting(), 1);
         drop(sink);
         assert_eq!(shared.handshakes_waiting(), 0);
@@ -1897,7 +2016,7 @@ mod tests {
         let (mut disconnected_sink, disconnected_queue) = sink_with_queue();
         let disconnected_shared = Arc::clone(&disconnected_sink.shared);
         drop(disconnected_queue);
-        disconnected_sink.handshake_message(1, &[1; 148], endpoint, now);
+        disconnected_sink.handshake_message(1, &[1; 148], 148, endpoint, now);
         assert_eq!(disconnected_shared.handshakes_waiting(), 1);
         assert!(!disconnected_sink.flush());
         assert_eq!(disconnected_shared.handshakes_waiting(), 0);
@@ -1912,6 +2031,7 @@ mod tests {
         device.apply_data_event(DataEvent::HandshakeMessage {
             msg_type: 1,
             packet: vec![0; 148],
+            wire_len: 148,
             endpoint: Endpoint::parse("127.0.0.1:1").unwrap(),
             now: Instant::now(),
         });
@@ -3078,5 +3198,160 @@ mod tests {
 
         a.stop_data_threads();
         assert!(a.threads.is_none());
+    }
+
+    #[test]
+    fn worker_sink_drops_invalid_mac1_and_unknown_cookie_before_admitting() {
+        use crate::device::cookie::CookieGenerator;
+        use crate::device::noise::{
+            MESSAGE_COOKIE_REPLY_SIZE, MESSAGE_INITIATION_SIZE, MESSAGE_RESPONSE_SIZE,
+        };
+
+        let server_priv = PrivateKey::from_bytes([0x71u8; 32]);
+        let server_pub = server_priv.public_key();
+        let wrong_pub = PrivateKey::from_bytes([0x72u8; 32]).public_key();
+        let peer_pub = PrivateKey::from_bytes([0x73u8; 32]).public_key();
+
+        let mut device = Device::new(None, None, Logger::new());
+        device.set_workers(2);
+        device.set_private_key(server_priv);
+        device.new_peer(peer_pub).unwrap();
+        let hs_index = device.new_handshake_index(peer_pub).unwrap();
+        device.publish_snapshot();
+
+        let shared = Arc::clone(&device.data);
+        let (tx, rx) = crate::device::queue::event_channel();
+        let mut queue = EventQueue::new(rx);
+        let mut sink = WorkerSink::new(Arc::clone(&shared), tx, Waker::none(), Logger::new());
+
+        let now = Instant::now();
+        let ep = Endpoint::parse("198.51.100.55:51820").unwrap();
+
+        // Build invalid-MAC1 initiation/response (signed for wrong key) and
+        // unknown-receiver cookie reply.
+        let mut bad_init = vec![0xAAu8; MESSAGE_INITIATION_SIZE];
+        bad_init[..4].copy_from_slice(&MESSAGE_INITIATION_TYPE.to_le_bytes());
+        CookieGenerator::new(&wrong_pub)
+            .add_macs(&mut bad_init, now)
+            .unwrap();
+
+        let mut bad_resp = vec![0xBBu8; MESSAGE_RESPONSE_SIZE];
+        bad_resp[..4].copy_from_slice(&MESSAGE_RESPONSE_TYPE.to_le_bytes());
+        CookieGenerator::new(&wrong_pub)
+            .add_macs(&mut bad_resp, now)
+            .unwrap();
+
+        let mut bad_cookie = vec![0xCCu8; MESSAGE_COOKIE_REPLY_SIZE];
+        bad_cookie[..4].copy_from_slice(&MESSAGE_COOKIE_REPLY_TYPE.to_le_bytes());
+        bad_cookie[4..8].copy_from_slice(&(hs_index.wrapping_add(1)).to_le_bytes());
+
+        // Flood well past QUEUE_HANDSHAKE_SIZE: none may enter handshakes_waiting.
+        for _ in 0..QUEUE_HANDSHAKE_SIZE * 2 {
+            sink.handshake_message(
+                MESSAGE_INITIATION_TYPE,
+                &bad_init,
+                bad_init.len(),
+                ep.clone(),
+                now,
+            );
+            sink.handshake_message(
+                MESSAGE_RESPONSE_TYPE,
+                &bad_resp,
+                bad_resp.len(),
+                ep.clone(),
+                now,
+            );
+            sink.handshake_message(
+                MESSAGE_COOKIE_REPLY_TYPE,
+                &bad_cookie,
+                bad_cookie.len(),
+                ep.clone(),
+                now,
+            );
+        }
+        assert_eq!(
+            shared.handshakes_waiting(),
+            0,
+            "invalid MAC1 and unknown-receiver cookies must never consume handshake queue slots"
+        );
+        assert!(!sink.flush());
+        assert!(drained(&mut queue).is_empty());
+
+        // Legitimate MAC1-valid initiation/response and known-receiver cookie pass through.
+        let mut good_init = vec![0x11u8; MESSAGE_INITIATION_SIZE];
+        good_init[..4].copy_from_slice(&MESSAGE_INITIATION_TYPE.to_le_bytes());
+        CookieGenerator::new(&server_pub)
+            .add_macs(&mut good_init, now)
+            .unwrap();
+
+        let mut good_resp = vec![0x22u8; MESSAGE_RESPONSE_SIZE];
+        good_resp[..4].copy_from_slice(&MESSAGE_RESPONSE_TYPE.to_le_bytes());
+        CookieGenerator::new(&server_pub)
+            .add_macs(&mut good_resp, now)
+            .unwrap();
+
+        let mut good_cookie = vec![0x33u8; MESSAGE_COOKIE_REPLY_SIZE];
+        good_cookie[..4].copy_from_slice(&MESSAGE_COOKIE_REPLY_TYPE.to_le_bytes());
+        good_cookie[4..8].copy_from_slice(&hs_index.to_le_bytes());
+
+        sink.handshake_message(
+            MESSAGE_INITIATION_TYPE,
+            &good_init,
+            good_init.len(),
+            ep.clone(),
+            now,
+        );
+        sink.handshake_message(
+            MESSAGE_RESPONSE_TYPE,
+            &good_resp,
+            good_resp.len(),
+            ep.clone(),
+            now,
+        );
+        sink.handshake_message(
+            MESSAGE_COOKIE_REPLY_TYPE,
+            &good_cookie,
+            good_cookie.len(),
+            ep,
+            now,
+        );
+        assert_eq!(shared.handshakes_waiting(), 3);
+        assert!(sink.flush());
+        assert_eq!(drained(&mut queue).len(), 3);
+    }
+
+    #[test]
+    fn unknown_receiver_flood_does_not_lock_snapshot_mutex() {
+        let mut device = Device::new(None, None, Logger::new());
+        device.set_workers(2);
+        device.set_private_key(PrivateKey::from_bytes([0x81u8; 32]));
+        let peer_pub = PrivateKey::from_bytes([0x82u8; 32]).public_key();
+        device.new_peer(peer_pub).unwrap();
+        device.publish_snapshot();
+
+        let shared = Arc::clone(&device.data);
+        let (tx, _rx) = crate::device::queue::event_channel();
+        let mut sink = WorkerSink::new(Arc::clone(&shared), tx, Waker::none(), Logger::new());
+        let mut snapshot = sink.current_snapshot();
+        let locks_before = shared.snapshot_lock_count();
+
+        // Simulate 1,000 spoofed transport packets with unknown receiver indices
+        // hitting the miss refresh path: snapshot_gen never moved, so 0 mutex locks.
+        for _ in 0..1_000 {
+            assert!(!sink.refresh_snapshot(&mut snapshot));
+        }
+        assert_eq!(
+            shared.snapshot_lock_count(),
+            locks_before,
+            "unknown-receiver refreshes must not lock DataShared::snapshot when snapshot_gen is unchanged"
+        );
+
+        // Once the control thread publishes a new snapshot, a single lock
+        // refreshes the worker's view and observes the new keypair index.
+        let kp_index = device.new_keypair_index(peer_pub).unwrap();
+        device.publish_snapshot();
+        assert!(sink.refresh_snapshot(&mut snapshot));
+        assert_eq!(shared.snapshot_lock_count(), locks_before + 1);
+        assert!(snapshot.lookup_index(kp_index).is_some());
     }
 }

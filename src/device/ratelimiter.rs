@@ -1,7 +1,7 @@
 //! Per-source IP handshake rate limiter (`ratelimiter/ratelimiter.go`).
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
 
 /// Sustained handshake packet rate allowed per source IP (`packetsPerSecond`).
@@ -10,9 +10,44 @@ pub const PACKETS_PER_SECOND: u64 = 20;
 pub const PACKETS_BURSTABLE: u64 = 5;
 /// Idle entry eviction timeout (`garbageCollectTime`).
 pub const GARBAGE_COLLECT_TIME: Duration = Duration::from_secs(1);
+/// Hard cap on tracked source buckets to bound memory and GC latency under
+/// spoofed/distributed floods.
+pub const MAX_ENTRIES: usize = 8192;
+
+/// Minimum spacing between emergency GC sweeps triggered when the bucket table
+/// is at [`MAX_ENTRIES`], preventing per-packet `O(MAX_ENTRIES)` scans under a
+/// sustained flood of fresh sources.
+const EMERGENCY_GC_INTERVAL: Duration = Duration::from_millis(50);
 
 const PACKET_COST_NS: u64 = 1_000_000_000 / PACKETS_PER_SECOND;
 const MAX_TOKENS: u64 = PACKET_COST_NS * PACKETS_BURSTABLE;
+
+/// Normalized rate-limit key: full IPv4 address or IPv6 `/64` prefix (matching
+/// Linux kernel WireGuard so an attacker with a single `/64` cannot bypass
+/// per-source limits or fill the bucket table across `2^64` `/128`s).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RateLimitKey {
+    V4(Ipv4Addr),
+    V6([u8; 8]),
+}
+
+impl RateLimitKey {
+    fn from_ip(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(v4) => Self::V4(v4),
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => Self::V4(v4),
+                None => {
+                    let octets = v6.octets();
+                    Self::V6([
+                        octets[0], octets[1], octets[2], octets[3], octets[4], octets[5],
+                        octets[6], octets[7],
+                    ])
+                }
+            },
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct Bucket {
@@ -20,30 +55,51 @@ struct Bucket {
     tokens: u64,
 }
 
-/// Token-bucket per-source IP rate limiter for handshake initiation and response
-/// messages under load.
+/// Token-bucket per-source rate limiter for handshake messages under load.
 ///
-/// Mirrors `ratelimiter.Ratelimiter` in `third_party/amneziawg-go/ratelimiter`:
-/// allows bursts up to [`PACKETS_BURSTABLE`] packets and refills at
-/// [`PACKETS_PER_SECOND`] packets/sec per source IP, evicting entries idle
-/// beyond [`GARBAGE_COLLECT_TIME`].
-#[derive(Debug, Default)]
+/// Allows bursts up to [`PACKETS_BURSTABLE`] packets and refills at
+/// [`PACKETS_PER_SECOND`] packets/sec per IPv4 `/32` or IPv6 `/64` prefix,
+/// evicting entries idle beyond [`GARBAGE_COLLECT_TIME`], and failing closed
+/// once [`MAX_ENTRIES`] live buckets are tracked.
+#[derive(Debug)]
 pub struct RateLimiter {
-    buckets: HashMap<IpAddr, Bucket>,
+    buckets: HashMap<RateLimitKey, Bucket>,
     last_gc: Option<Instant>,
+    max_entries: usize,
+}
+
+impl Default for RateLimiter {
+    fn default() -> Self {
+        Self {
+            buckets: HashMap::new(),
+            last_gc: None,
+            max_entries: MAX_ENTRIES,
+        }
+    }
 }
 
 impl RateLimiter {
-    /// Creates an empty rate limiter.
+    /// Creates an empty rate limiter capped at [`MAX_ENTRIES`] buckets.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Consumes one token for `ip` at `now`, returning whether the packet is
-    /// allowed.
+    #[cfg(test)]
+    pub(crate) fn with_max_entries(max_entries: usize) -> Self {
+        Self {
+            buckets: HashMap::new(),
+            last_gc: None,
+            max_entries,
+        }
+    }
+
+    /// Consumes one token for `ip` (IPv4 `/32` or IPv6 `/64`) at `now`,
+    /// returning whether the packet is allowed.
     ///
-    /// Also performs lazy garbage collection when at least
-    /// [`GARBAGE_COLLECT_TIME`] has elapsed since the previous sweep.
+    /// Performs lazy garbage collection when at least [`GARBAGE_COLLECT_TIME`]
+    /// has elapsed since the previous sweep, and an immediate GC sweep (subject
+    /// to a short cooldown) when the table reaches capacity. Fails closed
+    /// (`false`) if the table remains full after GC.
     pub fn allow(&mut self, ip: IpAddr, now: Instant) -> bool {
         match self.last_gc {
             Some(last) if now.saturating_duration_since(last) >= GARBAGE_COLLECT_TIME => {
@@ -55,24 +111,41 @@ impl RateLimiter {
             _ => {}
         }
 
-        match self.buckets.get_mut(&ip) {
+        let key = RateLimitKey::from_ip(ip);
+        match self.buckets.get_mut(&key) {
             Some(bucket) => {
                 let elapsed = now.saturating_duration_since(bucket.last_time);
                 let added = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
-                bucket.tokens = bucket.tokens.saturating_add(added).min(MAX_TOKENS);
-                if now > bucket.last_time {
-                    bucket.last_time = now;
-                }
-                if bucket.tokens >= PACKET_COST_NS {
-                    bucket.tokens -= PACKET_COST_NS;
+                let available = bucket.tokens.saturating_add(added).min(MAX_TOKENS);
+                if available >= PACKET_COST_NS {
+                    bucket.tokens = available - PACKET_COST_NS;
+                    if now > bucket.last_time {
+                        bucket.last_time = now;
+                    }
                     true
                 } else {
+                    // Do not bump `last_time` on rejected packets: since
+                    // `available < PACKET_COST_NS <= MAX_TOKENS` cannot saturate,
+                    // keeping `last_time` and `tokens` untouched preserves exact
+                    // token accounting while preventing rejected flood traffic
+                    // from extending an entry's lifetime past GC eviction.
                     false
                 }
             }
             None => {
+                if self.buckets.len() >= self.max_entries {
+                    let can_sweep = self.last_gc.is_none_or(|last| {
+                        now.saturating_duration_since(last) >= EMERGENCY_GC_INTERVAL
+                    });
+                    if can_sweep {
+                        self.gc(now);
+                    }
+                    if self.buckets.len() >= self.max_entries {
+                        return false;
+                    }
+                }
                 self.buckets.insert(
-                    ip,
+                    key,
                     Bucket {
                         last_time: now,
                         tokens: MAX_TOKENS - PACKET_COST_NS,
@@ -274,5 +347,97 @@ mod tests {
         assert_eq!(limiter.len(), 200);
         assert!(limiter.allow(active, t1 + GARBAGE_COLLECT_TIME + Duration::from_millis(1)));
         assert_eq!(limiter.len(), 1);
+    }
+
+    #[test]
+    fn ipv6_addresses_in_same_slash_64_share_bucket() {
+        let mut limiter = RateLimiter::new();
+        let now = Instant::now();
+
+        // Five distinct /128 addresses within the same /64 exhaust one shared burst.
+        for host in 1u16..=PACKETS_BURSTABLE as u16 {
+            let ip = v6(&format!("2001:db8:abcd:1::{host:x}"));
+            assert!(
+                limiter.allow(ip, now),
+                "burst host {host} in /64 should be allowed"
+            );
+        }
+        assert_eq!(limiter.len(), 1, "all /128s in one /64 share one bucket");
+        assert!(
+            !limiter.allow(v6("2001:db8:abcd:1:ffff:ffff:ffff:ffff"), now),
+            "6th /128 in the same /64 must be rate-limited"
+        );
+
+        // A different /64 prefix gets an independent bucket.
+        assert!(limiter.allow(v6("2001:db8:abcd:2::1"), now));
+        assert_eq!(limiter.len(), 2);
+
+        // IPv4-mapped IPv6 normalizes to the same bucket as plain IPv4.
+        let v4_ip = v4("198.51.100.7");
+        let mapped_ip = v6("::ffff:198.51.100.7");
+        for _ in 0..PACKETS_BURSTABLE {
+            assert!(limiter.allow(v4_ip, now));
+        }
+        assert!(
+            !limiter.allow(mapped_ip, now),
+            "IPv4-mapped IPv6 must share bucket with IPv4"
+        );
+        assert_eq!(limiter.len(), 3);
+    }
+
+    #[test]
+    fn max_entries_cap_sweeps_stale_and_fails_closed_when_full() {
+        let mut limiter = RateLimiter::with_max_entries(8);
+        let t0 = Instant::now();
+
+        for i in 1u8..=8 {
+            assert!(limiter.allow(IpAddr::V4(Ipv4Addr::new(198, 51, 100, i)), t0));
+        }
+        assert_eq!(limiter.len(), 8);
+
+        // Fresh source while all 8 buckets are live must fail closed without growing.
+        assert!(!limiter.allow(v4("198.51.100.99"), t0));
+        assert_eq!(limiter.len(), 8);
+        assert!(!limiter.allow(v4("198.51.100.100"), t0 + Duration::from_millis(10)));
+        assert_eq!(limiter.len(), 8);
+
+        // Existing tracked sources still operate normally within their token budget.
+        assert!(limiter.allow(v4("198.51.100.1"), t0));
+
+        // Even if an earlier GC ran before expiry, emergency GC sweeps expired
+        // entries once they cross GARBAGE_COLLECT_TIME and admits new sources.
+        let t_mid = t0 + Duration::from_millis(800);
+        limiter.gc(t_mid);
+        assert_eq!(limiter.len(), 8);
+
+        let t_expired = t0 + GARBAGE_COLLECT_TIME + Duration::from_millis(1);
+        assert!(
+            limiter.allow(v4("198.51.100.99"), t_expired),
+            "emergency GC should evict expired buckets and admit fresh IP"
+        );
+        assert_eq!(limiter.len(), 1);
+    }
+
+    #[test]
+    fn rejected_packets_do_not_extend_eviction_lifetime() {
+        let mut limiter = RateLimiter::new();
+        let ip = v4("198.51.100.42");
+        let t0 = Instant::now();
+
+        for _ in 0..PACKETS_BURSTABLE {
+            assert!(limiter.allow(ip, t0));
+        }
+        // Flood of rejected packets before the next 50 ms token refills.
+        for ms in [10, 20, 30, 40, 45] {
+            assert!(!limiter.allow(ip, t0 + Duration::from_millis(ms)));
+        }
+
+        // At t0 + GARBAGE_COLLECT_TIME + 1 ms, the bucket must be evicted even
+        // though rejected packets arrived at t0 + 45 ms.
+        limiter.gc(t0 + GARBAGE_COLLECT_TIME + Duration::from_millis(1));
+        assert!(
+            limiter.is_empty(),
+            "rejected packets must not refresh bucket.last_time past GC eviction"
+        );
     }
 }

@@ -393,10 +393,8 @@ impl Device {
 
     /// [`Device::ipc_set`] but for its error line.
     fn ipc_set_operation(&mut self, text: &str) -> Result<(), IpcError> {
-        let mut stage = Stage {
-            verbose: self.logger().is_verbose(),
-            ..Stage::default()
-        };
+        let mut stage = Stage::default();
+        stage.verbose = self.logger().is_verbose();
         let mut device_config = true;
         let mut current: Option<StagedPeer> = None;
 
@@ -463,13 +461,11 @@ impl Device {
         // this request would leave it (including `replace_peers`/`remove`).
         let exists = stage.live_keys.contains(&public_key);
 
-        let mut peer = StagedPeer {
-            public_key,
-            dummy,
-            exists,
-            verbose: stage.verbose,
-            ..StagedPeer::default()
-        };
+        let mut peer = StagedPeer::default();
+        peer.public_key = public_key;
+        peer.dummy = dummy;
+        peer.exists = exists;
+        peer.verbose = stage.verbose;
         if !dummy && !exists {
             // Go creates the peer on this line (`uapi.go:600-606`).
             peer.note("UAPI: Created");
@@ -530,6 +526,32 @@ impl Default for StagedPeer {
     }
 }
 
+impl fmt::Debug for StagedPeer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StagedPeer")
+            .field("public_key", &self.public_key)
+            .field("dummy", &self.dummy)
+            .field("exists", &self.exists)
+            .field(
+                "preshared_key",
+                &self.preshared_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("endpoint", &self.endpoint)
+            .field("keepalive", &self.keepalive)
+            .field("removed", &self.removed)
+            .field("update_only", &self.update_only)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for StagedPeer {
+    fn drop(&mut self) {
+        if let Some(psk) = &mut self.preshared_key {
+            psk.clear();
+        }
+    }
+}
+
 impl StagedPeer {
     /// Whether Go has swapped the block's peer for its placeholder by now
     /// (`peer.dummy`, `uapi.go:586-597`, `:620-640`): the device's own key,
@@ -583,6 +605,36 @@ struct Stage {
     /// (`uapi.go:305-551`), in request order. The listen port, the mark and
     /// the peer removal are logged at their own commit steps.
     notes: Vec<&'static str>,
+}
+
+impl fmt::Debug for Stage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Stage")
+            .field(
+                "private_key",
+                &self.private_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("listen_port", &self.listen_port)
+            .field("fwmark", &self.fwmark)
+            .field("replace_peers", &self.replace_peers)
+            .field(
+                "header_protection_key",
+                &self.header_protection_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("peers", &self.peers.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        if let Some(key) = &mut self.private_key {
+            key.clear();
+        }
+        if let Some(key) = &mut self.header_protection_key {
+            key.clear();
+        }
+    }
 }
 
 impl Stage {
@@ -826,7 +878,7 @@ fn log_peer_notes(logger: Logger, peer: &StagedPeer, notes: &[(bool, &'static st
 /// returns the peer to start when it is new on a running device: Go starts it
 /// in `handlePostConfig` (`uapi.go:561-575`), and the caller does so after the
 /// merge for the last block, as Go does.
-fn apply_peer(device: &mut Device, peer: StagedPeer) -> Result<Option<PublicKey>, IpcError> {
+fn apply_peer(device: &mut Device, mut peer: StagedPeer) -> Result<Option<PublicKey>, IpcError> {
     let logger = device.logger();
     if peer.dummy {
         log_peer_notes(logger, &peer, &peer.notes);
@@ -862,7 +914,7 @@ fn apply_peer(device: &mut Device, peer: StagedPeer) -> Result<Option<PublicKey>
             entry.set_preshared_key(preshared_key);
         }
     }
-    if let Some(endpoint) = peer.endpoint {
+    if let Some(endpoint) = peer.endpoint.take() {
         if let Some(entry) = device.lookup_peer(&peer.public_key) {
             entry.set_endpoint(endpoint);
         }
@@ -882,7 +934,7 @@ fn apply_peer(device: &mut Device, peer: StagedPeer) -> Result<Option<PublicKey>
     }
     // Apply allowed-IP mutations in encounter order (`uapi.go:676-710`); a
     // later `replace_allowed_ips` must clear earlier adds and vice versa.
-    for op in peer.allowed_ops {
+    for op in peer.allowed_ops.drain(..) {
         match op {
             AllowedIpOp::Replace => device.ipc_clear_allowed_ips(&peer.public_key),
             AllowedIpOp::Add(prefix) => device.add_allowed_ip(&peer.public_key, prefix),
@@ -1085,11 +1137,17 @@ fn stage_peer_line(
             peer.note("UAPI: Updating endpoint");
         }
         "persistent_keepalive_interval" => {
-            peer.keepalive = Some(UintRange::from_str(value).map_err(|err| {
+            let range = UintRange::from_str(value).map_err(|err| {
                 IpcError::invalid(format!(
                     "failed to set persistent keepalive interval: {err}"
                 ))
-            })?);
+            })?;
+            if !range.is_zero() && range.lo() == 0 {
+                return Err(IpcError::invalid(
+                    "failed to set persistent keepalive interval: lower bound must be at least 1 when enabled",
+                ));
+            }
+            peer.keepalive = Some(range);
             peer.note("UAPI: Updating persistent keepalive interval");
         }
         "replace_allowed_ips" => {
@@ -1608,13 +1666,15 @@ impl UapiConn {
         self.in_buf.len().saturating_add(self.out_buf.len())
     }
 
-    /// Marks the connection closed and drops both buffers immediately.
+    /// Marks the connection closed and wipes and drops both buffers immediately.
     fn close_and_clear(&mut self) {
         self.closed = true;
+        crate::util::volatile_zero(&mut self.in_buf);
         self.in_buf = Vec::new();
         self.in_pos = 0;
         self.line_scanned = 0;
         self.scanned = 0;
+        crate::util::volatile_zero(&mut self.out_buf);
         self.out_buf = Vec::new();
         self.out_pos = 0;
     }
@@ -1633,6 +1693,7 @@ impl UapiConn {
         }
         let remaining = self.in_buf.len() - self.in_pos;
         if remaining == 0 {
+            crate::util::volatile_zero(&mut self.in_buf);
             self.in_buf = Vec::new();
             self.in_pos = 0;
             self.line_scanned = 0;
@@ -1640,6 +1701,7 @@ impl UapiConn {
             return;
         }
         self.in_buf.copy_within(self.in_pos.., 0);
+        crate::util::volatile_zero(&mut self.in_buf[remaining..]);
         self.in_buf.truncate(remaining);
         self.line_scanned = self.line_scanned.saturating_sub(self.in_pos);
         self.scanned = self.scanned.saturating_sub(self.in_pos);
@@ -1652,11 +1714,13 @@ impl UapiConn {
         }
         let remaining = self.out_buf.len() - self.out_pos;
         if remaining == 0 {
+            crate::util::volatile_zero(&mut self.out_buf);
             self.out_buf = Vec::new();
             self.out_pos = 0;
             return;
         }
         self.out_buf.copy_within(self.out_pos.., 0);
+        crate::util::volatile_zero(&mut self.out_buf[remaining..]);
         self.out_buf.truncate(remaining);
         self.out_pos = 0;
     }
@@ -1672,7 +1736,7 @@ impl UapiConn {
             self.compact_in_buf();
         }
         let mut read_this_wake = 0usize;
-        let mut buffer = [0u8; 4096];
+        let mut buffer = crate::util::ZeroizeGuard::new([0u8; 4096]);
         while read_this_wake < MAX_UAPI_READ_PER_WAKE {
             let chunk_len = buffer.len().min(MAX_UAPI_READ_PER_WAKE - read_this_wake);
             // SAFETY: `fd` is an open non-blocking stream socket; `buffer[..chunk_len]` is valid.
@@ -1770,11 +1834,21 @@ impl UapiConn {
                         let parsed = if start == 0 && end == self.in_buf.len() {
                             // Single request spanning the whole buffer: take without cloning.
                             let mut body = std::mem::take(&mut self.in_buf);
-                            body.drain(..newline + 1);
+                            let remaining = body.len() - (newline + 1);
+                            body.copy_within(newline + 1.., 0);
+                            crate::util::volatile_zero(&mut body[remaining..]);
+                            body.truncate(remaining);
                             self.in_pos = 0;
                             self.line_scanned = 0;
                             self.scanned = 0;
-                            String::from_utf8(body).ok()
+                            match String::from_utf8(body) {
+                                Ok(s) => Some(s),
+                                Err(err) => {
+                                    let mut raw = err.into_bytes();
+                                    crate::util::volatile_zero(&mut raw);
+                                    None
+                                }
+                            }
                         } else {
                             let body = std::str::from_utf8(&self.in_buf[newline + 1..end])
                                 .ok()
@@ -1816,6 +1890,7 @@ impl UapiConn {
                 // and close without a response (`uapi.go:770-772`).
                 requests.push(UapiRequest::InvalidOperation);
                 self.close_on_drain = true;
+                crate::util::volatile_zero(&mut self.in_buf);
                 self.in_buf = Vec::new();
                 self.in_pos = 0;
                 self.line_scanned = 0;
@@ -1825,6 +1900,7 @@ impl UapiConn {
         }
         if self.in_pos >= self.in_buf.len() {
             // An idle connection holds no buffer.
+            crate::util::volatile_zero(&mut self.in_buf);
             self.in_buf = Vec::new();
             self.in_pos = 0;
             self.line_scanned = 0;
@@ -1875,6 +1951,7 @@ impl UapiConn {
     /// without raising `SIGPIPE` (`MSG_NOSIGNAL`).
     fn flush(&mut self) {
         if self.closed {
+            crate::util::volatile_zero(&mut self.out_buf);
             self.out_buf = Vec::new();
             self.out_pos = 0;
             return;
@@ -1910,6 +1987,7 @@ impl UapiConn {
         }
         if self.out_pos >= self.out_buf.len() {
             // An idle connection holds no buffer, not even after a large `get`.
+            crate::util::volatile_zero(&mut self.out_buf);
             self.out_buf = Vec::new();
             self.out_pos = 0;
             if self.close_on_drain || (self.read_closed && !self.has_unparsed_requests()) {
@@ -1921,14 +1999,28 @@ impl UapiConn {
     }
 }
 
+impl fmt::Debug for UapiConn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UapiConn")
+            .field("fd", &self.fd)
+            .field("in_len", &self.in_buf.len().saturating_sub(self.in_pos))
+            .field("out_len", &self.out_buf.len().saturating_sub(self.out_pos))
+            .field("closed", &self.closed)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Drop for UapiConn {
     fn drop(&mut self) {
+        crate::util::volatile_zero(&mut self.in_buf);
+        crate::util::volatile_zero(&mut self.out_buf);
         // SAFETY: `fd` is owned by this connection.
         unsafe { libc::close(self.fd) };
     }
 }
 
-/// One parsed UAPI operation.
+/// One parsed UAPI operation. Wipes `Set` payloads on drop so keys do not
+/// linger in heap memory.
 enum UapiRequest {
     Set(String),
     /// A `set=1` body containing invalid UTF-8 bytes.
@@ -1938,6 +2030,14 @@ enum UapiRequest {
     InvalidGetTrailing(u8),
     /// An operation line other than `get=1` or `set=1` (raw bytes omitted).
     InvalidOperation,
+}
+
+impl Drop for UapiRequest {
+    fn drop(&mut self) {
+        if let UapiRequest::Set(body) = self {
+            crate::util::volatile_zero_string(body);
+        }
+    }
 }
 
 /// The end (exclusive) of the first `"\n\n"` in `buf` at or after `from`, or
@@ -2264,8 +2364,8 @@ impl Device {
         }
 
         for request in conn.parse_requests() {
-            let response = match request {
-                UapiRequest::Set(body) => match self.ipc_set(&body) {
+            let mut response = match &request {
+                UapiRequest::Set(body) => match self.ipc_set(body) {
                     Ok(()) => b"errno=0\n\n".to_vec(),
                     Err(err) => self.ipc_error_response(&err),
                 },
@@ -2284,7 +2384,7 @@ impl Device {
                 UapiRequest::InvalidGetTrailing(byte) => {
                     let err = IpcError::invalid(format!(
                         "trailing character in UAPI get: {}",
-                        go_quote_byte(byte)
+                        go_quote_byte(*byte)
                     ));
                     self.ipc_error_response(&err)
                 }
@@ -2294,6 +2394,7 @@ impl Device {
                 }
             };
             conn.push_response_with_budget(&response, conn_budget);
+            crate::util::volatile_zero(&mut response);
             if conn.is_closed() {
                 break;
             }
@@ -3333,12 +3434,10 @@ mod tests {
         device.up().unwrap();
         device.new_peer(key).unwrap();
         device.start_peer(&key);
-        let mut peer = StagedPeer {
-            public_key: key,
-            exists: true,
-            verbose: true,
-            ..StagedPeer::default()
-        };
+        let mut peer = StagedPeer::default();
+        peer.public_key = key;
+        peer.exists = true;
+        peer.verbose = true;
         // A lookalike note staged before the real "remove" line: splitting at
         // the first text match would cut right after this one instead.
         peer.notes.push((false, REMOVING_NOTE));
@@ -4717,5 +4816,72 @@ mod tests {
             .expect("snapshot must be published");
         assert_eq!(published.params().s1, 24);
         assert!(published.peer(&peer_key).is_some());
+    }
+
+    #[test]
+    fn ipc_set_rejects_zero_lower_bound_ranges_and_signed_plus_ranges() {
+        let mut dev = Device::new(None, None, Logger::new());
+        for line in [
+            "rekey_after_time=0-5",
+            "rekey_timeout=0-5",
+            "reject_after_time=0-10",
+            "keepalive_timeout=0-1",
+            "max_handshake_attempts=0-3",
+            "content_padding_addition=10-+200",
+            "h1=+1",
+        ] {
+            let err = dev.ipc_set(&format!("{line}\n\n")).unwrap_err();
+            assert_eq!(err.code(), IpcError::INVALID, "{line} should fail EINVAL");
+        }
+
+        let bad_keepalive =
+            format!("public_key={PUBLIC_HEX}\npersistent_keepalive_interval=0-1\n\n");
+        let err = dev.ipc_set(&bad_keepalive).unwrap_err();
+        assert_eq!(err.code(), IpcError::INVALID);
+        assert!(dev
+            .lookup_peer(&PublicKey::from_hex(PUBLIC_HEX).unwrap())
+            .is_none());
+
+        // `0` (disable) and `1-5` remain valid for persistent_keepalive_interval.
+        let ok_keepalive =
+            format!("public_key={PUBLIC_HEX}\npersistent_keepalive_interval=1-5\n\n");
+        dev.ipc_set(&ok_keepalive).unwrap();
+        let disable_keepalive =
+            format!("public_key={PUBLIC_HEX}\npersistent_keepalive_interval=0\n\n");
+        dev.ipc_set(&disable_keepalive).unwrap();
+    }
+
+    #[test]
+    fn stage_staged_peer_and_uapi_conn_redact_debug_and_wipe_buffers() {
+        let priv_key = PrivateKey::from_bytes([0x31; 32]);
+        let hp_key = HeaderCipherKey::from_bytes([0x32; 32]);
+        let psk = PresharedKey::from_bytes([0x33; 32]);
+
+        let mut peer = StagedPeer::default();
+        peer.preshared_key = Some(psk);
+        let peer_dbg = format!("{peer:?}");
+        assert!(!peer_dbg.contains(&psk.to_hex()));
+        assert!(peer_dbg.contains("<redacted>"));
+
+        let mut stage = Stage::default();
+        stage.private_key = Some(priv_key);
+        stage.header_protection_key = Some(hp_key);
+        stage.peers.push(peer);
+        let stage_dbg = format!("{stage:?}");
+        assert!(!stage_dbg.contains(&priv_key.to_hex()));
+        assert!(!stage_dbg.contains(&hp_key.to_hex()));
+        assert!(stage_dbg.contains("<redacted>"));
+
+        const SENTINEL: &[u8] = b"SYNTHETIC_UAPI_CONN_SECRET_88F1";
+        let mut conn = test_conn();
+        conn.in_buf.extend_from_slice(SENTINEL);
+        conn.out_buf.extend_from_slice(SENTINEL);
+        let conn_dbg = format!("{conn:?}");
+        assert!(!conn_dbg.contains("SYNTHETIC_UAPI_CONN_SECRET_88F1"));
+
+        conn.close_and_clear();
+        assert!(conn.in_buf.is_empty());
+        assert!(conn.out_buf.is_empty());
+        assert!(conn.is_closed());
     }
 }

@@ -377,14 +377,14 @@ fn main() {
     });
 
     // AWG ObfChain (I1..I5 from tests/interop/awg-config.a plus <d>/<ds>)
-    let mut i1 = ObfChain::parse("<b 0xdeadbeef><r 128><t>")
+    let i1 = ObfChain::parse("<b 0xdeadbeef><r 128><t>")
         .unwrap()
         .unwrap();
-    let mut i2 = ObfChain::parse("<rc 48>").unwrap().unwrap();
-    let mut i3 = ObfChain::parse("<rd 16>").unwrap().unwrap();
-    let mut i4 = ObfChain::parse("<dz 64>").unwrap().unwrap();
-    let mut i5 = ObfChain::parse("<b 0x0a0b0c0d>").unwrap().unwrap();
-    let mut ds_chain = ObfChain::parse("<ds>").unwrap().unwrap();
+    let i2 = ObfChain::parse("<rc 48>").unwrap().unwrap();
+    let i3 = ObfChain::parse("<rd 16>").unwrap().unwrap();
+    let i4 = ObfChain::parse("<dz 64>").unwrap().unwrap();
+    let i5 = ObfChain::parse("<b 0x0a0b0c0d>").unwrap().unwrap();
+    let ds_chain = ObfChain::parse("<ds>").unwrap().unwrap();
 
     let mut i1_buf = vec![0u8; i1.obfuscated_len(0)];
     let mut i2_buf = vec![0u8; i2.obfuscated_len(0)];

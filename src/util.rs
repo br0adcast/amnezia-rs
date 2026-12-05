@@ -68,6 +68,18 @@ pub(crate) fn volatile_zero(buf: &mut [u8]) {
     unsafe { volatile_zero_raw(ptr, len) };
 }
 
+/// Overwrites every initialized byte of `s` with `0` using volatile writes and
+/// clears its length.
+#[inline(never)]
+pub(crate) fn volatile_zero_string(s: &mut String) {
+    // SAFETY: writing all-zero bytes preserves UTF-8 validity (ASCII NULs),
+    // and the string is immediately cleared.
+    unsafe {
+        volatile_zero(s.as_bytes_mut());
+    }
+    s.clear();
+}
+
 /// Overwrites the underlying bytes of a plain-data value `val` with `0` using
 /// volatile writes.
 ///
@@ -105,6 +117,19 @@ impl Zeroize for [u8] {
 impl Zeroize for &mut [u8] {
     fn zeroize(&mut self) {
         volatile_zero(self);
+    }
+}
+
+impl Zeroize for Vec<u8> {
+    fn zeroize(&mut self) {
+        volatile_zero(self);
+        self.clear();
+    }
+}
+
+impl Zeroize for String {
+    fn zeroize(&mut self) {
+        volatile_zero_string(self);
     }
 }
 
@@ -555,15 +580,17 @@ impl UintRange {
 
     /// Picks a value uniformly from `[lo, hi]` using the supplied generator.
     ///
-    /// Deterministic for a given seeded [`Rng`]. Mirrors Go's
-    /// `lo + fastrandn(hi-lo+1)`, including its wrapping arithmetic at the
-    /// `[0, u32::MAX]` edge.
+    /// Deterministic for a given seeded [`Rng`]. Handles the full `[0, u32::MAX]`
+    /// range without 32-bit span wraparound.
     #[inline]
     pub fn pick_one(self, rng: &mut Rng) -> u32 {
         let lo = self.lo();
         let hi = self.hi();
         if lo == hi {
             return lo;
+        }
+        if lo == 0 && hi == u32::MAX {
+            return rng.next_u32();
         }
         lo.wrapping_add(rng.fastrandn(hi.wrapping_sub(lo).wrapping_add(1)))
     }
@@ -577,7 +604,7 @@ impl UintRange {
         if lo == hi {
             return lo;
         }
-        lo.wrapping_add(fastrandn(hi.wrapping_sub(lo).wrapping_add(1)))
+        THREAD_RNG.with(|rng| self.pick_one(&mut rng.borrow_mut()))
     }
 
     /// Whether the two closed intervals intersect (touching endpoints count).
@@ -586,10 +613,18 @@ impl UintRange {
     }
 }
 
+fn parse_decimal_u32(s: &str) -> Result<u32, RangeParseError> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(RangeParseError::InvalidNumber);
+    }
+    s.parse::<u32>().map_err(|_| RangeParseError::InvalidNumber)
+}
+
 impl FromStr for UintRange {
     type Err = RangeParseError;
 
-    /// Parses `"lo"` or `"lo-hi"` (decimal `u32`). Mirrors Go's `FromString`.
+    /// Parses `"lo"` or `"lo-hi"` (unsigned ASCII decimal `u32`, rejecting
+    /// signs such as `+`). Mirrors Go's `FromString`.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let mut parts = s.split('-');
         let lo_str = parts.next().ok_or(RangeParseError::WrongFormat)?;
@@ -598,9 +633,9 @@ impl FromStr for UintRange {
             return Err(RangeParseError::WrongFormat);
         }
 
-        let lo: u32 = lo_str.parse().map_err(|_| RangeParseError::InvalidNumber)?;
-        let hi: u32 = match hi_str {
-            Some(text) => text.parse().map_err(|_| RangeParseError::InvalidNumber)?,
+        let lo = parse_decimal_u32(lo_str)?;
+        let hi = match hi_str {
+            Some(text) => parse_decimal_u32(text)?,
             None => lo,
         };
 
@@ -1285,5 +1320,39 @@ mod tests {
         })();
         assert!(res.is_err());
         assert_eq!(secret, [0u8; 32]);
+    }
+
+    #[test]
+    fn pick_one_full_u32_range_does_not_collapse_to_zero() {
+        let full = range("0-4294967295");
+        let mut rng = Rng::from_seed(0x1234_5678_9abc_def0);
+        let mut saw_nonzero = false;
+        let mut saw_high = false;
+        let mut saw_low = false;
+        for _ in 0..64 {
+            let v = full.pick_one(&mut rng);
+            saw_nonzero |= v != 0;
+            saw_high |= v >= (1u32 << 31);
+            saw_low |= v < (1u32 << 31);
+        }
+        assert!(saw_nonzero && saw_high && saw_low);
+
+        // Thread-local random path must also avoid collapsing to 0.
+        let mut any_nonzero = false;
+        for _ in 0..32 {
+            any_nonzero |= full.pick_one_random() != 0;
+        }
+        assert!(any_nonzero);
+    }
+
+    #[test]
+    fn uint_range_rejects_leading_plus_sign() {
+        for bad in ["+0", "+1", "+10-20", "10-+200", "+0-0", "0-+4294967295"] {
+            assert_eq!(
+                UintRange::from_str(bad),
+                Err(RangeParseError::InvalidNumber),
+                "{bad:?} must be rejected"
+            );
+        }
     }
 }

@@ -29,10 +29,11 @@ use std::time::{Duration, Instant};
 use super::gso::{Coalescer, Push};
 use crate::awg::hdrprot;
 use crate::conn::{Endpoint, IpFamily, RecvBatch, RECV_BATCH};
-use crate::crypto::{PublicKey, TAG_SIZE};
+use crate::crypto::{PublicKey, KEY_SIZE, TAG_SIZE};
 use crate::device::device::AwgParams;
 use crate::util::UintRange;
 
+use super::cookie::verify_mac1;
 use super::device::{Device, IndexKind};
 use super::noise::{
     MessageCookieReply, MessageInitiation, MessageResponse, MESSAGE_COOKIE_REPLY_SIZE,
@@ -42,7 +43,7 @@ use super::noise::{
     MESSAGE_TRANSPORT_OFFSET_COUNTER, MESSAGE_TRANSPORT_OFFSET_RECEIVER, MESSAGE_TRANSPORT_SIZE,
     MESSAGE_TRANSPORT_TYPE, MESSAGE_UNKNOWN_TYPE,
 };
-use super::peer::{Keypair, Peer, REJECT_AFTER_MESSAGES};
+use super::peer::{max_udp_window, Keypair, Peer, REJECT_AFTER_MESSAGES};
 use super::pool::Pool;
 use super::send::{unix_now_nanos, IPV4_HEADER_LEN, IPV6_HEADER_LEN};
 
@@ -315,67 +316,90 @@ enum Datagram {
     Handshake(u32, Range<usize>),
 }
 
-/// Returns the exact-size handshake/cookie classification if `packet.len()`
-/// equals `S1 + 148`, `S2 + 92`, or `S3 + 64` and the corresponding `Type`
-/// matches `H1`–`H3`.
+/// Collects all matching handshake/cookie candidates for `packet`: exact-size
+/// matches (`size == S + msg_size`) first, followed (when `random_trailers` is
+/// enabled) by relaxed matches (`size > S + msg_size`), each in
+/// `Initiation > Response > Cookie` order.
+///
+/// Returns `(candidates, exact_count, total_count)`. Because exact (`==`) and
+/// relaxed (`>`) tests for the same kind are mutually exclusive, at most 3
+/// candidates can ever match.
 #[inline]
-fn exact_handshake_match(
+fn collect_handshake_candidates(
     params: &AwgParams,
     packet: &[u8],
     type_hash: &[u8; 4],
-) -> Option<(usize, u32, u32)> {
+) -> ([(usize, u32, u32); 3], usize, usize) {
     let size = packet.len();
-    if size == params.s1 as usize + MESSAGE_INITIATION_SIZE
-        && type_in(packet, type_hash, params.s1, params.h1)
-    {
-        return Some((MESSAGE_INITIATION_SIZE, MESSAGE_INITIATION_TYPE, params.s1));
+    let mut out = [(0usize, 0u32, 0u32); 3];
+    let mut count = 0usize;
+
+    let init_len = params.s1 as usize + MESSAGE_INITIATION_SIZE;
+    let resp_len = params.s2 as usize + MESSAGE_RESPONSE_SIZE;
+    let cookie_len = params.s3 as usize + MESSAGE_COOKIE_REPLY_SIZE;
+
+    if size == init_len && type_in(packet, type_hash, params.s1, params.h1) {
+        out[count] = (MESSAGE_INITIATION_SIZE, MESSAGE_INITIATION_TYPE, params.s1);
+        count += 1;
     }
-    if size == params.s2 as usize + MESSAGE_RESPONSE_SIZE
-        && type_in(packet, type_hash, params.s2, params.h2)
-    {
-        return Some((MESSAGE_RESPONSE_SIZE, MESSAGE_RESPONSE_TYPE, params.s2));
+    if size == resp_len && type_in(packet, type_hash, params.s2, params.h2) {
+        out[count] = (MESSAGE_RESPONSE_SIZE, MESSAGE_RESPONSE_TYPE, params.s2);
+        count += 1;
     }
-    if size == params.s3 as usize + MESSAGE_COOKIE_REPLY_SIZE
-        && type_in(packet, type_hash, params.s3, params.h3)
-    {
-        return Some((
+    if size == cookie_len && type_in(packet, type_hash, params.s3, params.h3) {
+        out[count] = (
             MESSAGE_COOKIE_REPLY_SIZE,
             MESSAGE_COOKIE_REPLY_TYPE,
             params.s3,
-        ));
+        );
+        count += 1;
     }
-    None
+    let exact_count = count;
+
+    if params.random_trailers {
+        if size > init_len && type_in(packet, type_hash, params.s1, params.h1) {
+            out[count] = (MESSAGE_INITIATION_SIZE, MESSAGE_INITIATION_TYPE, params.s1);
+            count += 1;
+        }
+        if size > resp_len && type_in(packet, type_hash, params.s2, params.h2) {
+            out[count] = (MESSAGE_RESPONSE_SIZE, MESSAGE_RESPONSE_TYPE, params.s2);
+            count += 1;
+        }
+        if size > cookie_len && type_in(packet, type_hash, params.s3, params.h3) {
+            out[count] = (
+                MESSAGE_COOKIE_REPLY_SIZE,
+                MESSAGE_COOKIE_REPLY_TYPE,
+                params.s3,
+            );
+            count += 1;
+        }
+    }
+
+    (out, exact_count, count)
 }
 
-/// Returns the relaxed (`size > S + message`) handshake/cookie classification
-/// used when `random_trailers` is enabled.
+/// Peeks an un-masked little-endian `u32` at `pad + field_off` without mutating
+/// `packet`, XORing `keystream[field_off..field_off + 4]` when header
+/// protection is enabled.
 #[inline]
-fn relaxed_handshake_match(
-    params: &AwgParams,
+fn peek_u32_field(
     packet: &[u8],
-    type_hash: &[u8; 4],
-) -> Option<(usize, u32, u32)> {
-    let size = packet.len();
-    if size > params.s1 as usize + MESSAGE_INITIATION_SIZE
-        && type_in(packet, type_hash, params.s1, params.h1)
-    {
-        return Some((MESSAGE_INITIATION_SIZE, MESSAGE_INITIATION_TYPE, params.s1));
-    }
-    if size > params.s2 as usize + MESSAGE_RESPONSE_SIZE
-        && type_in(packet, type_hash, params.s2, params.h2)
-    {
-        return Some((MESSAGE_RESPONSE_SIZE, MESSAGE_RESPONSE_TYPE, params.s2));
-    }
-    if size > params.s3 as usize + MESSAGE_COOKIE_REPLY_SIZE
-        && type_in(packet, type_hash, params.s3, params.h3)
-    {
-        return Some((
-            MESSAGE_COOKIE_REPLY_SIZE,
-            MESSAGE_COOKIE_REPLY_TYPE,
-            params.s3,
-        ));
-    }
-    None
+    pad: u32,
+    field_off: usize,
+    keystream: Option<&[u8; 64]>,
+) -> Option<u32> {
+    let off = pad as usize + field_off;
+    let raw: [u8; 4] = packet.get(off..off + 4)?.try_into().ok()?;
+    let bytes = match keystream {
+        Some(ks) => [
+            raw[0] ^ ks[field_off],
+            raw[1] ^ ks[field_off + 1],
+            raw[2] ^ ks[field_off + 2],
+            raw[3] ^ ks[field_off + 3],
+        ],
+        None => raw,
+    };
+    Some(u32::from_le_bytes(bytes))
 }
 
 /// Peeks the un-masked 32-bit transport receiver index at `S4 + 4..S4 + 8`
@@ -383,34 +407,134 @@ fn relaxed_handshake_match(
 /// protection is enabled.
 #[inline]
 fn peek_transport_receiver(packet: &[u8], s4: u32, keystream: Option<&[u8; 64]>) -> Option<u32> {
-    let off = s4 as usize + MESSAGE_TRANSPORT_OFFSET_RECEIVER;
-    let raw: [u8; 4] = packet.get(off..off + 4)?.try_into().ok()?;
-    let bytes = match keystream {
-        Some(ks) => [
-            raw[0] ^ ks[4],
-            raw[1] ^ ks[5],
-            raw[2] ^ ks[6],
-            raw[3] ^ ks[7],
-        ],
-        None => raw,
+    peek_u32_field(packet, s4, MESSAGE_TRANSPORT_OFFSET_RECEIVER, keystream)
+}
+
+/// Verifies `MAC1` on a handshake initiation or response candidate without
+/// mutating `packet` (unmasking into a stack buffer when header protection is
+/// enabled).
+fn candidate_has_valid_mac1(
+    params: &AwgParams,
+    packet: &[u8],
+    pad: u32,
+    msg_size: usize,
+    mac1_key: &[u8; KEY_SIZE],
+) -> bool {
+    let start = pad as usize;
+    let Some(raw) = packet.get(start..start + msg_size) else {
+        return false;
     };
-    Some(u32::from_le_bytes(bytes))
+    if params.header_protection_key.is_zero() {
+        return verify_mac1(mac1_key, raw);
+    }
+    let mut unmasked = [0u8; MESSAGE_INITIATION_SIZE];
+    let buf = &mut unmasked[..msg_size];
+    buf.copy_from_slice(raw);
+    hdrprot::apply_with_pad(&params.header_protection_key, &packet[..start], buf);
+    verify_mac1(mac1_key, buf)
+}
+
+/// Disambiguates when `random_trailers` (or colliding paddings) yields two or
+/// more handshake/cookie candidates for the same datagram:
+///
+/// 1. Prefer any Initiation/Response whose 128-bit `MAC1` authenticates under
+///    the device's public key (cryptographic certainty).
+/// 2. Otherwise prefer a Response whose `receiver` (offset 8) matches a live
+///    `IndexKind::Handshake` entry, or a Cookie reply whose `receiver`
+///    (offset 4) matches any live entry in `index_table`.
+/// 3. Fall back deterministically to `candidates[0]` (`exact` before `relaxed`,
+///    `Initiation > Response > Cookie`).
+#[allow(clippy::too_many_arguments)]
+fn disambiguate_handshake_candidates<H, A>(
+    params: &AwgParams,
+    packet: &[u8],
+    keystream: Option<&[u8; 64]>,
+    candidates: &[(usize, u32, u32)],
+    mac1_key: Option<&[u8; KEY_SIZE]>,
+    mut has_handshake_index: H,
+    mut has_any_index: A,
+) -> (usize, u32, u32)
+where
+    H: FnMut(u32) -> bool,
+    A: FnMut(u32) -> bool,
+{
+    if candidates.len() <= 1 {
+        return candidates[0];
+    }
+
+    // Pass 1: cryptographic MAC1 check on Initiation / Response candidates.
+    if let Some(key) = mac1_key {
+        for &(msg_size, msg_type, pad) in candidates {
+            if matches!(msg_type, MESSAGE_INITIATION_TYPE | MESSAGE_RESPONSE_TYPE)
+                && candidate_has_valid_mac1(params, packet, pad, msg_size, key)
+            {
+                return (msg_size, msg_type, pad);
+            }
+        }
+    }
+
+    // Pass 2: index-table receiver lookup on Response / Cookie candidates.
+    for &(msg_size, msg_type, pad) in candidates {
+        match msg_type {
+            MESSAGE_RESPONSE_TYPE => {
+                // `MessageResponse`: Type(0..4), Sender(4..8), Receiver(8..12).
+                if peek_u32_field(packet, pad, 8, keystream).is_some_and(&mut has_handshake_index) {
+                    return (msg_size, msg_type, pad);
+                }
+            }
+            MESSAGE_COOKIE_REPLY_TYPE => {
+                // `MessageCookieReply`: Type(0..4), Receiver(4..8).
+                if peek_u32_field(packet, pad, 4, keystream).is_some_and(&mut has_any_index) {
+                    return (msg_size, msg_type, pad);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    candidates[0]
 }
 
 /// Rebuilds the header-protection keystream, classifies the datagram (using an
-/// `O(1)` active-keypair index lookup only when handshake and transport tests
-/// both match, so exact-size transport collisions and trailed handshakes are
-/// disambiguated without extra crypto or DoS exposure), and un-XORs the
-/// obfuscated fields where the datagram lies (`receive.go:136-263`). `None`
-/// for anything to drop.
+/// `O(1)` active-keypair index lookup on handshake/transport ambiguity, and
+/// `MAC1` / `index_table` disambiguation on multi-handshake collisions under
+/// `random_trailers`), and un-XORs the obfuscated fields where the datagram
+/// lies (`receive.go:136-263`). `None` for anything to drop.
+#[cfg(test)]
 fn unmask_with<F>(
     params: &AwgParams,
     logger: Logger,
     packet: &mut [u8],
-    mut has_active_keypair: F,
+    has_active_keypair: F,
 ) -> Option<Datagram>
 where
     F: FnMut(u32) -> bool,
+{
+    unmask_with_disambiguator(
+        params,
+        logger,
+        packet,
+        None,
+        has_active_keypair,
+        |_| false,
+        |_| false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unmask_with_disambiguator<K, H, A>(
+    params: &AwgParams,
+    logger: Logger,
+    packet: &mut [u8],
+    mac1_key: Option<&[u8; KEY_SIZE]>,
+    mut has_active_keypair: K,
+    has_handshake_index: H,
+    has_any_index: A,
+) -> Option<Datagram>
+where
+    K: FnMut(u32) -> bool,
+    H: FnMut(u32) -> bool,
+    A: FnMut(u32) -> bool,
 {
     // `MinMessageSize` (`constants.go:31`).
     if packet.len() < MESSAGE_KEEPALIVE_SIZE {
@@ -437,35 +561,55 @@ where
     let is_transport = packet.len() >= params.s4 as usize + MESSAGE_TRANSPORT_SIZE
         && type_in(packet, type_hash, params.s4, params.h4);
     let ks_ref = keystream.as_deref();
-    let (msg_size, msg_type, padding) = if let Some(exact) =
-        exact_handshake_match(params, packet, type_hash)
-    {
+    let (candidates, exact_count, count) = collect_handshake_candidates(params, packet, type_hash);
+
+    let (msg_size, msg_type, padding) = if exact_count > 0 {
         if is_transport
             && peek_transport_receiver(packet, params.s4, ks_ref)
                 .is_some_and(&mut has_active_keypair)
         {
             (MESSAGE_TRANSPORT_SIZE, MESSAGE_TRANSPORT_TYPE, params.s4)
         } else {
-            exact
+            disambiguate_handshake_candidates(
+                params,
+                packet,
+                ks_ref,
+                &candidates[..count],
+                mac1_key,
+                has_handshake_index,
+                has_any_index,
+            )
         }
     } else if is_transport {
-        if params.random_trailers {
-            if let Some(relaxed) = relaxed_handshake_match(params, packet, type_hash) {
-                if peek_transport_receiver(packet, params.s4, ks_ref)
-                    .is_some_and(&mut has_active_keypair)
-                {
-                    (MESSAGE_TRANSPORT_SIZE, MESSAGE_TRANSPORT_TYPE, params.s4)
-                } else {
-                    relaxed
-                }
-            } else {
+        if count > 0 {
+            if peek_transport_receiver(packet, params.s4, ks_ref)
+                .is_some_and(&mut has_active_keypair)
+            {
                 (MESSAGE_TRANSPORT_SIZE, MESSAGE_TRANSPORT_TYPE, params.s4)
+            } else {
+                disambiguate_handshake_candidates(
+                    params,
+                    packet,
+                    ks_ref,
+                    &candidates[..count],
+                    mac1_key,
+                    has_handshake_index,
+                    has_any_index,
+                )
             }
         } else {
             (MESSAGE_TRANSPORT_SIZE, MESSAGE_TRANSPORT_TYPE, params.s4)
         }
-    } else if params.random_trailers {
-        relaxed_handshake_match(params, packet, type_hash).unwrap_or((0, MESSAGE_UNKNOWN_TYPE, 0))
+    } else if count > 0 {
+        disambiguate_handshake_candidates(
+            params,
+            packet,
+            ks_ref,
+            &candidates[..count],
+            mac1_key,
+            has_handshake_index,
+            has_any_index,
+        )
     } else {
         (0, MESSAGE_UNKNOWN_TYPE, 0)
     };
@@ -520,9 +664,10 @@ where
     Some(Datagram::Handshake(msg_type, padding..padding + msg_size))
 }
 
-/// Zero-allocation wrapper around [`unmask_with`] that borrows `snapshot`
-/// directly on the hot path and refreshes `snapshot` at most once on a rare
-/// handshake/transport ambiguity miss.
+/// Zero-allocation wrapper around [`unmask_with_disambiguator`] that borrows
+/// `snapshot` directly on the hot path and refreshes `snapshot` at most once
+/// (via the lock-free `snapshot_gen` check in worker mode) on a rare ambiguity
+/// miss.
 fn unmask<S: Sink>(
     sink: &mut S,
     snapshot: &mut Arc<Snapshot>,
@@ -532,23 +677,48 @@ fn unmask<S: Sink>(
     let mut refreshed: Option<Arc<Snapshot>> = None;
     let kind = {
         let snap = &**snapshot;
-        unmask_with(snap.params(), logger, packet, |receiver| {
-            if snap
-                .lookup_index(receiver)
-                .is_some_and(|e| e.kind == IndexKind::Keypair)
-            {
+        let lookup = |sink: &mut S,
+                      refreshed: &mut Option<Arc<Snapshot>>,
+                      receiver: u32,
+                      pred: fn(super::device::IndexEntry) -> bool|
+         -> bool {
+            if let Some(fresh) = refreshed.as_deref() {
+                return fresh.lookup_index(receiver).is_some_and(pred);
+            }
+            if snap.lookup_index(receiver).is_some_and(pred) {
                 return true;
             }
-            let fresh = sink.current_snapshot();
-            if Arc::ptr_eq(&fresh, snapshot) {
-                return false;
+            if let Some(fresh) = sink.newer_snapshot(snapshot) {
+                let hit = fresh.lookup_index(receiver).is_some_and(pred);
+                *refreshed = Some(fresh);
+                return hit;
             }
-            let hit = fresh
-                .lookup_index(receiver)
-                .is_some_and(|e| e.kind == IndexKind::Keypair);
-            refreshed = Some(fresh);
-            hit
-        })
+            false
+        };
+        let sink_cell = std::cell::RefCell::new((sink, &mut refreshed));
+        unmask_with_disambiguator(
+            snap.params(),
+            logger,
+            packet,
+            snap.mac1_key(),
+            |receiver| {
+                let mut guard = sink_cell.borrow_mut();
+                let (sink, refreshed) = &mut *guard;
+                lookup(sink, refreshed, receiver, |e| e.kind == IndexKind::Keypair)
+            },
+            |receiver| {
+                let mut guard = sink_cell.borrow_mut();
+                let (sink, refreshed) = &mut *guard;
+                lookup(sink, refreshed, receiver, |e| {
+                    e.kind == IndexKind::Handshake
+                })
+            },
+            |receiver| {
+                let mut guard = sink_cell.borrow_mut();
+                let (sink, refreshed) = &mut *guard;
+                lookup(sink, refreshed, receiver, |_| true)
+            },
+        )
     };
     if let Some(fresh) = refreshed {
         *snapshot = fresh;
@@ -583,7 +753,7 @@ fn handle_datagram<S: Sink>(
             scratch,
         ),
         Some(Datagram::Handshake(msg_type, range)) => {
-            sink.handshake_message(msg_type, &packet[range], endpoint, now)
+            sink.handshake_message(msg_type, &packet[range], packet.len(), endpoint, now)
         }
         None => {}
     }
@@ -636,11 +806,9 @@ fn resolve_session<S: Sink>(
     let entry = match snapshot.lookup_index(receiver) {
         Some(entry) if entry.kind == IndexKind::Keypair => entry,
         _ => {
-            let fresh = sink.current_snapshot();
-            if Arc::ptr_eq(&fresh, snapshot) {
+            if !sink.refresh_snapshot(snapshot) {
                 return None;
             }
-            *snapshot = fresh;
             match snapshot.lookup_index(receiver) {
                 Some(entry) if entry.kind == IndexKind::Keypair => entry,
                 _ => return None,
@@ -801,8 +969,14 @@ fn finish_transport_validated<S: Sink>(
     peer.set_endpoint_ref(endpoint);
     peer.add_rx_bytes((decrypted_len + MESSAGE_TRANSPORT_SIZE) as u64);
     // `receive.go:518-521`: grow the UDP window to the on-wire size
-    // (`elem.padding` is the S4 transport pad).
-    peer.grow_udp_window((decrypted_len + MESSAGE_TRANSPORT_HEADER_SIZE) as u32 + s4);
+    // (`elem.padding` is the S4 transport pad), capped at a safe MTU-derived
+    // ceiling so an oversized keepalive/datagram cannot latch `udp_window` to
+    // ~60 KiB and cause PMTU blackholing or bandwidth amplification.
+    let window_cap = max_udp_window(io.tun.map(|tun| tun.mtu()), snapshot.params());
+    peer.grow_udp_window_bounded(
+        (decrypted_len + MESSAGE_TRANSPORT_HEADER_SIZE) as u32 + s4,
+        window_cap,
+    );
 
     if let Some(length) = tun_len {
         // Straight out of the decryption buffer: no second copy.
@@ -1726,7 +1900,13 @@ pub(super) fn recv_pipelined<S: Sink>(
                         });
                     }
                     Some(Datagram::Handshake(msg_type, range)) => {
-                        sink.handshake_message(msg_type, &packet[range], endpoint.clone(), now);
+                        sink.handshake_message(
+                            msg_type,
+                            &packet[range],
+                            packet.len(),
+                            endpoint.clone(),
+                            now,
+                        );
                     }
                     None => {}
                 }
@@ -1812,13 +1992,19 @@ impl Device {
     }
 
     /// Handles a handshake initiation (`receive.go:361-428`).
-    pub(super) fn handle_initiation(&mut self, packet: &[u8], endpoint: Endpoint, now: Instant) {
+    pub(super) fn handle_initiation(
+        &mut self,
+        packet: &[u8],
+        wire_len: usize,
+        endpoint: Endpoint,
+        now: Instant,
+    ) {
         let Ok(msg) = MessageInitiation::from_bytes(packet) else {
             self.logger
                 .errorf(format_args!("Failed to decode initiation message"));
             return;
         };
-        if !self.check_handshake_macs(packet, &endpoint, now) {
+        if !self.check_handshake_macs(packet, wire_len, &endpoint, now) {
             return;
         }
         let logger = self.logger;
@@ -1829,12 +2015,16 @@ impl Device {
             ))
         };
 
-        // Identify the peer from the decrypted static key, then consume.
-        let local_static = self.private_key;
-        let Ok(peer_static) = super::noise::peer_static_from_initiation(&local_static, &msg) else {
+        // Identify the peer and prepare the Noise transcript in a single X25519
+        // scalar multiplication using the cached device public key, then finish
+        // per-peer consumption with zero additional X25519 operations.
+        let Ok(prepared) =
+            super::noise::prepare_initiation(&self.private_key, &self.public_key, &msg)
+        else {
             invalid();
             return;
         };
+        let peer_static = prepared.peer_static();
         if !self
             .peers
             .get(&peer_static)
@@ -1850,7 +2040,7 @@ impl Device {
                 return;
             };
             peer.handshake_mut()
-                .consume_initiation(&local_static, &msg, now)
+                .consume_initiation_prepared(&prepared, &msg, now)
         };
         if let Err(err) = consumed {
             // The two rejections `ConsumeMessageInitiation` names itself
@@ -1883,13 +2073,19 @@ impl Device {
     }
 
     /// Handles a handshake response (`receive.go:430-476`).
-    pub(super) fn handle_response(&mut self, packet: &[u8], endpoint: Endpoint, now: Instant) {
+    pub(super) fn handle_response(
+        &mut self,
+        packet: &[u8],
+        wire_len: usize,
+        endpoint: Endpoint,
+        now: Instant,
+    ) {
         let Ok(msg) = MessageResponse::from_bytes(packet) else {
             self.logger
                 .errorf(format_args!("Failed to decode response message"));
             return;
         };
-        if !self.check_handshake_macs(packet, &endpoint, now) {
+        if !self.check_handshake_macs(packet, wire_len, &endpoint, now) {
             return;
         }
         let logger = self.logger;
@@ -1910,14 +2106,13 @@ impl Device {
         }
         let peer_key = entry.peer;
 
-        let local_static = self.private_key;
         let consumed = {
             let Some(peer) = self.peers.get(&peer_key) else {
                 invalid();
                 return;
             };
             peer.handshake_mut()
-                .consume_response(&local_static, &msg)
+                .consume_response(&self.private_key, &msg)
                 .is_ok()
         };
         if !consumed {
@@ -1977,7 +2172,13 @@ impl Device {
     /// MAC1/MAC2 checks and cookie reply for handshake initiation/response
     /// (`receive.go:361-392`). Returns `false` when the message must be
     /// dropped (and may have already triggered a cookie reply).
-    fn check_handshake_macs(&mut self, packet: &[u8], endpoint: &Endpoint, now: Instant) -> bool {
+    fn check_handshake_macs(
+        &mut self,
+        packet: &[u8],
+        wire_len: usize,
+        endpoint: &Endpoint,
+        now: Instant,
+    ) -> bool {
         if !self.cookie_checker.check_mac1(packet) {
             self.logger
                 .verbosef(format_args!("Received packet with invalid mac1"));
@@ -1986,7 +2187,7 @@ impl Device {
         if !self.params.disable_cookies && self.is_under_load(now) {
             let src = endpoint.dst_to_bytes();
             if !self.cookie_checker.check_mac2(packet, &src, now) {
-                self.send_handshake_cookie(packet, endpoint, now);
+                self.send_handshake_cookie_bounded(packet, wire_len, endpoint, now);
                 return false;
             }
             if !self.ratelimiter.allow(endpoint.to_socket_addr().ip(), now) {
@@ -2040,18 +2241,17 @@ mod tests {
     }
 
     fn awg_params() -> AwgParams {
-        AwgParams {
-            h1: UintRange::from_u32(100, 200),
-            h2: UintRange::from_u32(300, 400),
-            h3: UintRange::from_u32(500, 600),
-            h4: UintRange::from_u32(700, 800),
-            s1: 16,
-            s2: 16,
-            s3: 16,
-            s4: 16,
-            header_protection_key: key(),
-            ..AwgParams::default()
-        }
+        let mut p = AwgParams::default();
+        p.h1 = UintRange::from_u32(100, 200);
+        p.h2 = UintRange::from_u32(300, 400);
+        p.h3 = UintRange::from_u32(500, 600);
+        p.h4 = UintRange::from_u32(700, 800);
+        p.s1 = 16;
+        p.s2 = 16;
+        p.s3 = 16;
+        p.s4 = 16;
+        p.header_protection_key = key();
+        p
     }
 
     /// Builds `[S pad][message with Type=H value][trailer]` and applies
@@ -2111,12 +2311,10 @@ mod tests {
 
     #[test]
     fn determine_respects_s_padding() {
-        let params = AwgParams {
-            header_protection_key: HeaderCipherKey::from_bytes([0u8; 32]),
-            s1: 16,
-            h1: UintRange::from_u32(100, 200),
-            ..AwgParams::default()
-        };
+        let mut params = AwgParams::default();
+        params.header_protection_key = HeaderCipherKey::from_bytes([0u8; 32]);
+        params.s1 = 16;
+        params.h1 = UintRange::from_u32(100, 200);
         let mut packet = vec![0u8; 16 + MESSAGE_INITIATION_SIZE];
         packet[16..20].copy_from_slice(&150u32.to_le_bytes());
         assert_eq!(
@@ -2168,10 +2366,8 @@ mod tests {
 
     #[test]
     fn determine_random_trailers_allows_oversize_handshake() {
-        let params = AwgParams {
-            random_trailers: true,
-            ..awg_params()
-        };
+        let mut params = awg_params();
+        params.random_trailers = true;
         let packet = protected_packet(&params, 150, MESSAGE_INITIATION_SIZE, 7);
         let hash = type_hash(&params, &packet);
         assert_eq!(
@@ -2180,10 +2376,8 @@ mod tests {
         );
 
         // Without the flag the oversize handshake is not matched.
-        let strict = AwgParams {
-            random_trailers: false,
-            ..awg_params()
-        };
+        let mut strict = awg_params();
+        strict.random_trailers = false;
         let hash = type_hash(&strict, &packet);
         assert_eq!(
             determine_packet_type_and_padding(&strict, &packet, &hash).1,
@@ -2193,10 +2387,8 @@ mod tests {
 
     #[test]
     fn determine_transport_accepts_any_larger_size() {
-        let params = AwgParams {
-            random_trailers: false,
-            ..awg_params()
-        };
+        let mut params = awg_params();
+        params.random_trailers = false;
         // Transport is allowed to exceed `S4 + MessageTransportSize` even with
         // random trailers off.
         let mut packet = protected_packet(&params, 750, MESSAGE_TRANSPORT_SIZE + 100, 0);
@@ -2274,32 +2466,30 @@ mod tests {
     /// of the 32-bit space together). The issue gives no H4 or S1-S4: H4 is 50
     /// million wide past H3, S1-S4 are PR #183's.
     fn issue_186_params(random_trailers: bool) -> AwgParams {
-        AwgParams {
-            h1: UintRange::from_u32(405_138_553, 456_138_212),
-            h2: UintRange::from_u32(680_931_238, 1_038_459_501),
-            h3: UintRange::from_u32(1_114_423_399, 1_432_068_193),
-            h4: UintRange::from_u32(1_500_000_000, 1_549_999_999),
-            s1: 49,
-            s2: 57,
-            s3: 37,
-            s4: 27,
-            random_trailers,
-            header_protection_key: key(),
-            ..AwgParams::default()
-        }
+        let mut p = AwgParams::default();
+        p.h1 = UintRange::from_u32(405_138_553, 456_138_212);
+        p.h2 = UintRange::from_u32(680_931_238, 1_038_459_501);
+        p.h3 = UintRange::from_u32(1_114_423_399, 1_432_068_193);
+        p.h4 = UintRange::from_u32(1_500_000_000, 1_549_999_999);
+        p.s1 = 49;
+        p.s2 = 57;
+        p.s3 = 37;
+        p.s4 = 27;
+        p.random_trailers = random_trailers;
+        p.header_protection_key = key();
+        p
     }
 
     /// PR #183's values: every range 50 million wide, the width Amnezia's
     /// config generator emits, and S1-S4 all different.
     fn pr_183_params(random_trailers: bool) -> AwgParams {
         let range = |lo: u32| UintRange::from_u32(lo, lo + 50_000_000);
-        AwgParams {
-            h1: range(205_127_846),
-            h2: range(592_243_917),
-            h3: range(1_526_611_121),
-            h4: range(1_669_322_812),
-            ..issue_186_params(random_trailers)
-        }
+        let mut p = issue_186_params(random_trailers);
+        p.h1 = range(205_127_846);
+        p.h2 = range(592_243_917);
+        p.h3 = range(1_526_611_121);
+        p.h4 = range(1_669_322_812);
+        p
     }
 
     /// The three handshake kinds: padding, message size, header, type.
@@ -2394,13 +2584,11 @@ mod tests {
     #[test]
     fn equal_paddings_never_collide() {
         const N: u64 = 20_000;
-        let params = AwgParams {
-            s1: 32,
-            s2: 32,
-            s3: 32,
-            s4: 32,
-            ..issue_186_params(true)
-        };
+        let mut params = issue_186_params(true);
+        params.s1 = 32;
+        params.s2 = 32;
+        params.s3 = 32;
+        params.s4 = 32;
         let transport = (MESSAGE_TRANSPORT_SIZE, MESSAGE_TRANSPORT_TYPE, params.s4);
         let smallest = params.s4 as usize + MESSAGE_TRANSPORT_SIZE;
         for seed in 0..N {
@@ -2425,10 +2613,8 @@ mod tests {
     #[test]
     fn exact_size_handshakes_keep_priority() {
         const N: u64 = 20_000;
-        let wide_s2 = AwgParams {
-            s2: 120,
-            ..issue_186_params(true)
-        };
+        let mut wide_s2 = issue_186_params(true);
+        wide_s2.s2 = 120;
         let mut wrong = Vec::new();
         for (name, params) in [
             ("issue #186", issue_186_params(true)),
@@ -2500,17 +2686,15 @@ mod tests {
         }
 
         // The router's profile: H1-H4 = 1-4, S1-S4 = 56/85/61/12.
-        let router = AwgParams {
-            h1: UintRange::from_u32(1, 1),
-            h2: UintRange::from_u32(2, 2),
-            h3: UintRange::from_u32(3, 3),
-            h4: UintRange::from_u32(4, 4),
-            s1: 56,
-            s2: 85,
-            s3: 61,
-            s4: 12,
-            ..issue_186_params(true)
-        };
+        let mut router = issue_186_params(true);
+        router.h1 = UintRange::from_u32(1, 1);
+        router.h2 = UintRange::from_u32(2, 2);
+        router.h3 = UintRange::from_u32(3, 3);
+        router.h4 = UintRange::from_u32(4, 4);
+        router.s1 = 56;
+        router.s2 = 85;
+        router.s3 = 61;
+        router.s4 = 12;
         for (pad, size, header, kind) in handshake_kinds(&router) {
             for seed in 0..N {
                 let len = pad as usize + size + (seed % 65) as usize;
@@ -2980,18 +3164,16 @@ mod tests {
 
     #[test]
     fn unmask_disambiguates_exact_size_and_trailed_collisions_with_random_trailers() {
-        let params = AwgParams {
-            s1: 40,
-            s2: 24,
-            s3: 60,
-            s4: 20,
-            h1: UintRange::from_u32(1, 1),
-            h2: UintRange::from_u32(5, u32::MAX),
-            h3: UintRange::from_u32(2, 2),
-            h4: UintRange::from_u32(3, 3),
-            random_trailers: true,
-            ..AwgParams::default()
-        };
+        let mut params = AwgParams::default();
+        params.s1 = 40;
+        params.s2 = 24;
+        params.s3 = 60;
+        params.s4 = 20;
+        params.h1 = UintRange::from_u32(1, 1);
+        params.h2 = UintRange::from_u32(5, u32::MAX);
+        params.h3 = UintRange::from_u32(2, 2);
+        params.h4 = UintRange::from_u32(3, 3);
+        params.random_trailers = true;
         params.validate().unwrap();
 
         let active_keypair_index: u32 = 0x1234_5678;
@@ -3032,10 +3214,8 @@ mod tests {
         ));
 
         // 4. Same disambiguation works with header_protection_key enabled.
-        let hp_params = AwgParams {
-            header_protection_key: crate::crypto::HeaderCipherKey::from_bytes([0xABu8; 32]),
-            ..params
-        };
+        let mut hp_params = params.clone();
+        hp_params.header_protection_key = crate::crypto::HeaderCipherKey::from_bytes([0xABu8; 32]);
         hp_params.validate().unwrap();
         let mut hp_transport = vec![0u8; hp_params.s2 as usize + MESSAGE_RESPONSE_SIZE];
         hp_transport[..12].copy_from_slice(&[0x11u8; 12]);
@@ -3053,5 +3233,344 @@ mod tests {
             u32::from_le_bytes(hp_transport[24..28].try_into().unwrap()),
             active_keypair_index
         );
+    }
+
+    #[test]
+    fn handle_initiation_performs_single_x25519_op() {
+        use crate::crypto::PrivateKey;
+        use crate::device::cookie::CookieGenerator;
+
+        let server_priv = PrivateKey::from_bytes([0x11u8; 32]);
+        let server_pub = server_priv.public_key();
+        let peer_priv = PrivateKey::from_bytes([0x22u8; 32]);
+        let peer_pub = peer_priv.public_key();
+        let unknown_priv = PrivateKey::from_bytes([0x33u8; 32]);
+
+        let mut device = Device::new(None, None, Logger::new());
+        device.set_private_key(server_priv);
+        device.new_peer(peer_pub).unwrap();
+        device.up().unwrap();
+
+        let now = Instant::now();
+        let ep = Endpoint::parse("198.51.100.10:51820").unwrap();
+
+        let mut gen = CookieGenerator::new(&server_pub);
+        let valid_pkt = build_signed_initiation(&peer_priv, &server_pub, 77, &mut gen, now);
+        let mut unknown_gen = CookieGenerator::new(&server_pub);
+        let unknown_pkt =
+            build_signed_initiation(&unknown_priv, &server_pub, 78, &mut unknown_gen, now);
+
+        // `handle_initiation` executes 1 X25519 op (local_static · ephemeral):
+        //   - unknown peer initiation (no response) = 1 (previously 2)
+        //   - valid initiation (1) + response creation (3) = 4 (previously 7)
+        //   - replayed initiation (rejected in consume_initiation_prepared,
+        //     no response) = 1 (previously 4)
+        crate::crypto::reset_x25519_op_count();
+        device.handle_udp_packet(&unknown_pkt, ep.clone(), now);
+        assert_eq!(
+            crate::crypto::x25519_op_count(),
+            1,
+            "unknown-peer initiation must execute exactly 1 X25519 op"
+        );
+
+        crate::crypto::reset_x25519_op_count();
+        device.handle_udp_packet(&valid_pkt, ep.clone(), now);
+        assert!(device
+            .lookup_peer(&peer_pub)
+            .unwrap()
+            .keypairs()
+            .incoming()
+            .is_some());
+        assert_eq!(
+            crate::crypto::x25519_op_count(),
+            4,
+            "valid initiation (1) + response creation (3) must execute 4 total X25519 ops (not 7)"
+        );
+
+        // Replaying the exact same initiation fails inside `consume_initiation_prepared`
+        // (no response created) and must execute exactly 1 X25519 op (not 4).
+        crate::crypto::reset_x25519_op_count();
+        device.handle_udp_packet(&valid_pkt, ep, now);
+        assert_eq!(
+            crate::crypto::x25519_op_count(),
+            1,
+            "replayed initiation must execute exactly 1 X25519 op"
+        );
+    }
+
+    #[test]
+    fn cookie_replies_are_amplification_bounded_and_rate_limited() {
+        use crate::crypto::PrivateKey;
+        use crate::device::cookie::CookieGenerator;
+        use crate::device::device::QUEUE_HANDSHAKE_SIZE;
+        use crate::device::ratelimiter::PACKETS_BURSTABLE;
+        use std::net::UdpSocket;
+
+        let (bind, port) = UdpBind::open(0).unwrap();
+        let mut device = Device::new(None, Some(bind), Logger::new());
+        let server_priv = PrivateKey::from_bytes([0x44u8; 32]);
+        let server_pub = server_priv.public_key();
+        device.set_private_key(server_priv);
+        {
+            let p = device.params_mut();
+            p.random_trailers = true;
+            p.disable_cookies = false;
+        }
+        device.up().unwrap();
+
+        let now = Instant::now();
+        device.handshake_backlog = QUEUE_HANDSHAKE_SIZE / 8;
+        assert!(device.is_under_load(now));
+        device.handshake_backlog = 0;
+
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender.connect(("127.0.0.1", port)).unwrap();
+        sender
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let ep = Endpoint::parse(&sender.local_addr().unwrap().to_string()).unwrap();
+
+        // Build a minimal 92-byte MessageResponse with valid MAC1 and no MAC2.
+        let mut spoofed_resp = vec![0x55u8; MESSAGE_RESPONSE_SIZE];
+        spoofed_resp[..4].copy_from_slice(&MESSAGE_RESPONSE_TYPE.to_le_bytes());
+        spoofed_resp[4..8].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        CookieGenerator::new(&server_pub)
+            .add_macs(&mut spoofed_resp, now)
+            .unwrap();
+
+        // Send 10 spoofed responses at the same instant from one source IP.
+        for _ in 0..10 {
+            device.handle_udp_packet(&spoofed_resp, ep.clone(), now);
+        }
+
+        let mut replies = Vec::new();
+        let mut buf = [0u8; 2048];
+        while let Ok(n) = sender.recv(&mut buf) {
+            replies.push(buf[..n].to_vec());
+        }
+        assert_eq!(
+            replies.len(),
+            PACKETS_BURSTABLE as usize,
+            "cookie replies must be rate-limited to PACKETS_BURSTABLE per source"
+        );
+        for reply in &replies {
+            assert!(
+                reply.len() <= spoofed_resp.len(),
+                "cookie reply ({} B) must not amplify beyond triggering packet ({} B)",
+                reply.len(),
+                spoofed_resp.len()
+            );
+        }
+        // Unauthenticated cookie replies must not pollute the valid-MAC2 rate limiter.
+        assert_eq!(device.ratelimiter().len(), 0);
+        assert_eq!(device.cookie_ratelimiter().len(), 1);
+    }
+
+    #[test]
+    fn oversized_keepalive_cannot_latch_peer_udp_window() {
+        use crate::crypto::{ChaCha20Poly1305Cipher, PrivateKey};
+        use crate::device::noise::DerivedKeypair;
+        use crate::device::peer::MAX_UDP_WINDOW;
+
+        let mut device = Device::new(None, None, Logger::new());
+        let server_priv = PrivateKey::from_bytes([0x51u8; 32]);
+        let peer_pub = PrivateKey::from_bytes([0x52u8; 32]).public_key();
+        device.set_private_key(server_priv);
+        device.params_mut().random_trailers = true;
+        device.new_peer(peer_pub).unwrap();
+        device.up().unwrap();
+
+        let local_index = device.new_keypair_index(peer_pub).unwrap();
+        let recv_key = [0x66u8; 32];
+        let now = Instant::now();
+        device
+            .lookup_peer(&peer_pub)
+            .unwrap()
+            .keypairs_mut()
+            .rotate(
+                Keypair::from_derived(
+                    &DerivedKeypair {
+                        send_key: [0x77u8; 32],
+                        recv_key,
+                        is_initiator: true,
+                    },
+                    now,
+                    local_index,
+                    99,
+                ),
+                true,
+            );
+
+        // Seal a 60,000-byte padded keepalive (plain[0] == 0).
+        let plain = vec![0u8; 60_000];
+        let mut msg = vec![0u8; MESSAGE_TRANSPORT_HEADER_SIZE + plain.len() + TAG_SIZE];
+        msg[..4].copy_from_slice(&MESSAGE_TRANSPORT_TYPE.to_le_bytes());
+        msg[4..8].copy_from_slice(&local_index.to_le_bytes());
+        msg[8..16].copy_from_slice(&1u64.to_le_bytes());
+        let mut nonce = [0u8; 12];
+        nonce[4..].copy_from_slice(&1u64.to_le_bytes());
+        ChaCha20Poly1305Cipher::new(&recv_key)
+            .seal(
+                &mut msg[MESSAGE_TRANSPORT_HEADER_SIZE..],
+                &nonce,
+                &[],
+                &plain,
+            )
+            .unwrap();
+
+        let ep = Endpoint::parse("198.51.100.77:51820").unwrap();
+        device.handle_udp_packet(&msg, ep, now);
+
+        let peer = device.lookup_peer(&peer_pub).unwrap();
+        assert!(peer.rx_bytes() >= 60_000, "keepalive must be authenticated");
+        let cap = max_udp_window(None, device.params());
+        assert_eq!(peer.udp_window(), cap);
+        assert!(peer.udp_window() <= MAX_UDP_WINDOW);
+    }
+
+    #[test]
+    fn unmask_disambiguates_trailed_handshake_vs_handshake_collisions() {
+        use crate::crypto::PrivateKey;
+        use crate::device::cookie::CookieGenerator;
+
+        let server_priv = PrivateKey::from_bytes([0x61u8; 32]);
+        let server_pub = server_priv.public_key();
+        let peer_pub = PrivateKey::from_bytes([0x62u8; 32]).public_key();
+
+        for use_hp in [false, true] {
+            let mut device = Device::new(None, None, Logger::new());
+            device.set_private_key(server_priv);
+            {
+                let p = device.params_mut();
+                p.s1 = 16; // 16 + 148 = 164
+                p.s2 = 40; // 40 + 92  = 132
+                p.s3 = 60; // 60 + 64  = 124
+                p.s4 = 20;
+                p.h1 = UintRange::from_u32(1000, 1999);
+                p.h2 = UintRange::from_u32(2000, 2999);
+                p.h3 = UintRange::from_u32(3000, 3999);
+                p.h4 = UintRange::from_u32(4000, 4999);
+                p.random_trailers = true;
+                if use_hp {
+                    p.header_protection_key = key();
+                }
+                p.validate().unwrap();
+            }
+            device.new_peer(peer_pub).unwrap();
+            let hs_index = device.new_handshake_index(peer_pub).unwrap();
+            let now = Instant::now();
+            let params = device.params().clone();
+            let mut snapshot = device.snapshot();
+
+            // Helper to apply/unmask HP and inject a colliding H-type at another S offset.
+            let inject_type = |buf: &mut [u8], offset: usize, target_type: u32| {
+                let th = type_hash(&params, buf);
+                let raw = target_type ^ u32::from_le_bytes(th);
+                buf[offset..offset + 4].copy_from_slice(&raw.to_le_bytes());
+            };
+
+            // 1. Trailed Response whose random pad bytes at S1 unmask into H1 AND whose
+            //    total length matches S1 + 148 (exact Initiation size!): MAC1 must win -> Response.
+            let mut resp_msg = vec![0x33u8; MESSAGE_RESPONSE_SIZE];
+            resp_msg[..4].copy_from_slice(&2500u32.to_le_bytes());
+            resp_msg[4..8].copy_from_slice(&0x1111u32.to_le_bytes());
+            resp_msg[8..12].copy_from_slice(&hs_index.to_le_bytes());
+            CookieGenerator::new(&server_pub)
+                .add_macs(&mut resp_msg, now)
+                .unwrap();
+
+            let mut wire_resp = vec![0x77u8; params.s1 as usize + MESSAGE_INITIATION_SIZE];
+            wire_resp[params.s2 as usize..params.s2 as usize + MESSAGE_RESPONSE_SIZE]
+                .copy_from_slice(&resp_msg);
+            if use_hp {
+                let (pad, rest) = wire_resp.split_at_mut(params.s2 as usize);
+                hdrprot::apply_with_pad(
+                    &params.header_protection_key,
+                    pad,
+                    &mut rest[..MESSAGE_RESPONSE_SIZE],
+                );
+            }
+            // Overwrite pad bytes at S1 (16..20, after the 12-byte HP nonce!) to match H1.
+            inject_type(&mut wire_resp, params.s1 as usize, 1500);
+
+            let got = unmask(&mut device, &mut snapshot, Logger::new(), &mut wire_resp);
+            assert!(
+                matches!(got, Some(Datagram::Handshake(MESSAGE_RESPONSE_TYPE, ref r)) if r.start == params.s2 as usize),
+                "use_hp={use_hp}: trailed Response colliding with H1 must classify as Response"
+            );
+
+            // 2. Trailed Cookie reply whose random pad bytes at S1 unmask into H1 and at S2
+            //    unmask into H2: index_table receiver lookup must win -> Cookie.
+            let mut cookie_msg = vec![0x44u8; MESSAGE_COOKIE_REPLY_SIZE];
+            cookie_msg[..4].copy_from_slice(&3500u32.to_le_bytes());
+            cookie_msg[4..8].copy_from_slice(&hs_index.to_le_bytes());
+            let mut wire_cookie = vec![0x88u8; 220];
+            wire_cookie[params.s3 as usize..params.s3 as usize + MESSAGE_COOKIE_REPLY_SIZE]
+                .copy_from_slice(&cookie_msg);
+            if use_hp {
+                let (pad, rest) = wire_cookie.split_at_mut(params.s3 as usize);
+                hdrprot::apply_with_pad(
+                    &params.header_protection_key,
+                    pad,
+                    &mut rest[..MESSAGE_COOKIE_REPLY_SIZE],
+                );
+            }
+            inject_type(&mut wire_cookie, params.s1 as usize, 1500);
+            inject_type(&mut wire_cookie, params.s2 as usize, 2500);
+
+            let got = unmask(&mut device, &mut snapshot, Logger::new(), &mut wire_cookie);
+            assert!(
+                matches!(got, Some(Datagram::Handshake(MESSAGE_COOKIE_REPLY_TYPE, ref r)) if r.start == params.s3 as usize),
+                "use_hp={use_hp}: trailed Cookie colliding with H1/H2 must classify as Cookie"
+            );
+
+            // 3. Trailed Initiation whose body bytes at S2/S3 collide with H2/H3: valid MAC1 -> Initiation.
+            let mut init_msg = vec![0x22u8; MESSAGE_INITIATION_SIZE];
+            init_msg[..4].copy_from_slice(&1500u32.to_le_bytes());
+            // Craft bytes at offset (s2 - s1) = 24 and (s3 - s1) = 44 BEFORE MAC1 so MAC1 signs them.
+            let mut wire_init = vec![0x99u8; 220];
+            // Fill the 12-byte HP nonce first so `type_hash` is fixed.
+            wire_init[..12].copy_from_slice(&[0x12u8; 12]);
+            let th = type_hash(&params, &wire_init);
+            // Without HP, `init_msg[24..28]` sits at wire offset `s2=40` and `init_msg[44..48]` at `s3=60`.
+            if !use_hp {
+                init_msg[24..28].copy_from_slice(&2500u32.to_le_bytes());
+                init_msg[44..48].copy_from_slice(&3500u32.to_le_bytes());
+            } else {
+                // With HP, choose plaintext bytes at 24..28 and 44..48 that after HP XOR
+                // unmask via `type_hash` into 2500 and 3500!
+                let mut ks = [0u8; 64];
+                hdrprot::fill_keystream_from_pad(
+                    &params.header_protection_key,
+                    &wire_init,
+                    &mut ks,
+                );
+                let want_wire_s2 = 2500u32 ^ u32::from_le_bytes(th);
+                let want_wire_s3 = 3500u32 ^ u32::from_le_bytes(th);
+                for i in 0..4 {
+                    init_msg[24 + i] = want_wire_s2.to_le_bytes()[i] ^ ks[24 + i];
+                    init_msg[44 + i] = want_wire_s3.to_le_bytes()[i] ^ ks[44 + i];
+                }
+            }
+            CookieGenerator::new(&server_pub)
+                .add_macs(&mut init_msg, now)
+                .unwrap();
+            wire_init[params.s1 as usize..params.s1 as usize + MESSAGE_INITIATION_SIZE]
+                .copy_from_slice(&init_msg);
+            if use_hp {
+                let (pad, rest) = wire_init.split_at_mut(params.s1 as usize);
+                hdrprot::apply_with_pad(
+                    &params.header_protection_key,
+                    pad,
+                    &mut rest[..MESSAGE_INITIATION_SIZE],
+                );
+            }
+
+            let got = unmask(&mut device, &mut snapshot, Logger::new(), &mut wire_init);
+            assert!(
+                matches!(got, Some(Datagram::Handshake(MESSAGE_INITIATION_TYPE, ref r)) if r.start == params.s1 as usize),
+                "use_hp={use_hp}: trailed Initiation colliding with H2/H3 must classify as Initiation"
+            );
+        }
     }
 }
