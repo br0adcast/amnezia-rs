@@ -40,8 +40,10 @@ jobs:
       - name: Container entrypoint tests
         run: for t in tests/container/*.sh; do sh "$t" || exit 1; done
 
-      - name: Release archive check tests
-        run: bash tools/release/test-check-archive.sh
+      - name: Release archive and notes check tests
+        run: |
+          bash tools/release/test-check-archive.sh
+          python3 tools/release/release-notes.py --self-test
 
       - name: Third-party notices are current
         run: bash tools/release/notices.sh --check

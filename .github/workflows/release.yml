@@ -44,8 +44,10 @@ jobs:
       - name: Container entrypoint tests
         run: for t in tests/container/*.sh; do sh "$t" || exit 1; done
 
-      - name: Release archive check tests
-        run: bash tools/release/test-check-archive.sh
+      - name: Release archive and notes check tests
+        run: |
+          bash tools/release/test-check-archive.sh
+          python3 tools/release/release-notes.py --self-test
 
       - name: Third-party notices are current
         run: bash tools/release/notices.sh --check
@@ -106,13 +108,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           DOCKERHUB_REPO: ${{ vars.DOCKERHUB_REPOSITORY }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          notes="$(printf 'Container image: `%s:%s` (also `:%s` and `:latest`).\n\nSee `README.md`, `docs/docker.md`, and `docs/mikrotik-routeros.md` for installation and RouterOS archive usage.' \
-            "$GHCR_REPO" "$version" "${version%.*}")"
-          if [ -n "$DOCKERHUB_REPO" ]; then
-            notes="$(printf '%s\nDocker Hub mirror: `docker.io/%s:%s`.' "$notes" "$DOCKERHUB_REPO" "$version")"
-          fi
+          python3 tools/release/release-notes.py "$GITHUB_REF_NAME" \
+            --changelog CHANGELOG.md \
+            --ghcr-repo "$GHCR_REPO" \
+            --dockerhub-repo "${DOCKERHUB_REPO:-}" \
+            > release-notes.md
           gh release create "$GITHUB_REF_NAME" \
             --title "$GITHUB_REF_NAME" \
-            --notes "$notes" \
+            --notes-file release-notes.md \
             dist/* LICENSE THIRD-PARTY-NOTICES
