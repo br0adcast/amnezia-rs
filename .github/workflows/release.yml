@@ -1,7 +1,7 @@
-# On tag vX.Y.Z (or prerelease vX.Y.Z-*): verify all gates and CHANGELOG.md in a
-# read-only build-and-validate job, publish multi-arch images in a packages-only
-# job, and create the GitHub Release with explicit checksummed assets in a
-# contents-only job.
+# On tag vX.Y.Z (or prerelease vX.Y.Z-*): verify all gates, toolchain parity,
+# and CHANGELOG.md in a read-only build-and-validate job; stage an idempotent
+# attested draft GitHub Release; publish, inspect, and attest multi-arch images;
+# and finalize the draft GitHub Release atomically.
 name: release
 
 on:
@@ -70,6 +70,9 @@ jobs:
           bash tools/release/test-check-archive.sh
           python3 tools/release/notices.py --self-test
           python3 tools/release/release-notes.py --self-test
+          python3 tools/release/check-toolchain.py --self-test
+          python3 tools/release/check-toolchain.py
+          python3 tools/release/check-manifest.py --self-test
 
       - name: Third-party notices are current
         run: bash tools/release/notices.sh --check
@@ -121,6 +124,13 @@ jobs:
           AWG_IMAGE_SOURCE: ${{ github.server_url }}/${{ github.repository }}
         run: bash tools/release/build-images.sh "$GITHUB_REF_NAME"
 
+      - name: Smoke-test RouterOS container archives (all architectures)
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          for arch in amd64 arm64 armv7; do
+            bash tools/release/smoke-archive.sh "dist/amnezia-rs-$version-$arch.tar" "$arch"
+          done
+
       - name: Assemble explicit release assets and SHA256SUMS
         run: |
           version="${GITHUB_REF_NAME#v}"
@@ -155,86 +165,14 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  publish-images:
+  stage-release:
     needs: build-and-validate
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
-      contents: read
-      packages: write
-    steps:
-      - name: Download validated release bundle
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: release-staging
-          path: release-staging
-
-      - name: Verify archive checksums and load images
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          (cd release-staging/assets && sha256sum -c SHA256SUMS)
-          for arch in amd64 arm64 armv7; do
-            docker load -i "release-staging/assets/amnezia-rs-$version-$arch.tar"
-          done
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Log in to Docker Hub (optional)
-        if: vars.DOCKERHUB_REPOSITORY != ''
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Push multi-arch image to ghcr.io
-        env:
-          GITHUB_REPO: ${{ github.repository }}
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          ghcr_repo="ghcr.io/$(echo "$GITHUB_REPO" | tr '[:upper:]' '[:lower:]')"
-          refs=()
-          for arch in amd64 arm64 armv7; do
-            docker tag "amnezia-rs:$version-$arch" "$ghcr_repo:$version-$arch"
-            docker push "$ghcr_repo:$version-$arch"
-            refs+=("$ghcr_repo:$version-$arch")
-          done
-          tag_args=(-t "$ghcr_repo:$version")
-          if [[ "$version" != *-* ]]; then
-            IFS=. read -r major minor _rest <<< "$version"
-            tag_args+=(-t "$ghcr_repo:${major}.${minor}" -t "$ghcr_repo:latest")
-          fi
-          docker buildx imagetools create "${tag_args[@]}" "${refs[@]}"
-
-      - name: Push multi-arch image to Docker Hub (optional)
-        if: vars.DOCKERHUB_REPOSITORY != ''
-        env:
-          DOCKERHUB_REPO: ${{ vars.DOCKERHUB_REPOSITORY }}
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          refs=()
-          for arch in amd64 arm64 armv7; do
-            docker tag "amnezia-rs:$version-$arch" "$DOCKERHUB_REPO:$version-$arch"
-            docker push "$DOCKERHUB_REPO:$version-$arch"
-            refs+=("$DOCKERHUB_REPO:$version-$arch")
-          done
-          tag_args=(-t "$DOCKERHUB_REPO:$version")
-          if [[ "$version" != *-* ]]; then
-            IFS=. read -r major minor _rest <<< "$version"
-            tag_args+=(-t "$DOCKERHUB_REPO:${major}.${minor}" -t "$DOCKERHUB_REPO:latest")
-          fi
-          docker buildx imagetools create "${tag_args[@]}" "${refs[@]}"
-
-  publish-release:
-    needs: [build-and-validate, publish-images]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Download validated release bundle
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -242,7 +180,7 @@ jobs:
           name: release-staging
           path: release-staging
 
-      - name: Verify explicit release assets and create GitHub Release
+      - name: Verify explicit release assets and stage draft GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPO: ${{ github.repository }}
@@ -277,13 +215,171 @@ jobs:
           for f in "${assets[@]}" SHA256SUMS; do
             upload_paths+=("release-staging/assets/$f")
           done
-          prerelease_args=()
           if [[ "$version" == *-* ]]; then
-            prerelease_args=(--prerelease)
+            prerelease_flag="--prerelease=true"
+          else
+            prerelease_flag="--prerelease=false"
           fi
-          gh release create "$GITHUB_REF_NAME" \
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPO" >/dev/null 2>&1; then
+            is_draft="$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPO" --json isDraft --jq '.isDraft')"
+            if [ "$is_draft" != "true" ]; then
+              echo "ERROR: release $GITHUB_REF_NAME is already published; refusing to overwrite published assets" >&2
+              exit 1
+            fi
+            gh release edit "$GITHUB_REF_NAME" \
+              --repo "$GITHUB_REPO" \
+              --draft \
+              --verify-tag \
+              --title "$GITHUB_REF_NAME" \
+              --notes-file release-staging/release-notes.md \
+              "$prerelease_flag"
+            gh release upload "$GITHUB_REF_NAME" \
+              --repo "$GITHUB_REPO" \
+              --clobber \
+              "${upload_paths[@]}"
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              --repo "$GITHUB_REPO" \
+              --draft \
+              --verify-tag \
+              --title "$GITHUB_REF_NAME" \
+              --notes-file release-staging/release-notes.md \
+              "$prerelease_flag" \
+              "${upload_paths[@]}"
+          fi
+
+      - name: Attest release binaries, container archives, and checksums
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            release-staging/assets/amnezia-rs-*-amd64
+            release-staging/assets/amnezia-rs-*-arm64
+            release-staging/assets/amnezia-rs-*-armv7
+            release-staging/assets/amnezia-rs-*-amd64.tar
+            release-staging/assets/amnezia-rs-*-arm64.tar
+            release-staging/assets/amnezia-rs-*-armv7.tar
+            release-staging/assets/SHA256SUMS
+
+  publish-images:
+    needs: [build-and-validate, stage-release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Download validated release bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-staging
+          path: release-staging
+
+      - name: Verify archive checksums and load images
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          (cd release-staging/assets && sha256sum -c SHA256SUMS)
+          for arch in amd64 arm64 armv7; do
+            docker load -i "release-staging/assets/amnezia-rs-$version-$arch.tar"
+          done
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub (optional)
+        if: vars.DOCKERHUB_REPOSITORY != ''
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Push versioned multi-arch manifest to ghcr.io and inspect platforms
+        id: ghcr
+        env:
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          ghcr_repo="ghcr.io/$(echo "$GITHUB_REPO" | tr '[:upper:]' '[:lower:]')"
+          refs=()
+          for arch in amd64 arm64 armv7; do
+            docker tag "amnezia-rs:$version-$arch" "$ghcr_repo:$version-$arch"
+            docker push "$ghcr_repo:$version-$arch"
+            refs+=("$ghcr_repo:$version-$arch")
+          done
+          docker buildx imagetools create -t "$ghcr_repo:$version" "${refs[@]}"
+          manifest_file="$(mktemp)"
+          trap 'rm -f "$manifest_file"' EXIT
+          docker buildx imagetools inspect --raw "$ghcr_repo:$version" > "$manifest_file"
+          digest="$(python3 tools/release/check-manifest.py "$manifest_file")"
+          echo "repo=$ghcr_repo" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Attest GHCR multi-arch image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.ghcr.outputs.repo }}
+          subject-digest: ${{ steps.ghcr.outputs.digest }}
+          push-to-registry: true
+
+      - name: Publish floating GHCR tags for stable releases
+        env:
+          GHCR_REPO: ${{ steps.ghcr.outputs.repo }}
+          GHCR_DIGEST: ${{ steps.ghcr.outputs.digest }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if [[ "$version" != *-* ]]; then
+            IFS=. read -r major minor _rest <<< "$version"
+            docker buildx imagetools create \
+              -t "$GHCR_REPO:${major}.${minor}" \
+              -t "$GHCR_REPO:latest" \
+              "$GHCR_REPO@$GHCR_DIGEST"
+          fi
+
+      - name: Push and inspect multi-arch image on Docker Hub (optional)
+        if: vars.DOCKERHUB_REPOSITORY != ''
+        env:
+          DOCKERHUB_REPO: ${{ vars.DOCKERHUB_REPOSITORY }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          refs=()
+          for arch in amd64 arm64 armv7; do
+            docker tag "amnezia-rs:$version-$arch" "$DOCKERHUB_REPO:$version-$arch"
+            docker push "$DOCKERHUB_REPO:$version-$arch"
+            refs+=("$DOCKERHUB_REPO:$version-$arch")
+          done
+          docker buildx imagetools create -t "$DOCKERHUB_REPO:$version" "${refs[@]}"
+          manifest_file="$(mktemp)"
+          trap 'rm -f "$manifest_file"' EXIT
+          docker buildx imagetools inspect --raw "$DOCKERHUB_REPO:$version" > "$manifest_file"
+          digest="$(python3 tools/release/check-manifest.py "$manifest_file")"
+          if [[ "$version" != *-* ]]; then
+            IFS=. read -r major minor _rest <<< "$version"
+            docker buildx imagetools create \
+              -t "$DOCKERHUB_REPO:${major}.${minor}" \
+              -t "$DOCKERHUB_REPO:latest" \
+              "$DOCKERHUB_REPO@$digest"
+          fi
+
+  finalize-release:
+    needs: [stage-release, publish-images]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Publish verified draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          gh release edit "$GITHUB_REF_NAME" \
             --repo "$GITHUB_REPO" \
-            --title "$GITHUB_REF_NAME" \
-            --notes-file release-staging/release-notes.md \
-            "${prerelease_args[@]}" \
-            "${upload_paths[@]}"
+            --verify-tag \
+            --draft=false

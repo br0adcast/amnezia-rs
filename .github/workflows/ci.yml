@@ -154,6 +154,9 @@ jobs:
           bash tools/release/test-check-archive.sh
           python3 tools/release/notices.py --self-test
           python3 tools/release/release-notes.py --self-test
+          python3 tools/release/check-toolchain.py --self-test
+          python3 tools/release/check-toolchain.py
+          python3 tools/release/check-manifest.py --self-test
 
       - name: Third-party notices are current
         run: bash tools/release/notices.sh --check
@@ -238,6 +241,7 @@ jobs:
           echo "ok: source-built binary static ELF, $size bytes"
           docker save amnezia-rs:ci-source > "$tmp/amnezia-rs-ci-source.tar"
           python3 tools/release/check-archive.py "$tmp/amnezia-rs-ci-source.tar" amd64 --binary "$tmp/amnezia-rs"
+          bash tools/release/smoke-archive.sh "$tmp/amnezia-rs-ci-source.tar" amd64
 
       - name: Container entrypoint tests inside Alpine 3.24 BusyBox
         run: |
