@@ -3780,10 +3780,15 @@ mod tests {
     impl Drop for CloseGuard {
         fn drop(&mut self) {
             let _ = self.events.send(Event::Close);
-            if self.conn.write_all(b"get=1\n\n").is_err() {
-                if let Ok(mut wake) = UnixStream::connect(&self.path) {
-                    let _ = wake.write_all(b"get=1\n\n");
-                }
+            // Wake via BOTH the pre-connected client (needed when a test
+            // unlinks `self.path`) AND a fresh connect to the listener fd
+            // (needed when `reap_idle_uapi_clients` closes `self.conn` right
+            // after `write_all` succeeds, which would otherwise discard the
+            // buffered bytes and leave `Event::Close` stranded in
+            // `epoll_wait(-1)`).
+            let _ = self.conn.write_all(b"get=1\n\n");
+            if let Ok(mut wake) = UnixStream::connect(&self.path) {
+                let _ = wake.write_all(b"get=1\n\n");
             }
         }
     }
