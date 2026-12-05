@@ -492,7 +492,7 @@ pub(super) fn eventfd_create() -> io::Result<RawFd> {
 }
 
 /// Consume the eventfd counter so the next `epoll_wait` blocks normally.
-fn drain_eventfd(fd: RawFd) {
+pub(super) fn drain_eventfd(fd: RawFd) {
     let mut value: u64 = 0;
     // SAFETY: fd is an eventfd; value is a valid 8-byte output.
     unsafe {

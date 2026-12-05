@@ -452,6 +452,12 @@ pub struct Peer {
     max_handshake_attempts: AtomicU32,
     need_another_keepalive: AtomicBool,
     sent_last_minute_handshake: AtomicBool,
+    /// Coalesces `DataEvent::HandshakeNeeded` emissions on `awg-tun` to at
+    /// most one queued event per peer until the control thread handles it.
+    handshake_needed_queued: AtomicBool,
+    /// Coalesces control-thread staged-drain wakeups to `awg-tun` to at most
+    /// one pending entry per peer.
+    staged_drain_queued: AtomicBool,
 }
 
 impl Peer {
@@ -489,6 +495,8 @@ impl Peer {
             max_handshake_attempts: AtomicU32::new(MAX_TIMER_HANDSHAKES),
             need_another_keepalive: AtomicBool::new(false),
             sent_last_minute_handshake: AtomicBool::new(false),
+            handshake_needed_queued: AtomicBool::new(false),
+            staged_drain_queued: AtomicBool::new(false),
         }
     }
 
@@ -604,6 +612,7 @@ impl Peer {
         if !self.is_running.swap(false, Ordering::AcqRel) {
             return Vec::new();
         }
+        self.clear_handshake_needed();
         self.zero_and_flush_all()
     }
 
@@ -735,14 +744,15 @@ impl Peer {
     pub(crate) fn mark_endpoint_src_for_clearing(&self, reason: ClearSrcReason) {
         let slot = self
             .endpoint
-            .read()
-            .expect("the endpoint lock is never poisoned: no reader can panic");
+            .write()
+            .expect("the endpoint lock is never poisoned: no writer can panic");
         if slot.is_none() {
             return;
         }
-        // Stored while the endpoint is held: a new endpoint, which clears the
-        // mark under the write lock, comes wholly before or after.
-        self.clear_src_on_tx.store(reason as u8, Ordering::Relaxed);
+        // Serialized under the endpoint write lock along with every reset of
+        // `clear_src_on_tx`, so a concurrent hot-path RX reader cannot drop a
+        // fresh RouteChanged/SocketsRebound mark.
+        self.clear_src_on_tx.store(reason as u8, Ordering::Release);
     }
 
     /// The step `SendBuffers` takes before every send (`peer.go:134-137`):
@@ -751,7 +761,7 @@ impl Peer {
     /// out too, and lets the caller log why. One atomic load while nothing is
     /// marked.
     pub(crate) fn clear_src_if_marked(&self) -> Option<ClearSrcReason> {
-        let mark = self.clear_src_on_tx.load(Ordering::Relaxed);
+        let mark = self.clear_src_on_tx.load(Ordering::Acquire);
         if mark == 0 {
             return None;
         }
@@ -760,7 +770,7 @@ impl Peer {
             .write()
             .expect("the endpoint lock is never poisoned: no writer can panic");
         // A new endpoint since the load has cancelled the mark.
-        let mark = self.clear_src_on_tx.swap(0, Ordering::Relaxed);
+        let mark = self.clear_src_on_tx.swap(0, Ordering::AcqRel);
         if mark == 0 {
             return None;
         }
@@ -821,13 +831,10 @@ impl Peer {
             .endpoint
             .read()
             .expect("the endpoint lock is never poisoned: no reader can panic");
-        if slot.as_ref() == Some(endpoint) {
-            if self.clear_src_on_tx.load(Ordering::Relaxed) != 0 {
-                self.clear_src_on_tx.store(0, Ordering::Relaxed);
-            }
-            return true;
-        }
-        false
+        // Only fast-path under the shared read lock when nothing needs to be
+        // mutated; clearing a pending `clear_src_on_tx` falls through to
+        // `write_endpoint` so every write is serialized under `.write()`.
+        slot.as_ref() == Some(endpoint) && self.clear_src_on_tx.load(Ordering::Acquire) == 0
     }
 
     fn write_endpoint(&self, endpoint: Endpoint) {
@@ -838,7 +845,7 @@ impl Peer {
         if slot.as_ref().map(Endpoint::to_socket_addr) != Some(endpoint.to_socket_addr()) {
             self.udp_window.store(DEFAULT_UDP_WINDOW, Ordering::Relaxed);
         }
-        self.clear_src_on_tx.store(0, Ordering::Relaxed);
+        self.clear_src_on_tx.store(0, Ordering::Release);
         *slot = Some(endpoint);
     }
 
@@ -994,7 +1001,32 @@ impl Peer {
     /// Whether the endpoint source must be cleared before the next transmit
     /// (test seam: whatever the reason, `0` or not is all most tests need).
     pub fn clear_src_on_tx(&self) -> bool {
-        self.clear_src_on_tx.load(Ordering::Relaxed) != 0
+        self.clear_src_on_tx.load(Ordering::Acquire) != 0
+    }
+
+    /// Claims the per-peer `HandshakeNeeded` queue slot. Returns `true` if the
+    /// caller should enqueue a `DataEvent::HandshakeNeeded`, or `false` if one
+    /// is already queued for this peer.
+    pub(crate) fn claim_handshake_needed(&self) -> bool {
+        !self.handshake_needed_queued.swap(true, Ordering::AcqRel)
+    }
+
+    /// Releases the per-peer `HandshakeNeeded` queue slot once the control
+    /// thread handles (or discards) the event.
+    pub(crate) fn clear_handshake_needed(&self) {
+        self.handshake_needed_queued.store(false, Ordering::Release);
+    }
+
+    /// Claims the per-peer staged-drain wakeup slot for `awg-tun`. Returns
+    /// `true` if the caller should push this peer onto `staged_drains`.
+    pub(crate) fn claim_staged_drain(&self) -> bool {
+        !self.staged_drain_queued.swap(true, Ordering::AcqRel)
+    }
+
+    /// Releases the per-peer staged-drain wakeup slot before `awg-tun` drains
+    /// `peer.staged`.
+    pub(crate) fn clear_staged_drain(&self) {
+        self.staged_drain_queued.store(false, Ordering::Release);
     }
 
     /// The rewound last-sent-handshake stamp (T1.12 rate limiting).
@@ -1650,6 +1682,80 @@ mod tests {
         );
         assert_eq!(keypair.allocate_nonces(16).1, 0, "nothing past the limit");
         assert_eq!(keypair.send_nonce(), limit);
+    }
+
+    #[test]
+    fn mark_endpoint_src_for_clearing_serializes_with_endpoint_readers() {
+        use std::sync::{Arc, Barrier};
+
+        let (peer, _rx) = peer_with_channel();
+        let peer = Arc::new(peer);
+        let mut ep = Endpoint::parse("192.0.2.1:51820").unwrap();
+        ep.set_src(Source::new("10.0.0.2".parse().unwrap(), 1));
+        peer.set_endpoint(ep.clone());
+
+        // Hold `endpoint.read()` on this thread and verify that
+        // `mark_endpoint_src_for_clearing` waits for the exclusive write lock
+        // rather than writing `clear_src_on_tx` concurrently with readers.
+        let started = Arc::new(Barrier::new(2));
+        let done = Arc::new(AtomicBool::new(false));
+        let peer_t = Arc::clone(&peer);
+        let started_t = Arc::clone(&started);
+        let done_t = Arc::clone(&done);
+
+        let guard = peer.endpoint.read().unwrap();
+        let handle = std::thread::spawn(move || {
+            started_t.wait();
+            peer_t.mark_endpoint_src_for_clearing(ClearSrcReason::RouteChanged);
+            done_t.store(true, Ordering::Release);
+        });
+        started.wait();
+        // Give the spawned thread time to block on `endpoint.write()`.
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(
+            !done.load(Ordering::Acquire),
+            "mark_endpoint_src_for_clearing must acquire write lock, not race readers"
+        );
+        assert!(
+            !peer.clear_src_on_tx(),
+            "mark must not be stored while a read guard is still held"
+        );
+        drop(guard);
+        handle.join().unwrap();
+        assert!(done.load(Ordering::Acquire));
+        assert!(peer.clear_src_on_tx());
+
+        // `set_endpoint_ref` with unchanged endpoint must take the write lock
+        // when `clear_src_on_tx` is non-zero and clear it cleanly.
+        let guard = peer.endpoint.read().unwrap();
+        let started2 = Arc::new(Barrier::new(2));
+        let done2 = Arc::new(AtomicBool::new(false));
+        let peer_t2 = Arc::clone(&peer);
+        let started2_t = Arc::clone(&started2);
+        let done2_t = Arc::clone(&done2);
+        let ep_t = ep.clone();
+        let handle2 = std::thread::spawn(move || {
+            started2_t.wait();
+            peer_t2.set_endpoint_ref(&ep_t);
+            done2_t.store(true, Ordering::Release);
+        });
+        started2.wait();
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(
+            !done2.load(Ordering::Acquire),
+            "set_endpoint_ref must not clear clear_src_on_tx under a shared read lock"
+        );
+        assert!(peer.clear_src_on_tx());
+        drop(guard);
+        handle2.join().unwrap();
+        assert!(done2.load(Ordering::Acquire));
+        assert!(!peer.clear_src_on_tx());
+
+        // Steady-state `set_endpoint_ref` when `clear_src_on_tx == 0` stays on
+        // the shared read lock and completes even while another reader holds it.
+        let _guard = peer.endpoint.read().unwrap();
+        peer.set_endpoint_ref(&ep);
+        assert!(!peer.clear_src_on_tx());
     }
 }
 

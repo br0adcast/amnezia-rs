@@ -9,6 +9,7 @@
 //! [`Device::apply_data_event`], through the same functions the inline path
 //! calls.
 
+use std::collections::VecDeque;
 use std::io;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -21,11 +22,14 @@ use crate::crypto::PublicKey;
 use crate::tun::Tun;
 
 use super::device::{Device, DeviceState, Logger, QUEUE_HANDSHAKE_SIZE};
+use super::peer::Peer;
 use super::pool::Pool;
 use super::queue::{DataEvent, Event, EventSender};
 use super::receive::{recv_pipelined, RxIo, RxLine, RxReader, RxWriter, RX_PARK_LIMIT};
-use super::run::{close_raw, epoll_add, epoll_create1, epoll_del_ignore, eventfd_create};
-use super::send::{read_tun_batch, Pipeline, Transmit, TxIo, MAX_MESSAGE_SIZE};
+use super::run::{
+    close_raw, drain_eventfd, epoll_add, epoll_create1, epoll_del_ignore, eventfd_create,
+};
+use super::send::{read_tun_batch, send_staged, Pipeline, Transmit, TxIo, MAX_MESSAGE_SIZE};
 use super::sink::Sink;
 use super::snapshot::Snapshot;
 
@@ -49,6 +53,10 @@ pub(super) struct DataShared {
     /// Handshake messages the data threads handed to the control thread and it
     /// has not taken yet: Go's handshake queue, bounded the same way.
     handshakes_waiting: AtomicUsize,
+    /// Peers whose `staged` queues the control thread asked `awg-tun` to drain
+    /// through its single ordered `Pipeline` (at most one entry per peer,
+    /// coalesced via `Peer::staged_drain_queued`).
+    staged_drains: Mutex<VecDeque<Arc<Peer>>>,
 }
 
 fn encode_state(state: DeviceState) -> u8 {
@@ -78,6 +86,7 @@ impl DataShared {
             split_errors: AtomicU64::new(0),
             split_noticed: AtomicBool::new(false),
             handshakes_waiting: AtomicUsize::new(0),
+            staged_drains: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -168,6 +177,46 @@ impl DataShared {
     #[cfg(test)]
     pub(super) fn handshakes_waiting(&self) -> usize {
         self.handshakes_waiting.load(Ordering::Acquire)
+    }
+
+    /// Enqueues `peer` for `awg-tun` to drain its staged queue, coalescing
+    /// repeated requests for the same peer. Returns `true` if the peer was
+    /// newly queued and `awg-tun` should be woken.
+    pub(super) fn queue_staged_drain(&self, peer: Arc<Peer>) -> bool {
+        if !peer.claim_staged_drain() {
+            return false;
+        }
+        self.staged_drains
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(peer);
+        true
+    }
+
+    /// Takes all peers currently queued for staged draining on `awg-tun`.
+    pub(super) fn take_staged_drains(&self) -> Vec<Arc<Peer>> {
+        self.staged_drains
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain(..)
+            .collect()
+    }
+
+    /// Whether any peer is waiting for `awg-tun` to drain its staged queue.
+    pub(super) fn has_staged_drains(&self) -> bool {
+        !self
+            .staged_drains
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
+
+    /// Drops any pending staged-drain requests and resets their per-peer flags
+    /// (called on `down`/`close` once `awg-tun` has stopped).
+    pub(super) fn clear_staged_drains(&self) {
+        for peer in self.take_staged_drains() {
+            peer.clear_staged_drain();
+        }
     }
 }
 
@@ -289,6 +338,9 @@ pub(super) struct WorkerSink {
     logger: Logger,
     /// Events that go out as they are, in the order they happened.
     pending: Vec<DataEvent>,
+    /// Peers whose `handshake_needed_queued` flag this sink claimed for
+    /// entries currently sitting in `pending` (released on failed flush or drop).
+    claimed_handshakes: Vec<Arc<Peer>>,
     received: Vec<(PublicKey, Fold)>,
     sent: Vec<(PublicKey, Fold)>,
     /// When the oldest folded activity not handed over yet came in.
@@ -315,6 +367,7 @@ impl WorkerSink {
             waker,
             logger,
             pending: Vec::new(),
+            claimed_handshakes: Vec::new(),
             received: Vec::new(),
             sent: Vec::new(),
             held_since: None,
@@ -329,13 +382,25 @@ impl WorkerSink {
     /// order they happened, then one folded entry per peer and direction, then
     /// a single wake. Returns whether anything was queued.
     pub(super) fn flush(&mut self) -> bool {
+        let mut claimed = std::mem::take(&mut self.claimed_handshakes);
         let mut queued = false;
         for event in self.pending.drain(..) {
             let is_handshake = matches!(event, DataEvent::HandshakeMessage { .. });
+            let handshake_needed_peer = match &event {
+                DataEvent::HandshakeNeeded { peer } => Some(*peer),
+                _ => None,
+            };
             if self.events.send(Event::Data(event)).is_ok() {
                 queued = true;
-            } else if is_handshake {
-                self.shared.handshake_taken();
+            } else {
+                if is_handshake {
+                    self.shared.handshake_taken();
+                }
+                if let Some(key) = handshake_needed_peer {
+                    if let Some(pos) = claimed.iter().position(|p| p.public_key() == key) {
+                        claimed.swap_remove(pos).clear_handshake_needed();
+                    }
+                }
             }
         }
         for (peer, fold) in self.received.drain(..) {
@@ -405,13 +470,16 @@ impl WorkerSink {
 }
 
 impl Drop for WorkerSink {
-    /// Handshake messages counted but never handed over leave the count, or
-    /// it would fill up for good.
+    /// Handshake messages counted (and per-peer handshake-needed slots claimed)
+    /// but never handed over leave their counts, or they would stay wedged.
     fn drop(&mut self) {
         for event in &self.pending {
             if matches!(event, DataEvent::HandshakeMessage { .. }) {
                 self.shared.handshake_taken();
             }
+        }
+        for peer in self.claimed_handshakes.drain(..) {
+            peer.clear_handshake_needed();
         }
     }
 }
@@ -482,10 +550,20 @@ impl Sink for WorkerSink {
             .pending
             .iter()
             .any(|event| matches!(event, DataEvent::HandshakeNeeded { peer: key } if key == peer));
-        if !queued {
-            self.pending
-                .push(DataEvent::HandshakeNeeded { peer: *peer });
+        if queued {
+            return;
         }
+        // Coalesce across batches per peer so sustained TUN traffic to an
+        // unestablished peer queues at most one HandshakeNeeded event until
+        // the control thread handles it.
+        if let Some(peer_handle) = self.shared.snapshot().peer(peer).cloned() {
+            if !peer_handle.claim_handshake_needed() {
+                return;
+            }
+            self.claimed_handshakes.push(peer_handle);
+        }
+        self.pending
+            .push(DataEvent::HandshakeNeeded { peer: *peer });
     }
 
     fn transport_sent(&mut self, peer: &PublicKey, now: Instant, data: bool, sent: bool) {
@@ -521,6 +599,11 @@ impl Device {
         // handshake queue.
         if matches!(event, DataEvent::HandshakeMessage { .. }) {
             self.handshake_backlog = self.data.handshake_taken();
+        }
+        if let DataEvent::HandshakeNeeded { peer } = &event {
+            if let Some(p) = self.peers.get(peer) {
+                p.clear_handshake_needed();
+            }
         }
         // Reports from threads that a `down` just stopped can arrive after it.
         // The inline path does nothing while the device is down, so neither
@@ -636,26 +719,61 @@ fn stop_requested(ready: &[libc::epoll_event], stop_fd: RawFd) -> bool {
     ready.iter().any(|slot| slot.u64 as RawFd == stop_fd)
 }
 
-/// The TUN thread: reads the TUN and sends what it reads until told to stop,
-/// sealing on the pool behind a [`Pipeline`].
+/// Signals an eventfd by writing `1`; ignores saturation (`EAGAIN`).
+fn write_eventfd(fd: RawFd) {
+    if fd < 0 {
+        return;
+    }
+    let one: u64 = 1;
+    // SAFETY: `fd` is an open eventfd owned by the caller and `one` is a valid
+    // 8-byte buffer.
+    unsafe {
+        libc::write(
+            fd,
+            &one as *const u64 as *const libc::c_void,
+            std::mem::size_of::<u64>(),
+        );
+    }
+}
+
+/// Drains every peer whose staged queue the control thread asked `awg-tun` to
+/// flush, through `awg-tun`'s single ordered [`Pipeline`].
+fn drain_staged_peers(sink: &mut WorkerSink, pipeline: &mut Pipeline, io: TxIo<'_>) {
+    let peers = sink.shared.take_staged_drains();
+    if peers.is_empty() {
+        return;
+    }
+    let snapshot = sink.current_snapshot();
+    for peer in peers {
+        // Clear before draining so a concurrent wakeup from the control thread
+        // re-enqueues the peer instead of being lost.
+        peer.clear_staged_drain();
+        send_staged(sink, pipeline, &snapshot, io, &peer.public_key());
+    }
+}
+
+/// The TUN thread: reads the TUN and drains control-thread staged wakeups until
+/// told to stop, sealing on the pool behind a single ordered [`Pipeline`].
 fn run_tx(
     mut sink: WorkerSink,
     poller: Poller,
     pool: Arc<Pool>,
-    tun: Arc<Tun>,
+    tun: Option<Arc<Tun>>,
     bind: Option<Arc<UdpBind>>,
     stop_fd: RawFd,
+    wake_fd: RawFd,
 ) {
     // `RoutineReadFromTUN` (`send.go:297-304`).
     let _routine = super::device::Routine::start(sink.logger, "TUN reader", None);
+    let tun_fd = tun.as_ref().map_or(-1, |t| t.fd());
     let io = TxIo {
-        tun: Some(&*tun),
+        tun: tun.as_deref(),
         bind: bind.as_deref(),
         logger: sink.logger,
     };
     let mut pipeline = Pipeline::new(pool);
     let mut buffer = vec![0u8; MAX_MESSAGE_SIZE];
-    let mut ready = [libc::epoll_event { events: 0, u64: 0 }; 2];
+    let mut ready = [libc::epoll_event { events: 0, u64: 0 }; 3];
     loop {
         // With containers still sealing, only look: if there is nothing to
         // read, finishing them is the thing to do, not sleeping on them.
@@ -681,7 +799,22 @@ fn run_tx(
             sink.flush();
             return;
         }
-        let dry = count == 0 || read_tun_batch(&mut sink, &mut pipeline, io, &mut buffer);
+        let woke_staged = ready[..count]
+            .iter()
+            .any(|slot| slot.u64 as RawFd == wake_fd);
+        let tun_ready = tun_fd >= 0
+            && ready[..count]
+                .iter()
+                .any(|slot| slot.u64 as RawFd == tun_fd);
+        if woke_staged {
+            drain_eventfd(wake_fd);
+            drain_staged_peers(&mut sink, &mut pipeline, io);
+        }
+        let dry = if tun_ready {
+            read_tun_batch(&mut sink, &mut pipeline, io, &mut buffer)
+        } else {
+            true
+        };
         // The read is over, and with it the batch it was filling.
         pipeline.close_batch();
         if dry {
@@ -824,9 +957,12 @@ fn run_rx_writer(mut sink: WorkerSink, mut writer: RxWriter, tun: Option<Arc<Tun
     sink
 }
 
-/// The running data threads and the eventfd that tells them to stop.
+/// The running data threads and the eventfds that control them.
 pub(super) struct DataThreads {
     stop_fd: RawFd,
+    /// Eventfd polled by `awg-tun` to drain staged queues on control-thread
+    /// wakeups (`-1` when no `awg-tun` thread was spawned).
+    tx_wake_fd: RawFd,
     handles: Vec<JoinHandle<()>>,
     /// The crypto threads the data threads share.
     pool: Option<Arc<Pool>>,
@@ -835,7 +971,7 @@ pub(super) struct DataThreads {
 
 impl DataThreads {
     /// Tells every thread to stop, waits until each has, and releases the
-    /// stop descriptor.
+    /// control descriptors.
     fn stop(mut self, logger: Logger) {
         self.stop_inner(Some(logger));
     }
@@ -845,16 +981,7 @@ impl DataThreads {
             return;
         }
         self.shared.set_stopping(true);
-        let one: u64 = 1;
-        // SAFETY: `stop_fd` is the eventfd created for these threads and stays
-        // open until after the joins below; `one` is a valid 8-byte buffer.
-        unsafe {
-            libc::write(
-                self.stop_fd,
-                &one as *const u64 as *const libc::c_void,
-                std::mem::size_of::<u64>(),
-            );
-        }
+        write_eventfd(self.stop_fd);
         for handle in self.handles.drain(..) {
             if handle.join().is_err() {
                 if let Some(logger) = logger {
@@ -868,6 +995,8 @@ impl DataThreads {
         }
         close_raw(self.stop_fd);
         self.stop_fd = -1;
+        close_raw(self.tx_wake_fd);
+        self.tx_wake_fd = -1;
         self.shared.set_stopping(false);
     }
 }
@@ -925,6 +1054,7 @@ impl Device {
     fn spawn_data_threads(&self) -> io::Result<DataThreads> {
         let mut threads = DataThreads {
             stop_fd: eventfd_create()?,
+            tx_wake_fd: -1,
             handles: Vec::new(),
             pool: None,
             shared: Arc::clone(&self.data),
@@ -938,6 +1068,29 @@ impl Device {
         }
     }
 
+    /// Wakes `awg-tun` to drain `peer_key`'s staged queue through its single
+    /// ordered `Pipeline`, avoiding concurrent `Inline` vs `Pipeline` TX races.
+    /// Returns `true` when `awg-tun` owns staged draining, or `false` when the
+    /// caller should drain inline.
+    pub(super) fn wake_tx_for_staged(&mut self, peer_key: &PublicKey) -> bool {
+        let Some(tx_wake_fd) = self
+            .threads
+            .as_ref()
+            .map(|threads| threads.tx_wake_fd)
+            .filter(|&fd| fd >= 0)
+        else {
+            return false;
+        };
+        let Some(peer) = self.peers.get(peer_key).cloned() else {
+            return true;
+        };
+        self.publish_snapshot();
+        if self.data.queue_staged_drain(peer) {
+            write_eventfd(tx_wake_fd);
+        }
+        true
+    }
+
     /// A thread reading the TUN; for the sockets, a thread reading them and one
     /// writing what they bring to the TUN; whichever exist, all doing their
     /// crypto on one pool of `workers` threads.
@@ -946,13 +1099,18 @@ impl Device {
         let pool = Arc::new(Pool::with_logger(self.workers, self.logger)?);
         threads.pool = Some(Arc::clone(&pool));
         if let Some(tun) = self.tun.clone() {
+            let tx_wake_fd = eventfd_create()?;
+            threads.tx_wake_fd = tx_wake_fd;
+            if self.data.has_staged_drains() {
+                write_eventfd(tx_wake_fd);
+            }
             let pool = Arc::clone(&pool);
-            let poller = Poller::new(&[tun.fd(), stop_fd])?;
+            let poller = Poller::new(&[tun.fd(), stop_fd, tx_wake_fd])?;
             let sink = self.worker_sink()?;
             let bind = self.bind.clone();
             let handle = std::thread::Builder::new()
                 .name("awg-tun".to_string())
-                .spawn(move || run_tx(sink, poller, pool, tun, bind, stop_fd))?;
+                .spawn(move || run_tx(sink, poller, pool, Some(tun), bind, stop_fd, tx_wake_fd))?;
             threads.handles.push(handle);
         }
         if let Some(bind) = self.bind.clone() {
@@ -2769,5 +2927,156 @@ mod tests {
             assert_eq!(&plain, exp_pkt, "payload mismatch at datagram {idx}");
         }
         assert!(recv_one(Duration::from_millis(50)).is_none());
+    }
+
+    #[test]
+    fn handshake_needed_events_coalesce_per_peer_across_flushes() {
+        let mut device = Device::new(None, None, Logger::new());
+        let peer_a = key(0x31);
+        let peer_b = key(0x32);
+        device.new_peer(peer_a).unwrap();
+        device.new_peer(peer_b).unwrap();
+        device.workers = 2;
+        device.up().unwrap();
+        device.publish_snapshot();
+
+        let (tx, rx) = event_channel();
+        let mut queue = EventQueue::new(rx);
+        let mut sink = WorkerSink::new(Arc::clone(&device.data), tx, Waker::none(), Logger::new());
+
+        // Sustained bursts across many flushes must queue at most 1 event per peer.
+        for _ in 0..200 {
+            sink.handshake_needed(&peer_a);
+            sink.handshake_needed(&peer_b);
+            sink.flush();
+        }
+        let events = drained(&mut queue);
+        assert_eq!(
+            events.len(),
+            2,
+            "at most one queued HandshakeNeeded per peer"
+        );
+        assert!(matches!(&events[0], DataEvent::HandshakeNeeded { peer } if *peer == peer_a));
+        assert!(matches!(&events[1], DataEvent::HandshakeNeeded { peer } if *peer == peer_b));
+
+        // While unhandled, further emissions remain coalesced.
+        sink.handshake_needed(&peer_a);
+        assert!(!sink.flush(), "already queued for peer_a");
+
+        // Handling peer_a on the control thread releases only peer_a's slot.
+        device.apply_data_event(DataEvent::HandshakeNeeded { peer: peer_a });
+        sink.handshake_needed(&peer_a);
+        sink.handshake_needed(&peer_b);
+        assert!(sink.flush());
+        let events = drained(&mut queue);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(&events[0], DataEvent::HandshakeNeeded { peer } if *peer == peer_a));
+
+        // Even while Down, apply_data_event must clear the coalesced slot.
+        device.down().unwrap();
+        device.apply_data_event(DataEvent::HandshakeNeeded { peer: peer_a });
+        device.apply_data_event(DataEvent::HandshakeNeeded { peer: peer_b });
+
+        // Dropping WorkerSink before flush releases any claimed slot.
+        sink.handshake_needed(&peer_a);
+        drop(sink);
+
+        // Disconnected channel on flush also releases the claimed slot.
+        let (tx2, rx2) = event_channel();
+        drop(rx2);
+        let mut disconnected_sink =
+            WorkerSink::new(Arc::clone(&device.data), tx2, Waker::none(), Logger::new());
+        disconnected_sink.handshake_needed(&peer_a);
+        assert!(!disconnected_sink.flush());
+
+        // Slot is free again for a fresh sink.
+        let (tx3, rx3) = event_channel();
+        let mut queue3 = EventQueue::new(rx3);
+        let mut sink3 =
+            WorkerSink::new(Arc::clone(&device.data), tx3, Waker::none(), Logger::new());
+        sink3.handshake_needed(&peer_a);
+        assert!(sink3.flush());
+        assert_eq!(drained(&mut queue3).len(), 1);
+    }
+
+    #[test]
+    fn worker_mode_wakes_tx_thread_to_drain_staged_packets_in_order() {
+        let (mut a, mut b, _, b_public) = handshaken_pair(41, 42);
+        a.workers = 2;
+        a.publish_snapshot();
+
+        // Spawn a real `run_tx` worker thread with its own stop_fd + tx_wake_fd
+        // (without needing /dev/net/tun) and attach it to `a.threads`.
+        let stop_fd = eventfd_create().unwrap();
+        let tx_wake_fd = eventfd_create().unwrap();
+        let pool = Arc::new(Pool::new(2).unwrap());
+        let poller = Poller::new(&[stop_fd, tx_wake_fd]).unwrap();
+        let sink = WorkerSink::new(
+            Arc::clone(&a.data),
+            a.event_sender(),
+            Waker::none(),
+            Logger::new(),
+        );
+        let bind = a.bind.clone();
+        let pool_t = Arc::clone(&pool);
+        let handle = std::thread::Builder::new()
+            .name("awg-tun-test".to_string())
+            .spawn(move || run_tx(sink, poller, pool_t, None, bind, stop_fd, tx_wake_fd))
+            .unwrap();
+        a.threads = Some(DataThreads {
+            stop_fd,
+            tx_wake_fd,
+            handles: vec![handle],
+            pool: Some(pool),
+            shared: Arc::clone(&a.data),
+        });
+
+        let written = b.tun_writes.len();
+        let lengths: Vec<usize> = (0..24).map(|i| 80 + i * 4).collect();
+        let peer_b = a.peer_handle(&b_public).unwrap();
+        for chunk in lengths.chunks(6) {
+            peer_b.stage_packets(
+                chunk
+                    .iter()
+                    .map(|&len| data_packet([10, 0, 0, 1], [10, 0, 0, 2], len))
+                    .collect(),
+            );
+        }
+
+        // Control thread delegates staged draining to `awg-tun` via wake_fd
+        // rather than racing an Inline send.
+        a.send_staged_packets(&b_public);
+        // Repeated wakeups while already queued coalesce cleanly.
+        a.send_staged_packets(&b_public);
+
+        assert!(
+            wait_until(|| {
+                b.recv_from_bind(IpFamily::V4);
+                b.tun_writes.len() >= written + lengths.len()
+            }),
+            "awg-tun did not drain staged packets on wakeup"
+        );
+        let got: Vec<usize> = b.tun_writes[written..]
+            .iter()
+            .map(|packet| packet.len())
+            .collect();
+        assert_eq!(
+            got, lengths,
+            "staged packets drained via awg-tun must arrive strictly in order"
+        );
+
+        // Keepalive staged from the control thread also leaves via `awg-tun`.
+        let rx_before = b.lookup_peer(&a.device_public_key()).unwrap().rx_bytes();
+        a.send_keepalive(&b_public);
+        assert!(
+            wait_until(|| {
+                b.recv_from_bind(IpFamily::V4);
+                b.lookup_peer(&a.device_public_key()).unwrap().rx_bytes() > rx_before
+            }),
+            "keepalive staged by control thread did not drain via awg-tun"
+        );
+
+        a.stop_data_threads();
+        assert!(a.threads.is_none());
     }
 }

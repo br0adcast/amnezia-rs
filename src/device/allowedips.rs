@@ -97,6 +97,7 @@ struct Node<T> {
 
 impl<T> Node<T> {
     fn new(peer: Option<T>, parent: Parent, ip: &[u8], cidr: u8) -> Self {
+        debug_assert!(usize::from(cidr) <= ip.len() * 8);
         let mut bits = [0u8; 16];
         bits[..ip.len()].copy_from_slice(ip);
         let mut node = Node {
@@ -201,9 +202,13 @@ impl<T: Clone + Eq + Hash> AllowedIPs<T> {
     }
 
     /// Inserts `prefix` for `peer`, replacing any peer previously associated
-    /// with the exact same prefix.
+    /// with the exact same prefix. Out-of-range prefix lengths (`> 32` for
+    /// IPv4, `> 128` for IPv6) are ignored defensively.
     pub fn insert(&mut self, prefix: IpPrefix, peer: T) {
         let (is_v6, ip, len, cidr) = prefix_parts(prefix);
+        if usize::from(cidr) > len * 8 {
+            return;
+        }
         let root = if is_v6 { Root::V6 } else { Root::V4 };
         self.insert_in(root, &ip[..len], cidr, peer);
         self.generation = self.generation.wrapping_add(1);
@@ -224,8 +229,13 @@ impl<T: Clone + Eq + Hash> AllowedIPs<T> {
     }
 
     /// Removes `prefix` only if it exists and is currently owned by `peer`.
+    /// Out-of-range prefix lengths (`> 32` for IPv4, `> 128` for IPv6) are
+    /// ignored defensively.
     pub fn remove(&mut self, prefix: IpPrefix, peer: &T) {
         let (is_v6, ip, len, cidr) = prefix_parts(prefix);
+        if usize::from(cidr) > len * 8 {
+            return;
+        }
         let root = if is_v6 { Root::V6 } else { Root::V4 };
         let (node, exact) = self.node_placement(self.root(root), &ip[..len], cidr);
         if !exact {
@@ -1049,5 +1059,41 @@ mod tests {
             t.remove_by_peer(&peer);
         }
         assert!(t.is_empty(), "failed to empty trie by peer");
+    }
+
+    #[test]
+    fn out_of_range_cidr_is_ignored_without_corrupting_trie() {
+        let mut t: AllowedIPs<u32> = AllowedIPs::new();
+        for cidr in [33u8, 40, 255] {
+            t.insert(v4(192, 0, 2, 1, cidr), 1);
+            assert!(t.is_empty(), "v4 /{cidr} must not insert");
+            assert_eq!(t.generation(), 0);
+            t.remove(v4(192, 0, 2, 1, cidr), &1);
+            assert_eq!(t.generation(), 0);
+        }
+        for cidr in [129u8, 200, 255] {
+            t.insert(v6(0x2001_0db8, 0, 0, 1, cidr), 2);
+            assert!(t.is_empty(), "v6 /{cidr} must not insert");
+            assert_eq!(t.generation(), 0);
+            t.remove(v6(0x2001_0db8, 0, 0, 1, cidr), &2);
+            assert_eq!(t.generation(), 0);
+        }
+
+        // Existing valid host routes must remain intact when out-of-range CIDRs
+        // for the same addresses are inserted or removed.
+        t.insert(v4(192, 0, 2, 1, 32), 1);
+        t.insert(v6(0x2001_0db8, 0, 0, 1, 128), 2);
+        let gen = t.generation();
+
+        t.insert(v4(192, 0, 2, 1, 33), 99);
+        t.insert(v4(192, 0, 2, 1, 255), 99);
+        t.remove(v4(192, 0, 2, 1, 33), &1);
+        t.insert(v6(0x2001_0db8, 0, 0, 1, 129), 99);
+        t.insert(v6(0x2001_0db8, 0, 0, 1, 255), 99);
+        t.remove(v6(0x2001_0db8, 0, 0, 1, 129), &2);
+
+        assert_eq!(t.generation(), gen);
+        assert_eq!(lookup4(&t, 192, 0, 2, 1), Some(1));
+        assert_eq!(lookup6(&t, 0x2001_0db8, 0, 0, 1), Some(2));
     }
 }

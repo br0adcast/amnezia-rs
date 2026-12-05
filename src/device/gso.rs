@@ -172,7 +172,14 @@ impl Coalescer {
                     || parsed.payload_len == 0
                     || parsed.payload_len > run.gso_size
                     || self.buf.len() + parsed.payload_len > MAX_SUPER_PACKET
-                    || !same_headers(&self.buf, packet, run.key.v6, run.iph_len, run.tcph_len)
+                    || !same_headers(
+                        &self.buf,
+                        packet,
+                        run.key.v6,
+                        run.iph_len,
+                        run.tcph_len,
+                        run.segments,
+                    )
                 {
                     return Push::Flush;
                 }
@@ -335,15 +342,34 @@ fn parse(packet: &[u8]) -> Option<Parsed> {
 /// Whether `packet` repeats, field for field, what the kernel copies from the
 /// run's first segment (`first`) into every piece when it splits the run: the
 /// IP fields other than length, ID and checksum, and the TCP acknowledgement,
-/// window and options. Linux's own receive offload (`inet_gro_receive`,
-/// `ipv6_gro_receive`, `tcp_gro_receive`) asks the same before it merges.
-fn same_headers(first: &[u8], packet: &[u8], v6: bool, iph_len: usize, tcph_len: usize) -> bool {
+/// window and options. For IPv4 packets with DF=0 (non-atomic under RFC 6864),
+/// the IP ID must advance by 1 per segment so splitting restores the original IDs.
+/// Linux's own receive offload (`inet_gro_receive`, `ipv6_gro_receive`,
+/// `tcp_gro_receive`) asks the same before it merges.
+fn same_headers(
+    first: &[u8],
+    packet: &[u8],
+    v6: bool,
+    iph_len: usize,
+    tcph_len: usize,
+    segments: usize,
+) -> bool {
     let ip_same = if v6 {
         // Version, traffic class and flow label, then the hop limit.
         first[..4] == packet[..4] && first[7] == packet[7]
     } else {
-        // TOS, TTL and the don't-fragment bit.
-        first[1] == packet[1] && first[8] == packet[8] && (first[6] & 0x40) == (packet[6] & 0x40)
+        // TOS, TTL and the don't-fragment/reserved bits (MF and offset are 0).
+        let base_match = first[1] == packet[1] && first[8] == packet[8] && first[6] == packet[6];
+        // Under RFC 6864, IP ID is only meaningful when DF == 0. Require
+        // sequential IDs for DF == 0 so GSO splitting preserves them.
+        let id_ok = if first[6] & 0x40 == 0 {
+            let first_id = u16::from_be_bytes([first[4], first[5]]);
+            let pkt_id = u16::from_be_bytes([packet[4], packet[5]]);
+            pkt_id == first_id.wrapping_add(segments as u16)
+        } else {
+            true
+        };
+        base_match && id_ok
     };
     let tcp = iph_len;
     ip_same
@@ -557,8 +583,23 @@ fn split_target(
     // same reason). Taken at its word it would give every segment the first
     // segment's bytes under a valid checksum.
     let ip_header_min = if v6 { 40 } else { 20 };
-    if gso_size == 0 || csum_start < ip_header_min || packet.len() < csum_start + 20 {
+    if gso_size == 0
+        || csum_start < ip_header_min
+        || csum_start
+            .checked_add(20)
+            .is_none_or(|min_len| packet.len() < min_len)
+    {
         return Err(SplitError::Malformed);
+    }
+    if v6 {
+        if packet[0] >> 4 != 6 {
+            return Err(SplitError::Malformed);
+        }
+    } else {
+        let ihl = usize::from(packet[0] & 0x0f) * 4;
+        if packet[0] >> 4 != 4 || ihl != csum_start {
+            return Err(SplitError::Malformed);
+        }
     }
     let tcp_header_len = usize::from(packet[csum_start + 12] >> 4) * 4;
     if !(20..=60).contains(&tcp_header_len) || packet.len() < csum_start + tcp_header_len {
@@ -604,8 +645,6 @@ fn split_target(
         u16::from_be_bytes([packet[4], packet[5]])
     };
     let base_flags = packet[tcp_at + 13];
-    // FIN, PSH, and CWR belong to the final/first piece, not every middle piece.
-    let mid_flags = base_flags & !(TCP_FIN | TCP_PSH | TCP_CWR);
 
     for (index, chunk) in payload.chunks(gso_size).enumerate() {
         let last = (index + 1) * gso_size >= payload.len();
@@ -629,7 +668,16 @@ fn split_target(
 
         let seq = base_seq.wrapping_add((index * gso_size) as u32);
         buf[tcp_at + 4..tcp_at + 8].copy_from_slice(&seq.to_be_bytes());
-        buf[tcp_at + 13] = if last { base_flags } else { mid_flags };
+        // Per RFC 3168 §6.1.2 / Linux `tcp_gso_segment`: CWR belongs only on
+        // segment 0, while FIN and PSH belong only on the last segment.
+        let mut seg_flags = base_flags;
+        if index > 0 {
+            seg_flags &= !TCP_CWR;
+        }
+        if !last {
+            seg_flags &= !(TCP_FIN | TCP_PSH);
+        }
+        buf[tcp_at + 13] = seg_flags;
         // Every segment carries a complete checksum: whatever the kernel left
         // in the field describes the whole run, not this piece.
         zero_and_finish_checksum(&mut buf, csum_start, csum_offset, v6)
@@ -709,6 +757,7 @@ mod tests {
         let mut p = vec![0u8; total];
         p[0] = 0x45;
         p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        p[6] = 0x40; // DF
         p[8] = 64;
         p[9] = TCP_PROTO;
         p[12..16].copy_from_slice(&SRC);
@@ -1251,6 +1300,7 @@ mod tests {
         let mut p = vec![0u8; total];
         p[0] = 0x45;
         p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        p[6] = 0x40; // DF
         p[8] = 64;
         p[9] = TCP_PROTO;
         p[12..16].copy_from_slice(&SRC);
@@ -1333,7 +1383,7 @@ mod tests {
         let edits: [PacketEdit; 3] = [
             ("ttl", |p| p[8] = 63),
             ("tos", |p| p[1] = 0x10),
-            ("df", |p| p[6] |= 0x40),
+            ("df", |p| p[6] ^= 0x40),
         ];
         for (what, edit) in edits {
             let mut c = Coalescer::new();
@@ -1500,30 +1550,167 @@ mod tests {
     }
 
     #[test]
-    fn split_clears_cwr_on_non_final_segments() {
-        let seg1 = v4(100, 10, TCP_ACK | TCP_CWR | TCP_PSH | TCP_FIN, 1);
-        let mut super_pkt = seg1.clone();
-        super_pkt.extend_from_slice(&[0x42u8; 10]); // 20 bytes total payload, gso_size = 10
-        let len_bytes = (super_pkt.len() as u16).to_be_bytes();
-        super_pkt[2..4].copy_from_slice(&len_bytes);
+    fn split_keeps_cwr_on_first_segment_and_fin_psh_on_last() {
+        let make_super = |segments: usize| {
+            let mut pkt = v4(100, 10, TCP_ACK | TCP_CWR | TCP_PSH | TCP_FIN, 1);
+            for s in 1..segments {
+                pkt.extend_from_slice(&[0x40u8 + s as u8; 10]);
+            }
+            let len_bytes = (pkt.len() as u16).to_be_bytes();
+            pkt[2..4].copy_from_slice(&len_bytes);
+            let pseudo = expected_pseudo_v4((pkt.len() - 20) as u16);
+            pkt[36..38].copy_from_slice(&pseudo.to_be_bytes());
+            let mut hdr = [0u8; VNET_HDR_LEN];
+            hdr[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+            hdr[1] = VIRTIO_NET_HDR_GSO_TCPV4;
+            hdr[4..6].copy_from_slice(&10u16.to_le_bytes());
+            hdr[6..8].copy_from_slice(&20u16.to_le_bytes());
+            hdr[8..10].copy_from_slice(&16u16.to_le_bytes());
+            (hdr, pkt)
+        };
+
+        // 1-segment case: keeps CWR, PSH, and FIN on the lone segment.
+        let (hdr1, pkt1) = make_super(1);
+        let parts1 = collect(&hdr1, &pkt1);
+        assert_eq!(parts1.len(), 1);
+        assert_eq!(parts1[0][20 + 13], TCP_ACK | TCP_CWR | TCP_PSH | TCP_FIN);
+        assert!(tcp_checksum_is_valid(&parts1[0]));
+
+        // 2-segment case: CWR only on segment 0; PSH|FIN only on segment 1.
+        let (hdr2, pkt2) = make_super(2);
+        let parts2 = collect(&hdr2, &pkt2);
+        assert_eq!(parts2.len(), 2);
+        assert_eq!(
+            parts2[0][20 + 13],
+            TCP_ACK | TCP_CWR,
+            "segment 0 must keep CWR and clear FIN|PSH"
+        );
+        assert_eq!(
+            parts2[1][20 + 13],
+            TCP_ACK | TCP_PSH | TCP_FIN,
+            "segment 1 must clear CWR and keep FIN|PSH"
+        );
+        assert!(parts2.iter().all(|p| tcp_checksum_is_valid(p)));
+
+        // 3-segment case: CWR only on 0, neither on middle, FIN|PSH only on last.
+        let (hdr3, pkt3) = make_super(3);
+        let parts3 = collect(&hdr3, &pkt3);
+        assert_eq!(parts3.len(), 3);
+        assert_eq!(parts3[0][20 + 13], TCP_ACK | TCP_CWR);
+        assert_eq!(parts3[1][20 + 13], TCP_ACK);
+        assert_eq!(parts3[2][20 + 13], TCP_ACK | TCP_PSH | TCP_FIN);
+        assert!(parts3.iter().all(|p| tcp_checksum_is_valid(p)));
+    }
+
+    #[test]
+    fn split_validates_ip_version_and_ipv4_ihl_against_csum_start() {
         let mut hdr = [0u8; VNET_HDR_LEN];
         hdr[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
         hdr[1] = VIRTIO_NET_HDR_GSO_TCPV4;
-        hdr[4..6].copy_from_slice(&10u16.to_le_bytes());
+        hdr[4..6].copy_from_slice(&50u16.to_le_bytes());
         hdr[6..8].copy_from_slice(&20u16.to_le_bytes());
         hdr[8..10].copy_from_slice(&16u16.to_le_bytes());
 
-        let mut flags = Vec::new();
-        split(&hdr, &super_pkt, &mut Vec::new(), |piece| {
-            flags.push(piece[20 + 13]);
-        })
-        .unwrap();
-        assert_eq!(flags.len(), 2);
+        // Wrong IP version for TCPV4 (IPv6 packet marked as TCPV4).
+        let pkt_v6 = v6(100, 100);
         assert_eq!(
-            flags[0], TCP_ACK,
-            "mid segment must clear FIN, PSH, and CWR"
+            split(&hdr, &pkt_v6, &mut Vec::new(), |_| {}),
+            Err(SplitError::Malformed)
         );
-        assert_eq!(flags[1], TCP_ACK | TCP_CWR | TCP_PSH | TCP_FIN);
+
+        // Wrong IP version for TCPV6 (IPv4 packet marked as TCPV6).
+        let mut hdr_v6 = hdr;
+        hdr_v6[1] = VIRTIO_NET_HDR_GSO_TCPV6;
+        hdr_v6[6..8].copy_from_slice(&40u16.to_le_bytes());
+        let pkt_v4 = v4(100, 100, TCP_ACK, 1);
+        assert_eq!(
+            split(&hdr_v6, &pkt_v4, &mut Vec::new(), |_| {}),
+            Err(SplitError::Malformed)
+        );
+
+        // IPv4 ihl (20) != csum_start (24).
+        let mut hdr_bad_csum = hdr;
+        hdr_bad_csum[6..8].copy_from_slice(&24u16.to_le_bytes());
+        assert_eq!(
+            split(&hdr_bad_csum, &pkt_v4, &mut Vec::new(), |_| {}),
+            Err(SplitError::Malformed)
+        );
+
+        // IPv4 ihl (24) != csum_start (20).
+        let mut pkt_bad_ihl = pkt_v4.clone();
+        pkt_bad_ihl[0] = 0x46;
+        assert_eq!(
+            split(&hdr, &pkt_bad_ihl, &mut Vec::new(), |_| {}),
+            Err(SplitError::Malformed)
+        );
+
+        // Valid IPv4 with 4-byte IP option (ihl == 24 == csum_start) splits cleanly.
+        let base = v4(100, 100, TCP_ACK, 1);
+        let mut pkt_opts = Vec::with_capacity(base.len() + 4);
+        pkt_opts.extend_from_slice(&base[..20]);
+        pkt_opts.extend_from_slice(&[1, 1, 1, 0]);
+        pkt_opts.extend_from_slice(&base[20..]);
+        pkt_opts[0] = 0x46;
+        let total = pkt_opts.len() as u16;
+        pkt_opts[2..4].copy_from_slice(&total.to_be_bytes());
+        seal(&mut pkt_opts);
+        let mut hdr_opts = hdr;
+        hdr_opts[6..8].copy_from_slice(&24u16.to_le_bytes());
+        let parts = collect(&hdr_opts, &pkt_opts);
+        assert_eq!(parts.len(), 2);
+        for part in &parts {
+            assert_eq!(part[0], 0x46);
+            assert_eq!(fold(ones_complement(&part[..24], 0)), 0xffff);
+            assert!(tcp_checksum_is_valid(part));
+        }
+    }
+
+    #[test]
+    fn ipv4_df_zero_requires_sequential_ip_id_to_coalesce() {
+        let make_df0 = |seq: u32, id: u16| {
+            let mut p = v4(seq, 1400, TCP_ACK, 1234);
+            p[4..6].copy_from_slice(&id.to_be_bytes());
+            p[6] = 0x00; // DF = 0
+            seal(&mut p);
+            p
+        };
+
+        // Sequential IDs including u16 wraparound coalesce and round-trip.
+        let mut c = Coalescer::new();
+        absorb(&mut c, &make_df0(1000, 0xffff));
+        absorb(&mut c, &make_df0(2400, 0x0000));
+        absorb(&mut c, &make_df0(3800, 0x0001));
+        assert_eq!(c.segments(), 3);
+        let (hdr, super_pkt) = c.finish().unwrap();
+        let parts = collect(hdr, super_pkt);
+        let ids: Vec<u16> = parts
+            .iter()
+            .map(|p| u16::from_be_bytes([p[4], p[5]]))
+            .collect();
+        assert_eq!(ids, [0xffff, 0x0000, 0x0001]);
+
+        // Duplicate or skipped IP IDs with DF = 0 must flush instead of coalescing.
+        for bad_id in [10u16, 12, 9] {
+            let mut c = Coalescer::new();
+            absorb(&mut c, &make_df0(1000, 10));
+            assert_eq!(
+                c.push(&make_df0(2400, bad_id)),
+                Push::Flush,
+                "DF=0 non-sequential ID {bad_id}"
+            );
+        }
+
+        // DF = 1 (atomic datagram) still coalesces with arbitrary/constant IP IDs.
+        let mut c = Coalescer::new();
+        let mut a = v4(1000, 1400, TCP_ACK, 1234);
+        a[4..6].copy_from_slice(&100u16.to_be_bytes());
+        seal(&mut a);
+        let mut b = v4(2400, 1400, TCP_ACK, 1234);
+        b[4..6].copy_from_slice(&100u16.to_be_bytes());
+        seal(&mut b);
+        absorb(&mut c, &a);
+        absorb(&mut c, &b);
+        assert_eq!(c.segments(), 2);
     }
 
     #[test]

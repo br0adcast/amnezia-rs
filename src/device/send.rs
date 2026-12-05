@@ -495,6 +495,7 @@ fn encrypt_and_send<S: Sink>(
         &datagrams,
         &[],
         &[(now, data_sent)],
+        false,
     );
     complete
 }
@@ -503,6 +504,12 @@ fn encrypt_and_send<S: Sink>(
 /// follows, whichever thread sealed them: `datagrams` are theirs in order, in
 /// groups that `group_starts` begins (see [`send_buffers`]), and `containers`
 /// says when each was handed over and whether it carried data.
+///
+/// `wait_on_wouldblock` is `true` only on the dedicated `awg-tun` TX thread
+/// (`Pipeline`); control-thread `Inline` sends pass `false` so underlay
+/// congestion never stalls UAPI, timers, signals, or other peers in
+/// `poll(POLLOUT)`.
+#[allow(clippy::too_many_arguments)]
 fn finish_send<S: Sink>(
     sink: &mut S,
     io: TxIo<'_>,
@@ -511,6 +518,7 @@ fn finish_send<S: Sink>(
     datagrams: &[Vec<u8>],
     group_starts: &[usize],
     containers: &[(Instant, bool)],
+    wait_on_wouldblock: bool,
 ) {
     let Some(endpoint) = peer.endpoint() else {
         return;
@@ -528,6 +536,7 @@ fn finish_send<S: Sink>(
         group_starts,
         &endpoint,
         io.logger,
+        wait_on_wouldblock,
     ) {
         Ok(whole) => whole,
         Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
@@ -566,6 +575,7 @@ fn finish_send<S: Sink>(
 /// verbose line through `logger` (Go has no such line), naming whichever
 /// [`ClearSrcReason`] the mark actually carried; nothing is formatted unless
 /// it is verbose, and nothing runs at all on a send that drops no source.
+#[allow(clippy::too_many_arguments)]
 fn send_buffers(
     bind: Option<&UdpBind>,
     closed: bool,
@@ -574,6 +584,7 @@ fn send_buffers(
     group_starts: &[usize],
     endpoint: &Endpoint,
     logger: Logger,
+    wait_on_wouldblock: bool,
 ) -> io::Result<bool> {
     if closed || buffers.is_empty() {
         return Ok(false);
@@ -591,7 +602,11 @@ fn send_buffers(
         }
     }
     let source = endpoint.src();
-    let result = bind.send_grouped(buffers, group_starts, &mut endpoint);
+    let result = if wait_on_wouldblock {
+        bind.send_grouped(buffers, group_starts, &mut endpoint)
+    } else {
+        bind.send_grouped_nonblocking(buffers, group_starts, &mut endpoint)
+    };
     if let (Some(peer), Some(refused)) = (peer, source.filter(|_| endpoint.src().is_none())) {
         if peer.drop_refused_src(refused) {
             log_cleared_sticky_source(logger, peer, refused, "the kernel would not send from it");
@@ -911,6 +926,10 @@ const TX_BATCH_PACKETS: usize = 128;
 /// Most emptied buffers a sending thread keeps for reuse: enough for every
 /// container in flight, plaintexts and datagrams both.
 const TX_FREE_BUFFERS: usize = 2 * TX_IN_FLIGHT * CONTAINER_PACKETS;
+/// Maximum capacity retained by a recycled buffer in [`Pipeline::free`]: one
+/// max-size datagram plus small overhead so an anomalous jumbo allocation is
+/// dropped instead of pinning memory indefinitely.
+const MAX_RECYCLED_BUFFER_CAPACITY: usize = MAX_MESSAGE_SIZE + 4096;
 
 /// A container's buffers on their way through the pool: the plaintexts and the
 /// spare buffers going in, the sealed datagrams coming out.
@@ -938,8 +957,37 @@ struct SealJob {
     owner: Thread,
 }
 
+/// Wrapper for a submitted [`SealJob`] that guarantees [`SealJob::finish`]
+/// runs even if the pool worker unwinds on panic or drops the task unrun, so
+/// [`Pipeline::wait_for_job`] can never park forever.
+struct SealTask(Arc<SealJob>);
+
+impl Drop for SealTask {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
 impl SealJob {
+    fn finish(&self) {
+        // Sequentially consistent, as the sender's wait path is (`wanted`
+        // stored, then `done` loaded): at least one of the two sees the
+        // other's store, so the sender never sleeps on a finished job.
+        if !self.done.swap(true, Ordering::SeqCst) && self.wanted.load(Ordering::SeqCst) {
+            self.owner.unpark();
+        }
+    }
+
     fn seal(&self) {
+        struct FinishOnDrop<'a>(&'a SealJob);
+        impl Drop for FinishOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.finish();
+            }
+        }
+        // Declared before `work` so `work` is unlocked before `finish()`
+        // publishes `done` and unparks the waiter, including on unwind.
+        let _finish = FinishOnDrop(self);
         let mut work = self.work.lock().unwrap_or_else(PoisonError::into_inner);
         let SealWork {
             packets,
@@ -956,13 +1004,6 @@ impl SealJob {
             datagrams,
         );
         drop(work);
-        // Sequentially consistent, as the sender's wait path is (`wanted`
-        // stored, then `done` loaded): at least one of the two sees the
-        // other's store, so the sender never sleeps on a finished job.
-        self.done.store(true, Ordering::SeqCst);
-        if self.wanted.load(Ordering::SeqCst) {
-            self.owner.unpark();
-        }
     }
 
     /// How many datagrams sealing produced; meaningful once the job is done.
@@ -1162,6 +1203,7 @@ impl Pipeline {
             &outbox,
             &self.group_starts,
             &self.leaving,
+            true,
         );
         self.group_starts.clear();
         self.leaving.clear();
@@ -1267,8 +1309,8 @@ impl Transmit for Pipeline {
             wanted: AtomicBool::new(false),
             owner: std::thread::current(),
         });
-        let task = Arc::clone(&job);
-        self.pool.submit(Box::new(move || task.seal()));
+        let task = SealTask(Arc::clone(&job));
+        self.pool.submit(Box::new(move || task.0.seal()));
         if self.batch_packets >= TX_BATCH_PACKETS && !self.in_super_packet {
             self.close_batch();
         }
@@ -1309,7 +1351,7 @@ impl Transmit for Pipeline {
     }
 
     fn recycle(&mut self, mut buffer: Vec<u8>) {
-        if self.free.len() < TX_FREE_BUFFERS {
+        if self.free.len() < TX_FREE_BUFFERS && buffer.capacity() <= MAX_RECYCLED_BUFFER_CAPACITY {
             buffer.clear();
             self.free.push(buffer);
         }
@@ -1583,8 +1625,14 @@ impl Device {
         }
     }
 
-    /// `SendStagedPackets` (`send.go:431`), with the encryption worker inlined.
+    /// `SendStagedPackets` (`send.go:431`): when the dedicated `awg-tun` TX
+    /// thread is active, wake it to drain `peer.staged` through its single
+    /// ordered `Pipeline` (avoiding nonce/wire reordering races against
+    /// `awg-tun`); otherwise flush inline on the control thread.
     pub fn send_staged_packets(&mut self, peer_key: &PublicKey) {
+        if self.wake_tx_for_staged(peer_key) {
+            return;
+        }
         let snapshot = self.snapshot();
         // The per-packet path holds its own handles, so the device stays free
         // to act as its control plane (`Sink`) while it runs.
@@ -1702,6 +1750,7 @@ impl Device {
             &[],
             endpoint,
             self.logger,
+            false,
         )
     }
 
@@ -2061,7 +2110,8 @@ mod tests {
             &[vec![1u8; 64]],
             &[],
             &endpoint,
-            Logger::new()
+            Logger::new(),
+            false
         )
         .unwrap());
         assert_eq!(
@@ -2087,7 +2137,8 @@ mod tests {
             &[vec![1u8; 64]],
             &[],
             &endpoint,
-            Logger::new()
+            Logger::new(),
+            false
         )
         .unwrap());
         assert_eq!(
@@ -2113,7 +2164,8 @@ mod tests {
             &[vec![1u8; 64]],
             &[],
             &endpoint,
-            Logger::new()
+            Logger::new(),
+            false
         )
         .unwrap());
         assert_eq!(
@@ -2147,7 +2199,8 @@ mod tests {
                 &[vec![1u8; 64]],
                 &[],
                 &endpoint,
-                Logger::verbose()
+                Logger::verbose(),
+                false
             )
             .unwrap());
         });
@@ -2170,6 +2223,7 @@ mod tests {
                 &[],
                 &endpoint,
                 Logger::new(),
+                false,
             )
             .unwrap();
         });
@@ -2196,7 +2250,8 @@ mod tests {
                 &[vec![1u8; 64]],
                 &[],
                 &endpoint,
-                Logger::verbose()
+                Logger::verbose(),
+                false
             )
             .unwrap());
         });
@@ -2218,6 +2273,7 @@ mod tests {
                 &[],
                 &endpoint,
                 Logger::new(),
+                false,
             )
             .unwrap();
         });
@@ -2253,7 +2309,8 @@ mod tests {
                         &[vec![1u8; 64]],
                         &[],
                         &endpoint,
-                        Logger::verbose()
+                        Logger::verbose(),
+                        false
                     )
                     .unwrap(),
                     "{reason:?}"
@@ -2427,7 +2484,8 @@ mod tests {
             &[],
             &[],
             &endpoint,
-            Logger::new()
+            Logger::new(),
+            false
         )
         .unwrap());
     }
@@ -2822,5 +2880,73 @@ mod tests {
                 "handshake index {index} fell into H1-H3"
             );
         }
+    }
+
+    #[test]
+    fn pipeline_recycle_drops_oversized_buffers_and_keeps_normal_ones() {
+        let pool = Arc::new(Pool::new(1).unwrap());
+        let mut pipeline = Pipeline::new(pool);
+
+        let normal = Vec::with_capacity(2048);
+        pipeline.recycle(normal);
+        assert_eq!(pipeline.free.len(), 1);
+        assert_eq!(pipeline.take_buffer().capacity(), 2048);
+
+        let boundary = Vec::with_capacity(MAX_RECYCLED_BUFFER_CAPACITY);
+        pipeline.recycle(boundary);
+        assert_eq!(pipeline.free.len(), 1);
+        pipeline.take_buffer();
+
+        let oversized = Vec::with_capacity(MAX_RECYCLED_BUFFER_CAPACITY + 1);
+        pipeline.recycle(oversized);
+        assert!(
+            pipeline.free.is_empty(),
+            "oversized buffer must be dropped instead of retained in free list"
+        );
+    }
+
+    #[test]
+    fn pipeline_wait_for_job_does_not_deadlock_when_worker_panics() {
+        use std::sync::Barrier;
+
+        let pool = Arc::new(Pool::new(1).unwrap());
+        let job = Arc::new(SealJob {
+            params: Arc::new(AwgParams::default()),
+            plan: SealPlan {
+                keypair: None,
+                first_nonce: 0,
+                granted: 0,
+                windows: Vec::new(),
+                max_wire: MAX_UDP_PAYLOAD_V4,
+            },
+            mtu: 0,
+            work: Mutex::new(SealWork::default()),
+            done: AtomicBool::new(false),
+            wanted: AtomicBool::new(false),
+            owner: std::thread::current(),
+        });
+
+        let started = Arc::new(Barrier::new(2));
+        let started_t = Arc::clone(&started);
+        let task = SealTask(Arc::clone(&job));
+        pool.submit(Box::new(move || {
+            let _guard = task;
+            // Ensure the pool worker owns this task before the waiter enters
+            // `wait_for_job` (otherwise `pool.run_one()` would run it inline).
+            started_t.wait();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            panic!("simulated crypto worker panic");
+        }));
+        started.wait();
+
+        // Must unpark and return promptly when the panicking worker unwinds
+        // and drops `SealTask`, instead of parking forever.
+        let start = Instant::now();
+        Pipeline::wait_for_job(&pool, &job);
+        assert!(job.done.load(Ordering::Acquire));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "wait_for_job stalled after worker panic"
+        );
     }
 }

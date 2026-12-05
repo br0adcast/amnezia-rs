@@ -850,8 +850,10 @@ impl LinkWatch {
 
 impl Drop for LinkWatch {
     fn drop(&mut self) {
-        // SAFETY: the socket belongs to this watch and is closed only here.
-        unsafe { libc::close(self.fd) };
+        if self.fd >= 0 {
+            // SAFETY: the socket belongs to this watch and is closed only here.
+            unsafe { libc::close(self.fd) };
+        }
     }
 }
 
@@ -1246,6 +1248,24 @@ mod tests {
         }
         assert!(set_cloexec(-1).is_err());
         assert!(Tun::from_fd(-1, 0).is_err());
+    }
+
+    #[test]
+    fn dropping_broken_link_watch_does_not_close_negative_fd() {
+        let watch = LinkWatch::broken();
+        assert!(watch.fd() < 0);
+        // Clear thread-local errno via a guaranteed-succeeding syscall (`getpid`
+        // does not reset errno, so write 0 directly via `__errno_location`).
+        // SAFETY: `__errno_location` returns a valid pointer to thread-local errno.
+        unsafe {
+            *libc::__errno_location() = 0;
+        }
+        drop(watch);
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(0),
+            "dropping a negative-fd LinkWatch must not invoke close(-1) / EBADF"
+        );
     }
 }
 

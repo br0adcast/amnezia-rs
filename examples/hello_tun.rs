@@ -50,10 +50,9 @@ mod linux {
             if bytes.len() >= IFNAMSIZ {
                 return Err(format!("interface name {name:?} too long"));
             }
-            let mut ifr = Ifreq {
-                ifr_name: [0; IFNAMSIZ],
-                ifr_ifru: IfrIfru { flags: 0 },
-            };
+            // SAFETY: `Ifreq` is a plain C POD struct where all-zero bytes are
+            // valid; zeroing the entire struct initializes all 24 union bytes.
+            let mut ifr: Ifreq = unsafe { std::mem::zeroed() };
             for (slot, byte) in ifr.ifr_name.iter_mut().zip(bytes) {
                 *slot = *byte as libc::c_char;
             }
@@ -61,9 +60,11 @@ mod linux {
         }
 
         fn name(&self) -> String {
-            // SAFETY: ifr_name is NUL-terminated for any kernel-set name.
-            let cstr = unsafe { CStr::from_ptr(self.ifr_name.as_ptr()) };
-            cstr.to_string_lossy().into_owned()
+            let bytes: [u8; IFNAMSIZ] = self.ifr_name.map(|c| c as u8);
+            match CStr::from_bytes_until_nul(&bytes) {
+                Ok(cstr) => cstr.to_string_lossy().into_owned(),
+                Err(_) => String::from_utf8_lossy(&bytes).into_owned(),
+            }
         }
     }
 
