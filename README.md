@@ -21,11 +21,11 @@ It is published as open source under the [MIT License](LICENSE) with no warranty
 - **Multi-threaded Linux dataplane:** Separates TUN reads (`awg-tun`), UDP socket reads (`awg-udp`), TUN writes (`awg-tun-write`), and crypto workers (`awg-crypto-N`), with `sendmmsg`/`recvmmsg` batching, `IFF_VNET_HDR` + UDP GSO/GRO + userspace TCP coalescing, and Linux sticky sockets (`IP_PKTINFO`/`IPV6_PKTINFO`).
 - **Under-load handshake rate limiter:** Enforces a per-source token bucket (IPv4 `/32` or IPv6 `/64` prefix, `20 pkt/s`, burst `5`, `1s` idle eviction, bounded at `8,192` entries) under handshake load after MAC2 verification (`disable_cookies` bypasses it when configured).
 - **Pure-Rust crate policy & stitched assembly:** [`deny.toml`](deny.toml) bans native C/C++ build helpers (`cc`, `cmake`, `pkg-config`, `bindgen`, `cxx`, etc.), and CI runs [`tools/release/check-pure-rust.py`](tools/release/check-pure-rust.py) across all three Linux musl targets to reject any `*-sys` crate, native `links` attribute, or unaudited `build.rs`. ChaCha20-Poly1305 uses pregenerated BoringSSL stitched assembly (`x86_64` SSE4.1/AVX2 and `aarch64` NEON via `core::arch::global_asm!`) with a pure-Rust portable fallback.
-- **Small static footprint:** Compiles to a stripped static-pie musl binary (~`1.3 MiB` on `x86_64`) and RouterOS-compatible OCI image tarballs for `amd64`, `arm64`, and `armv7`.
+- **Small static footprint:** Compiles to a stripped static-PIE musl binary on `x86_64` (`ET_DYN`, no `PT_INTERP`, enforced in CI; ~`1.6 MiB`) and static musl binaries on `arm64` and `armv7` (`ET_EXEC`, no `PT_INTERP`), packaged into RouterOS-compatible OCI image tarballs for `amd64`, `arm64`, and `armv7`.
 
 ## Performance
 
-Measured on a virtualized Linux host across isolated `unshare` network namespaces (`veth` MTU `1700`, tunnel MTU `1420`, median of 3 `iperf3` runs via [`tests/perf/bench.sh`](tests/perf/bench.sh)) against pinned upstream `amneziawg-go` (`08fe3d33`):
+Measured on `v0.1.0` (`9b55885`, Rust `1.100.1`, static-PIE `x86_64` musl) on a virtualized Linux host across isolated `unshare` network namespaces (`veth` MTU `1700`, tunnel MTU `1420`, median of 3 `iperf3` runs via [`tests/perf/bench.sh`](tests/perf/bench.sh)) against pinned upstream `amneziawg-go` (`08fe3d33`):
 
 | Setup (`client <-> server`) | Profile | Throughput (A->B / B->A) | Combined Daemon CPU%/Gbit | UDP 1 Gbit/s Loss & CPU |
 |---|---|---:|---:|---:|
@@ -38,7 +38,9 @@ Measured on a virtualized Linux host across isolated `unshare` network namespace
 
 - **~37% higher TCP 4-stream throughput** at **~34% lower CPU per Gbit/s**, and **~2.3x lower CPU on 1 Gbit/s UDP** with `0.000%` loss compared to `amneziawg-go` in the same full-AWG test harness.
 - Mixed pairs (`amnezia-rs <-> amneziawg-go`) reach `11.0–12.5 Gbit/s` TCP across both initiator and responder roles.
-- Static-pie musl `x86_64` release binary size: **~`1.3 MiB`** (`1,341,240` bytes).
+- **`Combined Daemon CPU%/Gbit` formula:** `combined_cpu_pct / (throughput_mbit / 1000)`, where `combined_cpu_pct` is `server_cpu% + client_cpu%` summed across all threads of both daemons (`100%` = 1 CPU core).
+- **Reproduce:** `WG_MTU=1420 AWG_PERF_TCP_STREAMS=4 AWG_PERF_DURATION=5 AWG_PERF_RUNS=3 AWG_PERF_UDP_BW=1G bash tests/perf/bench.sh` (set `AWG_PERF_TCP_STREAMS=1` for the 1-stream rows).
+- Stripped musl release binary sizes (measured on `main` with Rust `1.100.1`, including the built-in `amnezia-rs container` runtime; all under the 5 MiB CI cap): `x86_64` static-PIE (`ET_DYN`, no `PT_INTERP`): **~`1.6 MiB`** (`1,677,112` bytes); `arm64` static (`ET_EXEC`, no `PT_INTERP`): **~`1.3 MiB`** (`1,400,400` bytes); `armv7` static (`ET_EXEC`, no `PT_INTERP`): **~`1.4 MiB`** (`1,430,276` bytes).
 
 See [`docs/testing-and-benchmarking.md`](docs/testing-and-benchmarking.md) for microbenchmark (`cargo bench --bench dataplane`) and `tests/perf/bench.sh` instructions.
 
@@ -114,7 +116,8 @@ Multi-architecture container tarballs (`amd64`, `arm64`, `armv7`) and registry t
 
 ```text
 amnezia-rs [-f/--foreground] INTERFACE-NAME [--config FILE]
-amnezia-rs convert <INPUT|-> [--out FILE] [--address-out FILE] [--no-mtu]
+amnezia-rs convert <INPUT|-> [--out FILE] [--address-out FILE] [--no-mtu] [--no-dns]
+amnezia-rs container [IFACE]
 amnezia-rs --version
 amnezia-rs --help
 ```
@@ -128,14 +131,46 @@ amnezia-rs --help
 | `WG_WORKERS` | `min(cpus, 2)` | Crypto pool threads (`1..=64`). `1` runs the dataplane inline on the control thread. |
 | `WG_UDP_OFFLOAD` | `1` | `1` enables kernel UDP GSO/GRO offloads when supported; `0` disables them. |
 
-Container-specific variables (`AWG_MODE`, `AWG_KEY`, `AWG_NAT`, `AWG_BLOCK_UNROUTED_FAMILY`, `AWG_IFACE`, `AWG_ADDR`) are documented in [`docs/docker.md`](docs/docker.md).
+#### Internal / supervisor daemon variables
+
+| Variable | Description |
+|---|---|
+| `WG_TUN_FD` | Pre-opened TUN file descriptor inherited across daemonization or supervisor exec. |
+| `WG_UAPI_FD` | Pre-bound listening UNIX socket descriptor inherited across daemonization. |
+| `WG_UAPI_FILE_ID` | `(st_dev, st_ino)` identity paired with `WG_UAPI_FD` so the daemonized child verifies ownership before unlinking on exit. |
+| `WG_CONFIG_FD` | File descriptor (e.g. anonymous `memfd` fd `3` from `amnezia-rs container` or fd `5` across `daemonize()`) carrying the startup `--config` body without disk writes. |
+| `WG_PROCESS_FOREGROUND` | Set to `1` by `daemonize()` to mark the re-exec'd child process as already detached. |
+
+Container-specific variables (`AWG_MODE`, `AWG_KEY`, `AWG_NAT`, `AWG_BLOCK_UNROUTED_FAMILY`, `AWG_IFACE`, `AWG_ADDR`, and internal/test overrides) are documented in [`docs/docker.md`](docs/docker.md).
 
 ### `convert` inputs & `--config` format
 
-- **Accepted inputs:** AmneziaWG client or server `.conf` files (`[Interface]` with optional `ListenPort`, `Address`, `MTU`, AWG keys, plus `0..N` `[Peer]` blocks with optional `Endpoint`), Amnezia JSON exports, and `vpn://` keys (`qCompress` + base64url). Auto-detected without flags; `-` reads `stdin`.
+- **Accepted inputs:** AmneziaWG client or server `.conf` files (`[Interface]` with optional `ListenPort`, `Address`, `MTU`, `FwMark`, AWG keys, plus `0..N` `[Peer]` blocks with optional `Endpoint`), Amnezia JSON exports, and `vpn://` keys (`qCompress` + base64url). Auto-detected without flags; `-` reads `stdin`.
 - **Unsupported inputs:** Amnezia subscription keys (Amnezia Premium / Free) contain account tokens rather than tunnel settings and are rejected cleanly.
-- **Output format:** Optional first line `mtu=N` (omitted by `--no-mtu`) followed by a validated WireGuard/AmneziaWG UAPI `set` body (no `set=1` header). Hostnames in `Endpoint` are resolved to numeric `ip:port` at convert time because the UAPI parser accepts numeric socket addresses only. Output files are written with mode `0600`.
-- **Runtime UAPI control:** The daemon serves the standard UAPI UNIX socket at `/var/run/amneziawg/<iface>.sock` for live inspection and reconfiguration via `awg`/`wg` (`get=1`, `set=1`). Deleting the socket file triggers graceful shutdown.
+- **Output format:** Optional first line `mtu=N` (omitted by `--no-mtu`) followed by a validated WireGuard/AmneziaWG UAPI `set` body (no `set=1` header). Hostnames in `Endpoint` are resolved to numeric `ip:port` at convert time because the UAPI parser accepts numeric socket addresses only; `--no-dns` refuses hostname endpoints that require DNS resolution. Output files are written with mode `0600`.
+- **`.conf` key handling:**
+  - Recognized `[Interface]` keys: `PrivateKey`, `Address`, `ListenPort`, `FwMark`, `MTU`, plus AWG keys `Jc`, `Jmin`, `Jmax`, `S1`–`S4`, `H1`–`H4`, `I1`–`I5`, `HeaderProtectionKey`, `ContentPaddingAddition`, `RandomTrailers`, `RekeyAfterTime`, `RekeyTimeout`, `RejectAfterTime`, `KeepaliveTimeout`, `MaxHandshakeAttempts`, `DisableCookies`.
+  - Recognized `[Peer]` keys: `PublicKey`, `PresharedKey`, `AllowedIPs`, `Endpoint`, `PersistentKeepalive`.
+  - Documented `wg-quick`-only `[Interface]` keys (`DNS`, `Table`, `PreUp`, `PostUp`, `PreDown`, `PostDown`, `SaveConfig`) emit a warning on stderr and are ignored (never executed).
+  - Unknown keys, unknown sections, and duplicate `[Interface]` sections fail closed without echoing secret values.
+- **Runtime UAPI control:** The daemon serves the standard UAPI UNIX socket at `/var/run/amneziawg/<iface>.sock` (socket mode `0700`; parent directory `/var/run/amneziawg` validated/created at mode `0755`, owned by the process UID and non-group/world-writable) for live inspection and reconfiguration via `awg`/`wg` (`get=1`, `set=1`). Deleting the socket file triggers graceful shutdown.
+
+### Enforced AWG parameter constraints & runtime limits
+
+The following AWG parameter constraints are enforced on UAPI `set`, `--config`, `convert`, and `amnezia-rs container` (intentional stricter-than-`amneziawg-go` security/safety bounds are marked):
+
+- `H1`–`H4` ranges must not overlap.
+- When `header_protection_key` is non-zero, every `S1`–`S4` must be `>= 12` (`HEADER_CIPHER_NONCE_SIZE`).
+- `jmin <= jmax` always; `jc <= 128` (`MAX_JUNK_COUNT`); when `jc > 0`, `jmax <= 65,507` (`MAX_JUNK_SIZE`) *(stricter than `amneziawg-go`)*.
+- `S1`–`S4` are bounded so every packet fits the `65,507`-byte IPv4 UDP payload limit (`s1 <= 65359`, `s2 <= 65415`, `s3 <= 65443`, `s4 <= 65475`) *(stricter than `amneziawg-go`)*.
+- Exact wire-size collisions across `S1 + 148`, `S2 + 92`, and `S3 + 64` are rejected so initiation, response, and cookie-reply classification is always unambiguous *(stricter than `amneziawg-go`)*.
+- Enabled timing/attempt ranges (`rekey_after_time`, `rekey_timeout`, `reject_after_time`, `keepalive_timeout`, `max_handshake_attempts`) require `lo >= 1` (`0`/`0-0` disables the override; `0-N` with `N > 0` is rejected) *(stricter than `amneziawg-go`)*.
+- `I1`–`I5` `ObfChain` limits: spec length `<= 131,072` bytes, `<= 256` tags, expanded payload `<= 65,507` bytes.
+
+**Runtime & parser limits:**
+- `convert` input, JSON exports, and unpacked `vpn://` payloads are capped at `1 MiB` (`1,048,576` bytes), with JSON nesting depth capped at `64`.
+- UAPI listener (`/var/run/amneziawg/<iface>.sock`): `4,096` max concurrent clients, `64 MiB` max request size, `128 MiB` total queued bytes across clients, `30s` idle timeout; CRLF line endings are accepted while bare mid-line CR is rejected.
+- Device caps: `65,536` max peers, `8,192` rate-limiter buckets, `1..=64` crypto workers, `68..=65535` TUN MTU, and bounded dataplane buffer pools.
 
 ## Documentation
 

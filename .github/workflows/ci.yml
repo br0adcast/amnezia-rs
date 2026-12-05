@@ -182,12 +182,21 @@ jobs:
             case "$phdrs" in
               *INTERP*) echo "ERROR: $bin has PT_INTERP (not static)" >&2; exit 1 ;;
             esac
+            elf_kind="static ELF"
+            if [ "$arch" = "amd64" ]; then
+              ehdr="$(readelf -h "$bin")"
+              if ! printf '%s\n' "$ehdr" | grep -Eq 'Type:.*DYN'; then
+                echo "ERROR: $bin is not a static-PIE ELF (expected ET_DYN)" >&2
+                exit 1
+              fi
+              elf_kind="static-pie ELF"
+            fi
             size="$(stat -c%s "$bin")"
             if [ "$size" -ge 5242880 ]; then
               echo "ERROR: $bin is $size bytes (>= 5 MiB)" >&2
               exit 1
             fi
-            echo "ok: $bin static ELF, $size bytes"
+            echo "ok: $bin $elf_kind, $size bytes"
           done
 
   docker-source-build:
@@ -233,12 +242,17 @@ jobs:
           case "$phdrs" in
             *INTERP*) echo "ERROR: source-built binary has PT_INTERP (not static)" >&2; exit 1 ;;
           esac
+          ehdr="$(readelf -h "$tmp/amnezia-rs")"
+          if ! printf '%s\n' "$ehdr" | grep -Eq 'Type:.*DYN'; then
+            echo "ERROR: source-built binary is not a static-PIE ELF (expected ET_DYN)" >&2
+            exit 1
+          fi
           size="$(stat -c%s "$tmp/amnezia-rs")"
           if [ "$size" -ge 5242880 ]; then
             echo "ERROR: source-built binary is $size bytes (>= 5 MiB)" >&2
             exit 1
           fi
-          echo "ok: source-built binary static ELF, $size bytes"
+          echo "ok: source-built binary static-pie ELF, $size bytes"
           docker save amnezia-rs:ci-source > "$tmp/amnezia-rs-ci-source.tar"
           python3 tools/release/check-archive.py "$tmp/amnezia-rs-ci-source.tar" amd64 --binary "$tmp/amnezia-rs"
           bash tools/release/smoke-archive.sh "$tmp/amnezia-rs-ci-source.tar" amd64

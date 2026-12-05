@@ -4,6 +4,22 @@ All notable changes to `amnezia-rs` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Built-in Rust container runtime (`amnezia-rs container [IFACE]`):** Replaced the ~2,400-line shell/AWK entrypoint with a compiled Rust container runtime (`src/container/`) behind a 16-line [`docker/entrypoint.sh`](docker/entrypoint.sh) compatibility wrapper (`#73`, `#96`–`#99` / PRs `#100`–`#103`): single-parse `EffectiveConfig` analysis via `ConfigFile::parse` + staging `Device`, overflow-safe `u128` CIDR cover coalescing, handshake-collision-aware MTU engine, zero-disk `memfd` (`WG_CONFIG_FD=3`) config handoff with `0600`/`O_NOFOLLOW` temp fallback in `AWG_RUNTIME_DIR`, `/var/run/amneziawg/<iface>.sock` UAPI readiness probe, `ready:` milestone log, async-signal-safe `SIGTERM`/`SIGINT` forwarding, ownership-tracked `AppliedState` teardown, and tagged server egress `MASQUERADE` (`amnezia-rs:server-nat:<iface>`) pruning with `xt_comment` fallback.
+- **Release supply-chain hardening (`#86` / PR `#104`):** Added SLSA build provenance attestations (`actions/attest-build-provenance@v4.2.2`) for release binaries, tarballs, `SHA256SUMS`, and GHCR multi-arch manifests; multi-arch RouterOS archive smoke testing (`tools/release/smoke-archive.sh`); raw multi-arch manifest list validation (`tools/release/check-manifest.py`); Rust toolchain parity checking (`tools/release/check-toolchain.py`); `Dockerfile` `.cargo/config.toml` copy in `builder`; and an atomic 4-job draft-to-publish release workflow.
+
+### Security
+- **Availability under load & dataplane hardening (`#81`–`#85` / PRs `#90`, `#92`–`#95`):** Added transient RX error recovery, bounded shutdown and route-sweep waits, lazy peer DH computation, dataplane backpressure and bounded recycled buffer pools, `RecvBatch` overflow fix, `65,507`-byte IPv4 UDP payload caps on `S1`–`S4` and handshake wire-size collision rejection (`S1+148`/`S2+92`/`S3+64`), non-zero lower bounds (`lo >= 1`) on enabled timing/keepalive/attempt ranges, bounded cookie reply amplification, `0755` UAPI parent directory ownership/mode validation with `0700` socket permissions, `amnezia-rs convert --no-dns`, stderr warnings on ignored `wg-quick` `.conf` keys, and ARM64 NEON QEMU CI tests alongside stricter archive, pure-Rust, and supply-chain checks.
+
+### Fixed
+- **UAPI framing alignment (`#82` / PR `#94`):** Aligned UAPI EOF and CRLF framing across the daemon and container analyzer (supporting CRLF line endings while rejecting bare mid-line CR).
+- **Test-suite and harness reliability (`#87` / PR `#91`):** Hardened route-blocked assertions, added IPv6 dataplane tests, and fixed E2E and performance test harnesses.
+
+### Changed
+- **Documentation and static-PIE CI verification (`#88`):** Updated `README.md`, `CHANGELOG.md`, `SECURITY.md`, and `docs/` with current AWG parameter constraints, `.conf` key handling, runtime/parser bounds, environment variable tables, container/release flows, and benchmark provenance, and enforced `amd64` static-PIE (`ET_DYN`) verification in CI and release workflows.
+
 ## [0.1.2] - 2026-12-05
 
 ### Security

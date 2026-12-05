@@ -53,7 +53,7 @@ AWG_ARCH=arm64 bash docker/build-image.sh          # or armv7 / amd64
 python3 tools/release/check-archive.py docker/amnezia-rs-image.tar arm64
 ```
 
-`docker/build-image.sh` writes `docker/amnezia-rs-image.tar` (a `docker save` archive with BuildKit provenance/SBOM attestations disabled so RouterOS accepts it) and `docker/amnezia-rs-image.meta` (size and SHA-256). Upload `docker/amnezia-rs-image.tar` to RouterOS Files (WinBox, WebFig, or SFTP) and reference it with `file=amnezia-rs-image.tar`. See [`docs/docker.md`](docker.md#prebuilt-musl-binary--routeros-tar-dockerbuild-imagesh) for all build options.
+`docker/build-image.sh` writes `docker/amnezia-rs-image.tar` (a `docker save` archive with BuildKit provenance/SBOM attestations disabled so RouterOS accepts it) and `docker/amnezia-rs-image.meta` (size and SHA-256). Official GitHub Release assets and GHCR multi-arch manifests also include SLSA build provenance attestations verifiable with `gh attestation verify`, while the RouterOS `.tar` archives themselves keep `--provenance=false --sbom=false` so RouterOS `/container add file=` accepts them. Upload `docker/amnezia-rs-image.tar` to RouterOS Files (WinBox, WebFig, or SFTP) and reference it with `file=amnezia-rs-image.tar`. See [`docs/docker.md`](docker.md#prebuilt-musl-binary--routeros-tar-dockerbuild-imagesh) for all build options.
 
 ---
 
@@ -80,6 +80,8 @@ In RouterOS's default firewall, `action=masquerade out-interface-list=WAN` and t
 
 You need an AmneziaWG tunnel configuration for a self-hosted server: a `.conf` file, an Amnezia JSON export, a `vpn://` key, or a raw UAPI file. *(Amnezia subscription keys — Amnezia Premium / Amnezia Free — carry no tunnel settings and are rejected.)*
 
+`docker/entrypoint.sh` delegates directly to the built-in `amnezia-rs container` runtime (`src/container/`), which validates `.conf` files and hands the UAPI configuration to the daemon in memory via `memfd` (`WG_CONFIG_FD=3`, falling back to `/dev/shm/amnezia-rs` only if `memfd_create` is unavailable). Documented `wg-quick`-only `[Interface]` keys (`DNS`, `Table`, `PreUp`, `PostUp`, `PreDown`, `PostDown`, `SaveConfig`) emit a warning and are ignored, while unknown keys fail closed; see [`README.md`](../README.md#convert-inputs----config-format) for `.conf` key rules and enforced AWG parameter constraints.
+
 **Recommended — read-only `/config` mount (keeps keys out of `/export`):**
 
 ```routeros
@@ -97,7 +99,7 @@ Upload **one** profile file into `usb1/awg-config` (via WinBox, WebFig, or SFTP)
 /container/envs/add list=amnezia-client-env key=AWG_KEY value="vpn://..."
 ```
 
-`AWG_KEY` is convenient for quick tests (`entrypoint.sh` unsets `AWG_KEY` immediately after conversion and removes temporary converted files in `/dev/shm/amnezia-rs` once the daemon starts), but RouterOS still stores container environment variables in plain text in `/export` and `/container/print`. Prefer the `/config` mount for persistent deployments.
+`AWG_KEY` is convenient for quick tests (`amnezia-rs container` removes `AWG_KEY` from the daemon environment after in-memory conversion and uses `memfd` handoff with `/dev/shm/amnezia-rs` fallback only if `memfd` is unavailable), but RouterOS still stores container environment variables in plain text in `/export` and `/container/print`. Prefer the `/config` mount for persistent deployments.
 
 ### A2. Create and start the client container
 
@@ -123,19 +125,19 @@ Verify startup in the RouterOS log:
 /log/print where topics~"container"
 ```
 
-Expect `[entrypoint] profile: from /config/...`, `[entrypoint] mtu: 1280 ...`, and `[entrypoint] setup complete; waiting on daemon ...`. With the default `LOG_LEVEL=info`, `amnezia-rs` runs at daemon level `error` (errors only, no routine handshake messages); to see handshake confirmation logs (`DEBUG: ... Sending handshake ...` / `Received handshake ...`), set `LOG_LEVEL=verbose` (or `debug`) in a container `envlists=`.
+Expect `[entrypoint] profile: from /config/...`, `[entrypoint] mtu: 1280 ...`, `[entrypoint] ready: awg0 up and policy installed (pid=...)`, and `[entrypoint] setup complete; waiting on daemon pid=...`. With the default `LOG_LEVEL=info`, `amnezia-rs` runs at daemon level `error` (errors only, no routine handshake messages); to see handshake confirmation logs (`DEBUG: ... Sending handshake ...` / `Received handshake ...`), set `LOG_LEVEL=verbose` (or `debug`) in a container `envlists=`.
 
-*(Note on single-family full-tunnel profiles: when a client profile routes `0.0.0.0/0` without `::/0`—or vice versa—`entrypoint.sh` blocks the unrouted address family with an `unreachable` default route by default via `AWG_BLOCK_UNROUTED_FAMILY=on` so container traffic cannot leak over the underlay. Set `AWG_BLOCK_UNROUTED_FAMILY=off` only if you intentionally want the unrouted family to use the underlay; IPv6 blocking is skipped automatically if kernel IPv6 is disabled.)*
+*(Note on single-family full-tunnel profiles: when a client profile routes `0.0.0.0/0` without `::/0`—or vice versa—`amnezia-rs container` blocks the unrouted address family with an `unreachable` default route by default via `AWG_BLOCK_UNROUTED_FAMILY=on` so container traffic cannot leak over the underlay. Set `AWG_BLOCK_UNROUTED_FAMILY=off` only if you intentionally want the unrouted family to use the underlay; IPv6 blocking is skipped automatically if kernel IPv6 is disabled.)*
 
 ### A3. MTU, path-MTU arithmetic, and TCP MSS clamping
 
-- **Automatic MTU (up to `1280`, lower when needed):** `docker/entrypoint.sh` runs `amnezia-rs convert --no-mtu` so desktop exports carrying `MTU = 1376` do not override the automatic calculation unless you explicitly set `WG_MTU` (or provide a raw UAPI file starting with `mtu=`). The entrypoint computes `fit = underlay - outer - 32 - s4 - max_content_padding_addition` (also tightening `fit` if `S1+148`, `S2+92`, or `S3+64` collision-avoidance padding would push a boundary packet past `underlay - outer`):
+- **Automatic MTU (up to `1280`, lower when needed):** `amnezia-rs container` strips any profile `MTU` (just like `amnezia-rs convert --no-mtu`) so desktop exports carrying `MTU = 1376` do not override the automatic calculation unless you explicitly set `WG_MTU` (or provide a raw UAPI file starting with `mtu=`). The container runtime computes `fit = underlay - outer - 32 - s4 - max_content_padding_addition` (also tightening `fit` if `S1+148`, `S2+92`, or `S3+64` collision-avoidance padding would push a boundary packet past `underlay - outer`):
   - When `fit >= 1280`, it selects **`1280`** (the Amnezia mobile/macOS default).
   - When `fit < 1280` on an **IPv4-only** tunnel, it automatically lowers the MTU to `fit` (floored at `576`, with a warning if clamped to the floor).
   - When `fit < 1280` on a tunnel carrying **IPv6**, it keeps `1280` (the IPv6 minimum) and logs a warning that full-size datagrams may fragment.
 - **Why `1280` matters on routers:** Every AmneziaWG packet adds `28` B (IPv4+UDP) or `48` B (IPv6+UDP) + `16` B transport header + `16` B Poly1305 tag + `s4` prefix + up to max `content_padding_addition` on top of the inner MTU. A `1376`-byte inner MTU with `s4=12` and `100`-byte padding reaches `1548` bytes on the wire and fragments over 1500/1476/1492 PPPoE/LTE paths, causing severe single-stream TCP stalls while QUIC continues working.
 - **Verifying path MTU:** From the server toward the router's public IP, test `ping -M do -s 1472 <router-ip>` (1500 bytes total) and lower `-s` until replies succeed without fragmentation. Ensure `WG_MTU + 32 + s4 + max_padding + outer_ip_udp <= path_MTU`. Under tunnel load, `FragOKs` in the container's `/proc/net/snmp` should remain constant.
-- **TCP MSS clamping:** At startup, `entrypoint.sh` clamps TCP MSS in both directions on `awg0` (outbound `--clamp-mss-to-pmtu` / fallback `--set-mss`, and inbound `--set-mss <mtu - 40>` for IPv4 / `<mtu - 60>` for IPv6). RouterOS does **not** need extra `/ip/firewall/mangle` `change-mss` rules for this tunnel. If you change `WG_MTU` in the container environment, stop and start the container so MSS clamping recalculates.
+- **TCP MSS clamping:** At startup, `amnezia-rs container` clamps TCP MSS in both directions on `awg0` (outbound `--clamp-mss-to-pmtu` / fallback `--set-mss`, and inbound `--set-mss <mtu - 40>` for IPv4 / `<mtu - 60>` for IPv6). RouterOS does **not** need extra `/ip/firewall/mangle` `change-mss` rules for this tunnel. If you change `WG_MTU` in the container environment, stop and start the container so MSS clamping recalculates.
 
 ### A4. Route traffic into the tunnel (basic examples)
 
@@ -191,7 +193,7 @@ RouterOS can also host an AmneziaWG server inside the `amnezia-rs` container usi
 
 ### B1. Prepare the server `.conf`
 
-Create a multi-peer server `.conf` containing `[Interface]` (`PrivateKey`, `ListenPort`, `Address`, and your AmneziaWG obfuscation settings) plus one `[Peer]` section per client (omitting `Endpoint`):
+Create a multi-peer server `.conf` containing `[Interface]` (`PrivateKey`, `ListenPort`, `Address`, and your AmneziaWG obfuscation settings) plus one `[Peer]` section per client (omitting `Endpoint`). As in client mode, documented `wg-quick`-only keys (`DNS`, `Table`, `PreUp`, `PostUp`, `PreDown`, `PostDown`, `SaveConfig`) are warned and ignored while unknown keys and invalid AWG parameters fail closed (see [`README.md`](../README.md#convert-inputs----config-format)):
 
 ```ini
 [Interface]
@@ -280,19 +282,19 @@ Verify your `/ip/firewall/filter` `forward` chain permits DST-NATted traffic to 
 
 ### B5. Server LAN/WAN routing & `AWG_NAT` modes
 
-- **`AWG_NAT=auto` (default, zero extra RouterOS routes):** The container enables outbound `MASQUERADE` on `eth0` (`172.17.0.2`), warning and continuing if NAT tables are unavailable. Traffic from VPN clients (`10.8.0.2`, `10.8.0.3`) appears to RouterOS and LAN hosts as coming from `172.17.0.2`, so replies naturally return to the container and enter the tunnel without additional static routes. Set `AWG_NAT=on` to fail closed (abort startup) if NAT cannot be configured.
+- **`AWG_NAT=auto` (default, zero extra RouterOS routes):** The container enables outbound `MASQUERADE` on `eth0` (`172.17.0.2`), warning and continuing if NAT tables are unavailable. Traffic from VPN clients (`10.8.0.2`, `10.8.0.3`) appears to RouterOS and LAN hosts as coming from `172.17.0.2`, so replies naturally return to the container and enter the tunnel without additional static routes. When `xt_comment` is available, server `MASQUERADE` rules are tagged with `amnezia-rs:server-nat:<iface>` so stale rules are pruned and cleaned up on container shutdown without removing unrelated operator NAT rules (with automatic untagged fallback if `xt_comment` is absent). Set `AWG_NAT=on` to fail closed (abort startup) if NAT cannot be configured.
 - **`AWG_NAT=off` (routed tunnel subnet, preserves real client tunnel IPs):** The container skips `MASQUERADE`, preserving `10.8.0.0/24` source addresses on LAN/WAN. Add a return route on RouterOS and ensure your firewall forwards `10.8.0.0/24`:
   ```routeros
   /ip/route/add dst-address=10.8.0.0/24 gateway=172.17.0.2
   ```
   (Note that RouterOS's WAN masquerade will still NAT `10.8.0.0/24` going out the internet.)
 
-In all modes, `entrypoint.sh` installs each peer's non-default `allowed_ip` out `awg0` and ignores any `0.0.0.0/0`, `::/0`, or default-covering split prefixes (such as `0.0.0.0/1` + `128.0.0.0/1` or `::/1` + `8000::/1`) with a `WARN` log so the container never hijacks its own default gateway.
+In all modes, `amnezia-rs container` installs each peer's non-default `allowed_ip` from the startup profile out `awg0` and ignores any `0.0.0.0/0`, `::/0`, or default-covering split prefixes (such as `0.0.0.0/1` + `128.0.0.0/1` or `::/1` + `8000::/1`) with a `WARN` log so the container never hijacks its own default gateway.
 
 ### B6. Client onboarding & server checks
 
 1. Give each client a matching AmneziaWG `.conf` (same `Jc`/`Jmin`/`Jmax`, `S1`–`S4`, `H1`–`H4`, `I1`–`I5`, `HeaderProtectionKey` if set, server's `PublicKey`, `Endpoint = <router-public-ip>:51820`, unique tunnel `Address`, and `AllowedIPs = 0.0.0.0/0` or LAN subnets).
-2. Add the client's `PublicKey` and `/32` `AllowedIPs` (plus optional `PresharedKey`) to `server.conf` and restart `amnezia-server` (or add the peer live via UAPI).
+2. Add the client's `PublicKey` and `/32` `AllowedIPs` (plus optional `PresharedKey`) to `server.conf` and restart `amnezia-server` (or add the peer live via UAPI; note that container kernel routes are configured at startup only, so peers added live via UAPI do not automatically add container kernel routes).
 3. Verify logs and NAT counters:
    ```routeros
    /log/print where topics~"container"
@@ -369,7 +371,7 @@ If the container stops or `veth-awg` goes down, matching traffic is dropped clea
 | `FATAL: /config holds N files (...)` | Keep only **one** profile file inside the mounted directory. |
 | `... Amnezia subscription keys carry no tunnel settings ...` | Amnezia Premium/Free subscription URLs are not self-hosted tunnel configs; export an AmneziaWG `.conf`, JSON, or `vpn://` tunnel key instead. |
 | `... failed to resolve endpoint ...` | Client `.conf` uses a DNS hostname and RouterOS/container DNS was not reachable at boot; check `/ip/dns` or wait for `restart-interval=30s`. |
-| `mtu: N from the profile ignored; set WG_MTU to override` | Informational: `entrypoint.sh` strips profile `MTU` (`--no-mtu`) and computes the MTU automatically (up to `1280`, or lower down to `576` on IPv4-only tunnels when overhead requires it) unless `WG_MTU` is explicitly set. |
+| `mtu: N from the profile ignored; set WG_MTU to override` | Informational: `amnezia-rs container` strips profile `MTU` (equivalent to `--no-mtu`) and computes the MTU automatically (up to `1280`, or lower down to `576` on IPv4-only tunnels when overhead requires it) unless `WG_MTU` is explicitly set. |
 | `WARN: AWG_KEY is visible in /export ...` | Move the `vpn://` key into a file in `/config` if you share RouterOS `/export` outputs. |
 | Server receives no handshakes (NAT counter stays 0) | Confirm ISP provides a reachable public IP (not CGNAT), `dst-nat` matches `ListenPort` UDP, and firewall filter accepts forwarded UDP to `172.17.0.2`. |
 | Handshake succeeds on server, no client internet/LAN access | Check client `AllowedIPs`, server peer `AllowedIPs`, `containers` bridge masquerade/forward rules, and `ip_forward` sysctl inside container logs. |
