@@ -1,16 +1,31 @@
 #!/usr/bin/env bash
 # The release images: a `docker save` archive per architecture in dist/
 # (what `/container add file=` takes), checked and summed; with
-# --push REPOSITORY, also the multi-architecture image REPOSITORY:X.Y.Z,
-# REPOSITORY:X.Y and REPOSITORY:latest (docker must be logged in).
+# --push REPOSITORY, also the multi-architecture image REPOSITORY:X.Y.Z
+# (and for stable releases without `-`, REPOSITORY:X.Y and REPOSITORY:latest;
+# docker must be logged in).
 #
 #   bash tools/release/build-images.sh VERSION [--push REPOSITORY]
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/common.sh"
-version="$(check_version "${1:?usage: build-images.sh VERSION [--push REPOSITORY]}")"
+if [ "$#" -lt 1 ]; then
+    echo "usage: build-images.sh VERSION [--push REPOSITORY]" >&2
+    exit 2
+fi
+version="$(check_version "$1")"
 push=""
-if [ "${2:-}" = --push ]; then
-    push="${3:?--push needs a repository, e.g. ghcr.io/br0adcast/amnezia-rs}"
+if [ "$#" -eq 1 ]; then
+    :
+elif [ "$#" -eq 3 ] && [ "$2" = --push ]; then
+    if [ -z "$3" ]; then
+        echo "ERROR: --push needs a repository, e.g. ghcr.io/br0adcast/amnezia-rs" >&2
+        exit 2
+    fi
+    push="$3"
+else
+    echo "ERROR: unexpected arguments: ${*:2}" >&2
+    echo "usage: build-images.sh VERSION [--push REPOSITORY]" >&2
+    exit 2
 fi
 dist="$repo/dist"
 mkdir -p "$dist"
@@ -52,12 +67,20 @@ done
 cat "$dist/amnezia-rs-$version-images.sha256"
 
 if [ -n "$push" ]; then
-    refs=""
+    refs=()
     for arch in $archs; do
         "${docker_cmd[@]}" tag "amnezia-rs:$version-$arch" "$push:$version-$arch"
         "${docker_cmd[@]}" push "$push:$version-$arch"
-        refs="$refs $push:$version-$arch"
+        refs+=("$push:$version-$arch")
     done
-    # shellcheck disable=SC2086 # the references hold no spaces
-    "${docker_cmd[@]}" buildx imagetools create -t "$push:$version" -t "$push:${version%.*}" -t "$push:latest" $refs
+    tag_args=(-t "$push:$version")
+    if [[ "$version" != *-* ]]; then
+        IFS=. read -r major minor _rest <<< "$version"
+        if [ -z "$major" ] || [ -z "$minor" ]; then
+            echo "ERROR: cannot derive minor tag from version '$version'" >&2
+            exit 1
+        fi
+        tag_args+=(-t "$push:${major}.${minor}" -t "$push:latest")
+    fi
+    "${docker_cmd[@]}" buildx imagetools create "${tag_args[@]}" "${refs[@]}"
 fi

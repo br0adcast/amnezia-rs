@@ -1,25 +1,30 @@
 #!/usr/bin/env python3
 """THIRD-PARTY-NOTICES from `cargo metadata` JSON on standard input: every
 crate the amnezia-rs binary links (normal dependencies, for every platform
-asked for), each with the licence text(s) its authors require. A crate
+asked for) plus vendored third-party assembly in src/crypto/stitched/, each
+with the licence text(s) and NOTICE file(s) its authors require. A crate
 offered under several licences (an SPDX `OR`) reproduces one text, the MIT
 one when it ships one; a crate whose SPDX expression joins terms with `AND`
 reproduces every licence file it ships, since each term is a separate
-requirement and over-inclusion is the safe direction. A crate without a
-licence file stops the run, so that nobody ships it without its notice."""
+requirement and over-inclusion is the safe direction. Any `NOTICE*` files
+present in a crate directory are always appended alongside its licence text(s)
+(Apache-2.0 section 4(d)). A crate without a licence file stops the run, so
+that nobody ships it without its notice."""
 import json
 import pathlib
 import sys
+import tempfile
 
 PREFERRED = ["LICENSE-MIT", "LICENSE-MIT.md", "LICENSE-MIT.txt", "LICENSE", "LICENSE.md", "LICENSE.txt", "COPYING"]
 
 
 def licence_files(folder, license_expr):
-    """The licence file(s) to reproduce for a crate in `folder`, whose
-    Cargo.toml declares `license_expr`. All files in the crate directory
-    named LICENSE*, LICENCE* or COPYING* (case-insensitively), sorted by
-    name; every one of them if the expression has an `AND` term, else the
-    first `PREFERRED` match (falling back to the first file found)."""
+    """The licence and notice file(s) to reproduce for a crate in `folder`,
+    whose Cargo.toml declares `license_expr`. Licence candidates are files
+    named LICENSE*, LICENCE* or COPYING* (case-insensitively), sorted by name;
+    every one of them is kept if the expression has an `AND` term, else the
+    first `PREFERRED` match (falling back to the first file found). Any
+    `NOTICE*` files (case-insensitively) in `folder` are always appended."""
     candidates = sorted(
         (p for p in folder.iterdir()
          if p.is_file() and p.name.upper().startswith(("LICENSE", "LICENCE", "COPYING"))),
@@ -28,57 +33,150 @@ def licence_files(folder, license_expr):
     if not candidates:
         return []
     if license_expr and " and " in license_expr.lower():
-        return candidates
-    for name in PREFERRED:
-        for candidate in candidates:
-            if candidate.name == name:
-                return [candidate]
-    return [candidates[0]]
+        selected = candidates
+    else:
+        selected = None
+        for name in PREFERRED:
+            for candidate in candidates:
+                if candidate.name == name:
+                    selected = [candidate]
+                    break
+            if selected is not None:
+                break
+        if selected is None:
+            selected = [candidates[0]]
+
+    notices = sorted(
+        (p for p in folder.iterdir()
+         if p.is_file() and p.name.upper().startswith("NOTICE")),
+        key=lambda p: p.name,
+    )
+    return selected + notices
 
 
-meta = json.load(sys.stdin)
-packages = {package["id"]: package for package in meta["packages"]}
-nodes = {node["id"]: node for node in meta["resolve"]["nodes"]}
-root = meta["resolve"]["root"]
-linked, stack = set(), [root]
-while stack:
-    package_id = stack.pop()
-    if package_id in linked:
-        continue
-    linked.add(package_id)
-    for dep in nodes[package_id]["deps"]:
-        if any(kind["kind"] is None for kind in dep["dep_kinds"]):
-            stack.append(dep["pkg"])
-linked.discard(root)
-
-out = [
-    "Third-party software in amnezia-rs",
-    "==================================",
-    "",
-    "The amnezia-rs binary links the Rust crates below. Each is listed with the",
-    "licence its authors declare, followed by the licence text(s) it requires (one",
-    "text, or every text an `AND` expression requires). The container image adds",
-    "the Alpine packages it holds at the end of its copy of this file.",
-    "",
-]
-for package_id in sorted(linked, key=lambda i: (packages[i]["name"], packages[i]["version"])):
-    package = packages[package_id]
-    folder = pathlib.Path(package["manifest_path"]).parent
-    license_expr = package.get("license")
-    files = licence_files(folder, license_expr)
-    if not files:
-        sys.exit(f"no licence file for {package['name']} {package['version']} in {folder}")
-    out += [
+def vendored_stitched_section(repo_root: pathlib.Path) -> list[str]:
+    """Apache-2.0 attribution and licence text for the vendored BoringSSL /
+    CloudFlare / ring 0.17.14 ChaCha20-Poly1305 assembly in src/crypto/stitched/."""
+    stitched_dir = repo_root / "src" / "crypto" / "stitched"
+    license_path = stitched_dir / "LICENSE-APACHE-2.0"
+    if not license_path.is_file():
+        sys.exit(f"missing vendored licence file: {license_path}")
+    for asm_name in ("chacha20_poly1305_x86_64.s", "chacha20_poly1305_aarch64.s"):
+        asm_path = stitched_dir / asm_name
+        if not asm_path.is_file():
+            sys.exit(f"missing vendored assembly file: {asm_path}")
+    return [
         "-" * 78,
-        f"{package['name']} {package['version']} ({license_expr or 'no SPDX expression'})",
-        package.get("repository") or "",
+        "Vendored ChaCha20-Poly1305 assembly (Apache-2.0)",
+        "https://boringssl.googlesource.com/boringssl",
+        "https://github.com/briansmith/ring (ring 0.17.14)",
+        "",
+        "Files:",
+        "  - src/crypto/stitched/chacha20_poly1305_x86_64.s",
+        "    Generated by BoringSSL's chacha20_poly1305_x86_64.pl",
+        "    Copyright (c) 2015, CloudFlare Ltd. (author: Vlad Krasnov)",
+        "    Taken from ring 0.17.14, pregenerated/chacha20_poly1305_x86_64-elf.S",
+        "  - src/crypto/stitched/chacha20_poly1305_aarch64.s",
+        "    Generated by BoringSSL's chacha20_poly1305_armv8.pl",
+        "    Copyright (c) 2020, CloudFlare Ltd. (author: Vlad Krasnov)",
+        "    Taken from ring 0.17.14, pregenerated/chacha20_poly1305_armv8-linux64.S",
+        "",
+        "Modifications (see src/crypto/stitched/vendor.sh):",
+        "  C preprocessor lines and unused CFI/PAC landing-pad markers",
+        "  (_CET_ENDBR, AARCH64_SIGN_LINK_REGISTER, AARCH64_VALIDATE_LINK_REGISTER)",
+        "  were removed for rustc global_asm!, and entry points carry an awg_ prefix.",
+        "",
+        "-- LICENSE-APACHE-2.0 --",
+        "",
+        license_path.read_text(errors="replace").rstrip(),
         "",
     ]
-    for licence_file in files:
+
+
+def run_self_test() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        d = pathlib.Path(tmp)
+        (d / "LICENSE-APACHE").write_text("Apache\n")
+        (d / "LICENSE-MIT").write_text("MIT\n")
+        (d / "NOTICE").write_text("Attribution notice\n")
+        (d / "NOTICE.txt").write_text("Extra notice\n")
+
+        got_or = [p.name for p in licence_files(d, "MIT OR Apache-2.0")]
+        assert got_or == ["LICENSE-MIT", "NOTICE", "NOTICE.txt"], got_or
+
+        got_and = [p.name for p in licence_files(d, "MIT AND Apache-2.0")]
+        assert got_and == ["LICENSE-APACHE", "LICENSE-MIT", "NOTICE", "NOTICE.txt"], got_and
+
+    with tempfile.TemporaryDirectory() as tmp:
+        d = pathlib.Path(tmp)
+        (d / "NOTICE").write_text("Notice only\n")
+        assert licence_files(d, "Apache-2.0") == [], "NOTICE alone must not replace LICENSE"
+
+    repo_root = pathlib.Path(__file__).resolve().parents[2]
+    stitched = "\n".join(vendored_stitched_section(repo_root))
+    for needle in ("BoringSSL", "CloudFlare", "ring 0.17.14", "Apache License"):
+        assert needle in stitched, f"missing {needle!r} in stitched section"
+    print("notices.py: self-test ok")
+
+
+def main() -> None:
+    if len(sys.argv) == 2 and sys.argv[1] == "--self-test":
+        run_self_test()
+        return
+    if len(sys.argv) != 1:
+        sys.exit("usage: notices.py [--self-test]")
+
+    meta = json.load(sys.stdin)
+    packages = {package["id"]: package for package in meta["packages"]}
+    nodes = {node["id"]: node for node in meta["resolve"]["nodes"]}
+    root = meta["resolve"]["root"]
+    linked, stack = set(), [root]
+    while stack:
+        package_id = stack.pop()
+        if package_id in linked:
+            continue
+        linked.add(package_id)
+        for dep in nodes[package_id]["deps"]:
+            if any(kind["kind"] is None for kind in dep["dep_kinds"]):
+                stack.append(dep["pkg"])
+    linked.discard(root)
+
+    out = [
+        "Third-party software in amnezia-rs",
+        "==================================",
+        "",
+        "The amnezia-rs binary links the Rust crates and vendored assembly below. Each",
+        "entry lists the licence its authors declare, followed by the licence text(s)",
+        "and any NOTICE file(s) it requires (one licence text, or every text an `AND`",
+        "expression requires). The container image adds the Alpine packages it holds at",
+        "the end of its copy of this file.",
+        "",
+    ]
+    for package_id in sorted(linked, key=lambda i: (packages[i]["name"], packages[i]["version"])):
+        package = packages[package_id]
+        folder = pathlib.Path(package["manifest_path"]).parent
+        license_expr = package.get("license")
+        files = licence_files(folder, license_expr)
+        if not files:
+            sys.exit(f"no licence file for {package['name']} {package['version']} in {folder}")
         out += [
-            f"-- {licence_file.name} --",
-            "",
-            licence_file.read_text(errors="replace").rstrip(),
+            "-" * 78,
+            f"{package['name']} {package['version']} ({license_expr or 'no SPDX expression'})",
+            package.get("repository") or "",
             "",
         ]
-print("\n".join(out))
+        for licence_file in files:
+            out += [
+                f"-- {licence_file.name} --",
+                "",
+                licence_file.read_text(errors="replace").rstrip(),
+                "",
+            ]
+
+    repo_root = pathlib.Path(__file__).resolve().parents[2]
+    out += vendored_stitched_section(repo_root)
+    print("\n".join(out))
+
+
+if __name__ == "__main__":
+    main()

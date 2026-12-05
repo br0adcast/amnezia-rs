@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # Tests tools/release/check-archive.py on small made-up `docker save`
-# archives: valid layered archives pass (including --binary SHA-256 parity),
-# while wrong arch, missing manifest.json, nested OCI index, non-empty
-# Entrypoint, wrong Cmd, empty/missing layers, missing/whiteout runtime files,
-# and mismatched --binary fail.
+# archives: valid layered archives pass (including --binary SHA-256 parity,
+# hardlinks, and symlinked BusyBox/iptables tools), while wrong arch, missing
+# manifest.json, nested OCI index, non-empty Entrypoint, wrong Cmd,
+# empty/missing layers, missing/whiteout runtime files, mismatched --binary,
+# `..` path traversal, absolute paths, non-canonical `././` paths, corrupted
+# OCI blob SHA-256 digests, OCI-vs-manifest.json mismatches, non-regular
+# manifest entries, dangling/traversal hardlinks, and missing runtime tools
+# (`/config/README.txt`, `/bin/sh`, `/sbin/ip`, iptables) fail.
 #
 #   bash tools/release/test-check-archive.sh
 set -uo pipefail
@@ -34,6 +38,13 @@ def make_layer(entries):
                 info.type = tarfile.SYMTYPE
                 info.linkname = payload
                 lt.addfile(info)
+            elif kind == "hardlink":
+                info.type = tarfile.LNKTYPE
+                info.linkname = payload
+                lt.addfile(info)
+            elif kind == "dir":
+                info.type = tarfile.DIRTYPE
+                lt.addfile(info)
             else:
                 info.size = len(payload)
                 lt.addfile(info, io.BytesIO(payload))
@@ -55,11 +66,50 @@ base_entries = [
     ("amnezia-rs", "symlink", "/usr/local/bin/amnezia-rs", 0o777),
     ("usr/share/doc/amnezia-rs/LICENSE", "file", b"MIT License\n", 0o644),
     ("usr/share/doc/amnezia-rs/THIRD-PARTY-NOTICES", "file", b"Notices\n", 0o644),
+    ("config/README.txt", "file", b"Drop profile here\n", 0o644),
+    ("bin/busybox", "file", b"#!/bin/sh\n", 0o755),
+    ("bin/sh", "symlink", "/bin/busybox", 0o777),
+    ("sbin/ip", "symlink", "/bin/busybox", 0o777),
+    ("usr/sbin/xtables-legacy-multi", "file", b"#!/bin/sh\n", 0o755),
+    ("usr/sbin/iptables-legacy", "symlink", "xtables-legacy-multi", 0o777),
 ]
+
 if flag == "missing-binary":
     base_entries = [e for e in base_entries if e[0] != "usr/local/bin/amnezia-rs"]
 elif flag == "missing-entrypoint":
     base_entries = [e for e in base_entries if e[0] != "entrypoint.sh"]
+elif flag == "missing-readme":
+    base_entries = [e for e in base_entries if e[0] != "config/README.txt"]
+elif flag == "missing-sh":
+    base_entries = [e for e in base_entries if e[0] != "bin/sh"]
+elif flag == "dangling-sh":
+    base_entries = [
+        ("bin/sh", "symlink", "/bin/nonexistent", 0o777) if e[0] == "bin/sh" else e
+        for e in base_entries
+    ]
+elif flag == "missing-ip":
+    base_entries = [e for e in base_entries if e[0] != "sbin/ip"]
+elif flag == "missing-iptables":
+    base_entries = [e for e in base_entries if e[0] != "usr/sbin/iptables-legacy"]
+elif flag == "sbin-iptables":
+    base_entries = [e for e in base_entries if e[0] not in ("usr/sbin/iptables-legacy", "usr/sbin/xtables-legacy-multi")]
+    base_entries.append(("sbin/iptables", "file", b"#!/bin/sh\n", 0o755))
+elif flag == "hardlink-binary":
+    base_entries = [e for e in base_entries if e[0] != "usr/local/bin/amnezia-rs"]
+    base_entries.append(("usr/local/bin/amnezia-rs.real", "file", bin_bytes, 0o755))
+    base_entries.append(("usr/local/bin/amnezia-rs", "hardlink", "usr/local/bin/amnezia-rs.real", 0o755))
+elif flag == "dangling-hardlink":
+    base_entries.append(("usr/local/bin/orphan", "hardlink", "usr/local/bin/missing", 0o755))
+elif flag == "hardlink-traversal":
+    base_entries.append(("usr/local/bin/evil", "hardlink", "../etc/passwd", 0o755))
+elif flag == "layer-traversal":
+    base_entries.append(("usr/../../etc/evil", "file", b"bad\n", 0o644))
+elif flag == "layer-absolute":
+    base_entries.append(("/etc/evil", "file", b"bad\n", 0o644))
+elif flag == "single-dotslash":
+    base_entries = [("./" + e[0], e[1], e[2], e[3]) for e in base_entries]
+elif flag == "double-dotslash":
+    base_entries.append(("././etc/bad", "file", b"bad\n", 0o644))
 
 oci_layers = []
 docker_layers = []
@@ -81,6 +131,21 @@ else:
         files[f"blobs/sha256/{l2_digest}"] = l2
         oci_layers.append({"digest": f"sha256:{l2_digest}", "size": len(l2)})
         docker_layers.append(f"blobs/sha256/{l2_digest}")
+    elif flag == "corrupt-layer-blob":
+        # Tamper with layer bytes while keeping the digest path unchanged (same length).
+        files[f"blobs/sha256/{l1_digest}"] = b"\x00" + l1[1:]
+    elif flag == "oci-layer-mismatch":
+        l2 = make_layer([("tmp/extra", "file", b"extra\n", 0o644)])
+        l2_digest = hashlib.sha256(l2).hexdigest()
+        files[f"blobs/sha256/{l2_digest}"] = l2
+        # Add l2 to manifest.json Layers but omit from OCI manifest layers.
+        docker_layers.append(f"blobs/sha256/{l2_digest}")
+
+oci_cfg_digest = cfg_digest
+if flag == "oci-config-mismatch":
+    alt_cfg = json.dumps({"os": "linux", "architecture": arch, "config": {"Cmd": ["/bin/sh"]}}).encode()
+    oci_cfg_digest = hashlib.sha256(alt_cfg).hexdigest()
+    files[f"blobs/sha256/{oci_cfg_digest}"] = alt_cfg
 
 if flag == "nested-index":
     nested = json.dumps({"schemaVersion": 2, "manifests": []}).encode()
@@ -93,25 +158,41 @@ if flag == "nested-index":
 elif flag != "no-manifest":
     m = json.dumps({
         "schemaVersion": 2,
-        "config": {"digest": f"sha256:{cfg_digest}", "size": len(cfg_bytes)},
+        "config": {"digest": f"sha256:{oci_cfg_digest}", "size": len(files[f"blobs/sha256/{oci_cfg_digest}"])},
         "layers": oci_layers,
     }).encode()
     md = hashlib.sha256(m).hexdigest()
     files[f"blobs/sha256/{md}"] = m
+    if flag == "corrupt-manifest-blob":
+        files[f"blobs/sha256/{md}"] = m[:-1] + b" "
+    if flag == "corrupt-config-blob":
+        files[f"blobs/sha256/{cfg_digest}"] = cfg_bytes[:-1] + b" "
     files["index.json"] = json.dumps({
         "schemaVersion": 2,
         "manifests": [{"digest": f"sha256:{md}", "size": len(m)}],
     }).encode()
 
 if flag != "no-manifest":
-    files["manifest.json"] = json.dumps([{
+    manifest_key = "manifest.json"
+    if flag == "outer-double-dotslash":
+        manifest_key = "././manifest.json"
+    files[manifest_key] = json.dumps([{
         "Config": f"blobs/sha256/{cfg_digest}",
         "RepoTags": ["t"],
         "Layers": docker_layers,
     }]).encode()
 
+if flag == "outer-traversal":
+    files["../escape.txt"] = b"bad\n"
+
 with tarfile.open(path, "w") as tar:
     for name, data in files.items():
+        if flag == "manifest-symlink" and name == "manifest.json":
+            info = tarfile.TarInfo(name)
+            info.type = tarfile.SYMTYPE
+            info.linkname = "index.json"
+            tar.addfile(info)
+            continue
         info = tarfile.TarInfo(name)
         info.size = len(data)
         tar.addfile(info, io.BytesIO(data))
@@ -137,12 +218,37 @@ archive missingblob amd64 "" /entrypoint.sh missing-layer-blob
 archive missingbin amd64 "" /entrypoint.sh missing-binary
 archive missingep amd64 "" /entrypoint.sh missing-entrypoint
 archive whiteoutbin amd64 "" /entrypoint.sh whiteout-binary
+archive missingreadme amd64 "" /entrypoint.sh missing-readme
+archive missingsh amd64 "" /entrypoint.sh missing-sh
+archive danglingsh amd64 "" /entrypoint.sh dangling-sh
+archive missingip amd64 "" /entrypoint.sh missing-ip
+archive missingiptables amd64 "" /entrypoint.sh missing-iptables
+archive sbiniptables amd64 "" /entrypoint.sh sbin-iptables
+archive hardlinkbin amd64 "" /entrypoint.sh hardlink-binary
+archive danglinghl amd64 "" /entrypoint.sh dangling-hardlink
+archive hltrav amd64 "" /entrypoint.sh hardlink-traversal
+archive layertrav amd64 "" /entrypoint.sh layer-traversal
+archive layerabs amd64 "" /entrypoint.sh layer-absolute
+archive singledotslash amd64 "" /entrypoint.sh single-dotslash
+archive doubledotslash amd64 "" /entrypoint.sh double-dotslash
+archive outertrav amd64 "" /entrypoint.sh outer-traversal
+archive outerdoubleds amd64 "" /entrypoint.sh outer-double-dotslash
+archive corruptmanifest amd64 "" /entrypoint.sh corrupt-manifest-blob
+archive corruptconfig amd64 "" /entrypoint.sh corrupt-config-blob
+archive corruptlayer amd64 "" /entrypoint.sh corrupt-layer-blob
+archive ocilayermismatch amd64 "" /entrypoint.sh oci-layer-mismatch
+archive ociconfigmismatch amd64 "" /entrypoint.sh oci-config-mismatch
+archive manifestsymlink amd64 "" /entrypoint.sh manifest-symlink
 
 expect "armv7 passes" pass armv7 armv7
 expect "arm64 passes" pass arm64 arm64
 expect "amd64 passes" pass amd64 amd64
 expect "amd64 passes with matching --binary" pass amd64 amd64 --binary "$work/fake-bin"
 expect "amd64 fails with mismatched --binary" fail amd64 amd64 --binary "$work/other-bin"
+expect "single ./ prefix in layer passes" pass singledotslash amd64 --binary "$work/fake-bin"
+expect "sbin/iptables regular file passes" pass sbiniptables amd64
+expect "hardlinked binary passes with matching --binary" pass hardlinkbin amd64 --binary "$work/fake-bin"
+expect "hardlinked binary fails with mismatched --binary" fail hardlinkbin amd64 --binary "$work/other-bin"
 expect "arm64 is not armv7" fail arm64 armv7
 expect "armv7 is not amd64" fail armv7 amd64
 expect "no manifest.json fails" fail nomanifest amd64
@@ -154,4 +260,22 @@ expect "missing layer blob fails" fail missingblob amd64
 expect "missing runtime binary fails" fail missingbin amd64
 expect "missing /entrypoint.sh fails" fail missingep amd64
 expect "whiteout removing binary fails" fail whiteoutbin amd64
+expect "missing /config/README.txt fails" fail missingreadme amd64
+expect "missing /bin/sh fails" fail missingsh amd64
+expect "dangling /bin/sh symlink fails" fail danglingsh amd64
+expect "missing /sbin/ip fails" fail missingip amd64
+expect "missing iptables binary fails" fail missingiptables amd64
+expect "dangling hardlink in layer fails" fail danglinghl amd64
+expect "hardlink with .. target fails" fail hltrav amd64
+expect "layer .. path traversal fails" fail layertrav amd64
+expect "layer absolute path fails" fail layerabs amd64
+expect "layer ././ non-canonical path fails" fail doubledotslash amd64
+expect "outer archive .. path traversal fails" fail outertrav amd64
+expect "outer archive ././manifest.json fails" fail outerdoubleds amd64
+expect "corrupted OCI manifest blob sha256 fails" fail corruptmanifest amd64
+expect "corrupted OCI config blob sha256 fails" fail corruptconfig amd64
+expect "corrupted OCI layer blob sha256 fails" fail corruptlayer amd64
+expect "OCI vs manifest.json layer mismatch fails" fail ocilayermismatch amd64
+expect "OCI vs manifest.json config mismatch fails" fail ociconfigmismatch amd64
+expect "symlink manifest.json fails" fail manifestsymlink amd64
 exit "$failed"

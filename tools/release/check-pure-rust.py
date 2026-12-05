@@ -4,10 +4,13 @@
 Checks `cargo metadata --locked --format-version 1 --filter-platform <target>`
 for x86_64, aarch64, and armv7 Linux musl targets and rejects any crate that:
   - declares a native `links` attribute,
-  - ends with `-sys`, or
-  - appears in the banned native-build helper list (`cc`, `cmake`, `pkg-config`,
-    `bindgen`, `cxx`, `cxx-build`, `autotools`, `meson`, `nasm-rs`, `clang-sys`,
-    `vcpkg`).
+  - ends with `-sys`,
+  - appears in the banned native-build helper list (`cc`, `gcc`, `cmake`,
+    `pkg-config`, `bindgen`, `cbindgen`, `cxx`, `cxx-build`, `autocxx`,
+    `autocxx-build`, `autotools`, `meson`, `nasm-rs`, `clang-sys`, `vcpkg`,
+    `system-deps`, `link-cplusplus`, `libloading`), or
+  - defines a `custom-build` (`build.rs`) target not on the audited pure-Rust
+    allowlist.
 
 Usage:
     python3 tools/release/check-pure-rust.py
@@ -27,16 +30,39 @@ TARGETS = (
 BANNED_CRATES = frozenset(
     {
         "cc",
+        "gcc",
         "cmake",
         "pkg-config",
         "bindgen",
+        "cbindgen",
         "cxx",
         "cxx-build",
+        "autocxx",
+        "autocxx-build",
         "autotools",
         "meson",
         "nasm-rs",
         "clang-sys",
         "vcpkg",
+        "system-deps",
+        "link-cplusplus",
+        "libloading",
+    }
+)
+
+# Audited pure-Rust build scripts across our Linux musl dependency graph
+# (rustc version / cfg probes only; no C/C++ compilation or native linking).
+# Any new crate with a `custom-build` target fails CI until audited.
+ALLOWED_BUILD_SCRIPTS = frozenset(
+    {
+        "curve25519-dalek",
+        "getrandom",
+        "libc",
+        "proc-macro2",
+        "quote",
+        "serde_core",
+        "serde_json",
+        "zmij",
     }
 )
 
@@ -53,21 +79,66 @@ def check_metadata(meta: dict, label: str) -> list[str]:
             violations.append(f"{label}: native -sys crate {name} {version}")
         if links:
             violations.append(f"{label}: crate {name} {version} links native library {links!r}")
+        has_build_script = any(
+            "custom-build" in target.get("kind", [])
+            for target in pkg.get("targets", [])
+        )
+        if has_build_script and name not in ALLOWED_BUILD_SCRIPTS:
+            violations.append(
+                f"{label}: unaudited build.rs (custom-build) in crate {name} {version}"
+            )
     return violations
 
 
 def run_self_test() -> None:
-    clean = {"packages": [{"name": "libc", "version": "0.2.189", "links": None}]}
+    clean = {
+        "packages": [
+            {
+                "name": "libc",
+                "version": "0.2.189",
+                "links": None,
+                "targets": [{"kind": ["lib"]}, {"kind": ["custom-build"]}],
+            },
+            {
+                "name": "subtle",
+                "version": "2.6.1",
+                "links": None,
+                "targets": [{"kind": ["lib"]}],
+            },
+        ]
+    }
     assert check_metadata(clean, "clean") == [], "clean metadata must pass"
 
-    with_cc = {"packages": [{"name": "cc", "version": "1.0.0", "links": None}]}
-    assert check_metadata(with_cc, "cc"), "cc must fail"
+    for banned in (
+        "cc",
+        "gcc",
+        "cbindgen",
+        "autocxx",
+        "autocxx-build",
+        "system-deps",
+        "link-cplusplus",
+        "libloading",
+    ):
+        meta = {"packages": [{"name": banned, "version": "1.0.0", "links": None, "targets": []}]}
+        assert check_metadata(meta, banned), f"{banned} must fail"
 
-    with_sys = {"packages": [{"name": "openssl-sys", "version": "0.9.0", "links": None}]}
+    with_sys = {"packages": [{"name": "openssl-sys", "version": "0.9.0", "links": None, "targets": []}]}
     assert check_metadata(with_sys, "sys"), "*-sys crate must fail"
 
-    with_links = {"packages": [{"name": "foo", "version": "0.1.0", "links": "ssl"}]}
+    with_links = {"packages": [{"name": "foo", "version": "0.1.0", "links": "ssl", "targets": []}]}
     assert check_metadata(with_links, "links"), "native links attribute must fail"
+
+    unaudited_build_rs = {
+        "packages": [
+            {
+                "name": "mystery-crate",
+                "version": "0.1.0",
+                "links": None,
+                "targets": [{"kind": ["lib"]}, {"kind": ["custom-build"]}],
+            }
+        ]
+    }
+    assert check_metadata(unaudited_build_rs, "build-rs"), "unaudited build.rs must fail"
 
     print("check-pure-rust.py: self-test ok")
 
