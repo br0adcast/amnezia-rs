@@ -86,6 +86,9 @@ pub enum DataEvent {
     HandshakeMessage {
         msg_type: u32,
         packet: Vec<u8>,
+        /// Original on-wire UDP datagram length (used to bound cookie replies
+        /// against UDP reflection amplification).
+        wire_len: usize,
         endpoint: Endpoint,
         now: Instant,
     },

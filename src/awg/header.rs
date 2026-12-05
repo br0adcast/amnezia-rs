@@ -189,6 +189,36 @@ impl<'a> HeaderConfig<'a> {
         self.random_trailer_random(kind, message_len).max(0) as usize
     }
 
+    /// Bounded variant of [`Self::trailer_len`] that caps the trailer so
+    /// `S{kind} + message_len + trailer <= max_wire_len` (when `S + message`
+    /// already meets or exceeds `max_wire_len`, the trailer is `0`).
+    ///
+    /// Used for unauthenticated cookie replies so random trailers never
+    /// amplify reflection traffic beyond the triggering packet's length.
+    pub fn bounded_trailer_len(
+        &self,
+        kind: MessageKind,
+        message_len: usize,
+        max_wire_len: usize,
+        rng: &mut Rng,
+    ) -> usize {
+        let base_len = self.padding_len(kind).saturating_add(message_len);
+        let budget = max_wire_len.saturating_sub(base_len);
+        self.trailer_len(kind, message_len, rng).min(budget)
+    }
+
+    /// Production variant of [`Self::bounded_trailer_len`].
+    pub fn bounded_trailer_len_random(
+        &self,
+        kind: MessageKind,
+        message_len: usize,
+        max_wire_len: usize,
+    ) -> usize {
+        let base_len = self.padding_len(kind).saturating_add(message_len);
+        let budget = max_wire_len.saturating_sub(base_len);
+        self.trailer_len_random(kind, message_len).min(budget)
+    }
+
     /// The exclusive upper bound for a random trailer, or `None` when
     /// `random_trailers` is disabled. `Some(0)` means "window exhausted".
     fn trailer_bound(&self, kind: MessageKind, message_len: usize) -> Option<u32> {
@@ -265,18 +295,17 @@ mod tests {
     ];
 
     fn awg_params() -> AwgParams {
-        AwgParams {
-            h1: UintRange::from_u32(100, 200),
-            h2: UintRange::from_u32(300, 400),
-            h3: UintRange::from_u32(500, 600),
-            h4: UintRange::from_u32(700, 800),
-            s1: 32,
-            s2: 48,
-            s3: 16,
-            s4: 64,
-            random_trailers: true,
-            ..AwgParams::default()
-        }
+        let mut p = AwgParams::default();
+        p.h1 = UintRange::from_u32(100, 200);
+        p.h2 = UintRange::from_u32(300, 400);
+        p.h3 = UintRange::from_u32(500, 600);
+        p.h4 = UintRange::from_u32(700, 800);
+        p.s1 = 32;
+        p.s2 = 48;
+        p.s3 = 16;
+        p.s4 = 64;
+        p.random_trailers = true;
+        p
     }
 
     fn fixed_message_len(kind: MessageKind) -> usize {
@@ -430,10 +459,8 @@ mod tests {
 
     #[test]
     fn full_wire_layout_places_message_at_s() {
-        let p = AwgParams {
-            s1: 16,
-            ..AwgParams::default()
-        };
+        let mut p = AwgParams::default();
+        p.s1 = 16;
         let cfg = HeaderConfig::new(&p);
 
         let pad = [0xEEu8; 16];
@@ -483,16 +510,12 @@ mod tests {
     fn validate_header_config_rules() {
         assert!(validate_header_config(&AwgParams::default()).is_ok());
 
-        let overlap = AwgParams {
-            h2: UintRange::from_u32(1, 1),
-            ..AwgParams::default()
-        };
+        let mut overlap = AwgParams::default();
+        overlap.h2 = UintRange::from_u32(1, 1);
         assert!(validate_header_config(&overlap).is_err());
 
-        let mut hp = AwgParams {
-            s1: HEADER_CIPHER_NONCE_SIZE,
-            ..AwgParams::default()
-        };
+        let mut hp = AwgParams::default();
+        hp.s1 = HEADER_CIPHER_NONCE_SIZE;
         assert!(
             validate_header_config(&hp).is_ok(),
             "S1=12 with no HP key is fine"
@@ -505,5 +528,35 @@ mod tests {
         hp.s3 = HEADER_CIPHER_NONCE_SIZE;
         hp.s4 = HEADER_CIPHER_NONCE_SIZE;
         assert!(validate_header_config(&hp).is_ok());
+    }
+
+    #[test]
+    fn bounded_trailer_len_caps_cookie_replies_to_triggering_length() {
+        let mut p = awg_params();
+        p.s3 = 16;
+        p.random_trailers = true;
+        let cfg = HeaderConfig::new(&p);
+        let mut rng = Rng::from_seed(123);
+
+        // Triggering packet is a 108-byte padded response (`S2=16 + 92`);
+        // cookie base is `16 + 64 = 80`, so trailer is capped at `<= 28`.
+        for _ in 0..128 {
+            let trailer = cfg.bounded_trailer_len(
+                MessageKind::Cookie,
+                MESSAGE_COOKIE_REPLY_SIZE,
+                108,
+                &mut rng,
+            );
+            assert!(
+                16 + MESSAGE_COOKIE_REPLY_SIZE + trailer <= 108,
+                "cookie reply wire length exceeded triggering packet length"
+            );
+        }
+
+        // When S3 + 64 already exceeds triggering_len, trailer must be 0.
+        assert_eq!(
+            cfg.bounded_trailer_len(MessageKind::Cookie, MESSAGE_COOKIE_REPLY_SIZE, 64, &mut rng),
+            0
+        );
     }
 }

@@ -96,32 +96,25 @@ impl RandomSource {
     }
 }
 
-/// A parsed obfuscation chain.
-pub struct ObfChain {
+struct ObfChainInner {
     spec: String,
-    obfs: Vec<Box<dyn Obf>>,
+    obfs: Box<[Box<dyn Obf>]>,
+    /// Number of dynamic payload tags (`<d>`, `<ds>`) in `obfs`.
+    dynamic_tags: usize,
+}
+
+/// A parsed obfuscation chain, reference-counted so [`Clone`] is `O(1)`.
+#[derive(Clone)]
+pub struct ObfChain {
+    inner: Arc<ObfChainInner>,
 }
 
 impl fmt::Debug for ObfChain {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ObfChain")
-            .field("spec", &self.spec)
-            .field("obfs", &self.obfs.len())
+            .field("spec", &self.inner.spec)
+            .field("obfs", &self.inner.obfs.len())
             .finish()
-    }
-}
-
-impl Clone for ObfChain {
-    /// Re-parses the stored spec. A chain is immutable after construction and a
-    /// spec accepted by [`ObfChain::parse`] always re-parses, so this is a
-    /// faithful copy. Seeded (test-only) chains lose their seed and become
-    /// production (`crypto/rand`) chains, which is fine: cloning is only used
-    /// by [`crate::device::device::AwgParams::clone`] for UAPI staging.
-    fn clone(&self) -> Self {
-        ObfChain::parse(&self.spec)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| panic!("cloning a previously valid ObfChain spec"))
     }
 }
 
@@ -146,32 +139,45 @@ impl ObfChain {
 
     /// The original spec string (Go's `obfChain.Spec`).
     pub fn spec(&self) -> &str {
-        &self.spec
+        &self.inner.spec
     }
 
     /// Applies every obf to the same `src`, writing sequentially into `dst`.
     ///
     /// `dst` must be at least [`Self::obfuscated_len`]`(src.len())` bytes, as in
-    /// Go; a too-small buffer panics (the caller allocates it).
-    pub fn obfuscate(&mut self, dst: &mut [u8], src: &[u8]) {
+    /// Go; a too-small buffer or length overflow panics (the caller allocates it).
+    pub fn obfuscate(&self, dst: &mut [u8], src: &[u8]) {
         let mut written = 0usize;
-        for o in &mut self.obfs {
+        for o in &self.inner.obfs {
             let obf_len = o.obfuscated_len(src.len());
-            o.obfuscate(&mut dst[written..written + obf_len], src);
-            written += obf_len;
+            let end = written
+                .checked_add(obf_len)
+                .expect("ObfChain::obfuscate output length overflow");
+            assert!(
+                end <= dst.len(),
+                "ObfChain::obfuscate dst buffer too small: need at least {end}, got {}",
+                dst.len()
+            );
+            o.obfuscate(&mut dst[written..end], src);
+            written = end;
         }
     }
 
-    /// Reverses [`Self::obfuscate`]; `false` on a fixed-bytes mismatch or a
-    /// short/oversized buffer (Go panics on the latter).
+    /// Reverses [`Self::obfuscate`]; returns `false` on a fixed-bytes mismatch,
+    /// invalid base64 (`<ds>`), a short/oversized buffer, or a chain with more
+    /// than one dynamic payload tag (`<d>`/`<ds>`, whose split point cannot be
+    /// recovered unambiguously).
     pub fn deobfuscate(&self, dst: &mut [u8], src: &[u8]) -> bool {
+        if self.inner.dynamic_tags > 1 {
+            return false;
+        }
         let Some(dynamic_len) = src.len().checked_sub(self.obfuscated_len(0)) else {
             return false;
         };
 
         let mut written = 0usize;
         let mut read = 0usize;
-        for o in &self.obfs {
+        for o in &self.inner.obfs {
             let deobf_len = o.deobfuscated_len(dynamic_len);
             let obf_len = o.obfuscated_len(deobf_len);
             let (Some(dst_end), Some(src_end)) =
@@ -188,20 +194,26 @@ impl ObfChain {
             written = dst_end;
             read = src_end;
         }
-        true
+        read == src.len()
     }
 
     /// Sum of [`Obf::obfuscated_len`] over the chain.
     pub fn obfuscated_len(&self, n: usize) -> usize {
-        self.obfs
+        self.inner
+            .obfs
             .iter()
             .fold(0usize, |acc, o| acc.saturating_add(o.obfuscated_len(n)))
     }
 
-    /// Sum of [`Obf::deobfuscated_len`] over the chain.
+    /// Sum of [`Obf::deobfuscated_len`] over the chain, or `0` for chains with
+    /// more than one dynamic payload tag (`<d>`/`<ds>`), which cannot be
+    /// deobfuscated unambiguously.
     pub fn deobfuscated_len(&self, n: usize) -> usize {
+        if self.inner.dynamic_tags > 1 {
+            return 0;
+        }
         let dynamic_len = n.saturating_sub(self.obfuscated_len(0));
-        self.obfs.iter().fold(0usize, |acc, o| {
+        self.inner.obfs.iter().fold(0usize, |acc, o| {
             acc.saturating_add(o.deobfuscated_len(dynamic_len))
         })
     }
@@ -213,7 +225,7 @@ impl ObfChain {
 /// inside the snapshot every data thread shares.
 pub trait Obf: Send + Sync {
     /// Writes this obf's bytes into `dst` (length is `obfuscated_len(src.len())`).
-    fn obfuscate(&mut self, dst: &mut [u8], src: &[u8]);
+    fn obfuscate(&self, dst: &mut [u8], src: &[u8]);
     /// Reverses [`Obf::obfuscate`]; `false` on a fixed-bytes mismatch.
     fn deobfuscate(&self, dst: &mut [u8], src: &[u8]) -> bool;
     /// Byte count this obf contributes to the wire for a `src_len`-byte input.
@@ -222,20 +234,32 @@ pub trait Obf: Send + Sync {
     fn deobfuscated_len(&self, src_len: usize) -> usize;
 }
 
+/// Maximum raw spec string length accepted by [`ObfChain::parse`] (128 KiB).
+pub const MAX_SPEC_LEN: usize = 131_072;
+/// Maximum number of `<tag ...>` elements accepted in one [`ObfChain`] spec.
+pub const MAX_TAGS: usize = 256;
+
 // ---------------------------------------------------------------------------
 // Per-tag builders and implementations (`obf_*.go`)
 // ---------------------------------------------------------------------------
 
 /// Parses a spec into a chain, collecting per-tag errors like Go's
-/// `newObfChain` (`obf.go:34-96`). A missing `>` aborts immediately (Go
-/// `return`s), while empty/unknown/builder errors accumulate.
+/// `newObfChain` (`obf.go:34-96`). A missing `>`, oversized spec, or tag count
+/// overflow aborts immediately, while empty/unknown/builder errors accumulate.
 fn parse_inner(
     spec: &str,
     source: &RandomSource,
     now: Option<u32>,
 ) -> Result<Option<ObfChain>, ObfChainError> {
+    if spec.len() > MAX_SPEC_LEN {
+        return Err(ObfChainError {
+            messages: vec![format!("spec length must not exceed {MAX_SPEC_LEN}")],
+        });
+    }
     let mut obfs: Vec<Box<dyn Obf>> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
+    let mut tag_count = 0usize;
+    let mut dynamic_tags = 0usize;
 
     let mut remaining = spec;
     while let Some(start) = remaining.find('<') {
@@ -246,6 +270,13 @@ fn parse_inner(
             });
         };
 
+        tag_count += 1;
+        if tag_count > MAX_TAGS {
+            return Err(ObfChainError {
+                messages: vec![format!("tag count must not exceed {MAX_TAGS}")],
+            });
+        }
+
         let tag = &after[..end];
         let mut fields = tag.split_whitespace();
         match fields.next() {
@@ -253,7 +284,12 @@ fn parse_inner(
             Some(key) => {
                 let value = fields.next().unwrap_or("");
                 match build_obf(key, value, source, now) {
-                    Ok(obf) => obfs.push(obf),
+                    Ok(obf) => {
+                        if matches!(key, "d" | "ds") {
+                            dynamic_tags += 1;
+                        }
+                        obfs.push(obf);
+                    }
                     Err(message) => errors.push(message),
                 }
             }
@@ -280,8 +316,11 @@ fn parse_inner(
         return Ok(None);
     }
     Ok(Some(ObfChain {
-        spec: spec.to_string(),
-        obfs,
+        inner: Arc::new(ObfChainInner {
+            spec: spec.to_string(),
+            obfs: obfs.into_boxed_slice(),
+            dynamic_tags,
+        }),
     }))
 }
 
@@ -334,6 +373,13 @@ fn build_bytes(value: &str) -> Result<Box<dyn Obf>, String> {
     }
     if !value.len().is_multiple_of(2) {
         return Err("failed to build <b>: odd amount of symbols".to_string());
+    }
+    // Check decoded length against `MAX_OBF_LEN` before allocating inside `hex_decode`.
+    let decoded_len = value.len() / 2;
+    if decoded_len > MAX_OBF_LEN {
+        return Err(format!(
+            "failed to build <b>: length must not exceed {MAX_OBF_LEN}, got {decoded_len}"
+        ));
     }
     let data = hex_decode(value)
         .map_err(|_| "failed to build <b>: encoding/hex: invalid byte".to_string())?;
@@ -399,7 +445,7 @@ struct BytesObf {
 }
 
 impl Obf for BytesObf {
-    fn obfuscate(&mut self, dst: &mut [u8], _src: &[u8]) {
+    fn obfuscate(&self, dst: &mut [u8], _src: &[u8]) {
         let n = self.data.len().min(dst.len());
         dst[..n].copy_from_slice(&self.data[..n]);
     }
@@ -423,7 +469,7 @@ struct TimestampObf {
 }
 
 impl Obf for TimestampObf {
-    fn obfuscate(&mut self, dst: &mut [u8], _src: &[u8]) {
+    fn obfuscate(&self, dst: &mut [u8], _src: &[u8]) {
         let secs = self.now.unwrap_or_else(current_unix_secs);
         let bytes = secs.to_be_bytes();
         let n = 4usize.min(dst.len());
@@ -460,7 +506,7 @@ struct RandObf {
 }
 
 impl Obf for RandObf {
-    fn obfuscate(&mut self, dst: &mut [u8], _src: &[u8]) {
+    fn obfuscate(&self, dst: &mut [u8], _src: &[u8]) {
         let n = self.length;
         self.source.fill(&mut dst[..n]);
     }
@@ -485,7 +531,7 @@ struct RandCharObf {
 }
 
 impl Obf for RandCharObf {
-    fn obfuscate(&mut self, dst: &mut [u8], _src: &[u8]) {
+    fn obfuscate(&self, dst: &mut [u8], _src: &[u8]) {
         let n = self.length;
         self.source.fill(&mut dst[..n]);
         for byte in &mut dst[..n] {
@@ -516,7 +562,7 @@ struct RandDigitsObf {
 }
 
 impl Obf for RandDigitsObf {
-    fn obfuscate(&mut self, dst: &mut [u8], _src: &[u8]) {
+    fn obfuscate(&self, dst: &mut [u8], _src: &[u8]) {
         let n = self.length;
         self.source.fill(&mut dst[..n]);
         for byte in &mut dst[..n] {
@@ -544,7 +590,7 @@ impl Obf for RandDigitsObf {
 struct DataObf;
 
 impl Obf for DataObf {
-    fn obfuscate(&mut self, dst: &mut [u8], src: &[u8]) {
+    fn obfuscate(&self, dst: &mut [u8], src: &[u8]) {
         let n = src.len().min(dst.len());
         dst[..n].copy_from_slice(&src[..n]);
     }
@@ -568,27 +614,28 @@ impl Obf for DataObf {
 struct DataStringObf;
 
 impl Obf for DataStringObf {
-    fn obfuscate(&mut self, dst: &mut [u8], src: &[u8]) {
+    fn obfuscate(&self, dst: &mut [u8], src: &[u8]) {
         base64_raw_encode(dst, src);
     }
 
     fn deobfuscate(&self, dst: &mut [u8], src: &[u8]) -> bool {
-        base64_raw_decode(dst, src);
-        true
+        base64_raw_decode(dst, src)
     }
 
     fn obfuscated_len(&self, src_len: usize) -> usize {
         // `RawStdEncoding.EncodedLen` (NoPadding): `(n / 3) * 4 + [0, 2, 3][n % 3]`.
         (src_len / 3)
-            .saturating_mul(4)
-            .saturating_add([0, 2, 3][src_len % 3])
+            .checked_mul(4)
+            .and_then(|v| v.checked_add([0, 2, 3][src_len % 3]))
+            .unwrap_or(usize::MAX)
     }
 
     fn deobfuscated_len(&self, src_len: usize) -> usize {
         // `RawStdEncoding.DecodedLen` (NoPadding): `(n / 4) * 3 + [0, 0, 1, 2][n % 4]`.
         (src_len / 4)
-            .saturating_mul(3)
-            .saturating_add([0, 0, 1, 2][src_len % 4])
+            .checked_mul(3)
+            .and_then(|v| v.checked_add([0, 0, 1, 2][src_len % 4]))
+            .unwrap_or(usize::MAX)
     }
 }
 
@@ -599,7 +646,7 @@ struct DataSizeObf {
 }
 
 impl Obf for DataSizeObf {
-    fn obfuscate(&mut self, dst: &mut [u8], src: &[u8]) {
+    fn obfuscate(&self, dst: &mut [u8], src: &[u8]) {
         let mut src_len = src.len() as u64;
         for i in (0..self.length).rev() {
             dst[i] = (src_len & 0xFF) as u8;
@@ -624,30 +671,37 @@ impl Obf for DataSizeObf {
 // base64 RawStdEncoding (no padding), matching Go's `encoding/base64`
 // ---------------------------------------------------------------------------
 
-/// Decodes `src` into `dst`, ignoring malformed input like Go's `Decode` (the
-/// caller ignores the error). Returns the number of bytes produced.
-fn base64_raw_decode(dst: &mut [u8], src: &[u8]) -> usize {
+/// Decodes `src` (unpadded standard base64) strictly into `dst`.
+///
+/// Returns `false` on invalid length (`len % 4 == 1`), non-alphabet bytes,
+/// non-zero trailing padding bits (RFC 4648 section 3.5), or output length
+/// mismatch.
+fn base64_raw_decode(dst: &mut [u8], src: &[u8]) -> bool {
+    if src.len() % 4 == 1 {
+        return false;
+    }
     let mut out = 0usize;
     let mut acc: u32 = 0;
     let mut bits: u32 = 0;
     for &byte in src {
-        if byte == b'\r' || byte == b'\n' {
-            continue;
-        }
         let Some(value) = base64_value(byte) else {
-            break;
+            return false;
         };
         acc = (acc << 6) | value;
         bits += 6;
         if bits >= 8 {
             bits -= 8;
-            if out < dst.len() {
-                dst[out] = ((acc >> bits) & 0xFF) as u8;
+            if out >= dst.len() {
+                return false;
             }
+            dst[out] = ((acc >> bits) & 0xFF) as u8;
             out += 1;
         }
     }
-    out
+    if bits > 0 && (acc & ((1u32 << bits) - 1)) != 0 {
+        return false;
+    }
+    out == dst.len()
 }
 
 fn base64_value(byte: u8) -> Option<u32> {
@@ -679,7 +733,7 @@ mod tests {
 
     #[test]
     fn bytes_obf_roundtrip_and_tamper() {
-        let mut c = chain("<b 0x0102>");
+        let c = chain("<b 0x0102>");
         assert_eq!(c.obfuscated_len(0), 2);
         assert_eq!(c.deobfuscated_len(2), 0);
         let mut dst = vec![0u8; c.obfuscated_len(5)];
@@ -694,7 +748,7 @@ mod tests {
 
     #[test]
     fn data_obf_copies() {
-        let mut c = chain("<d>");
+        let c = chain("<d>");
         let src = b"hello world";
         assert_eq!(c.obfuscated_len(src.len()), src.len());
         assert_eq!(c.deobfuscated_len(src.len()), src.len());
@@ -708,7 +762,7 @@ mod tests {
 
     #[test]
     fn data_size_two_bytes() {
-        let mut c = chain("<dz 2>");
+        let c = chain("<dz 2>");
         assert_eq!(c.obfuscated_len(0), 2);
         assert_eq!(c.deobfuscated_len(2), 0);
         let src = vec![0u8; 0x0102];
@@ -720,7 +774,7 @@ mod tests {
 
     #[test]
     fn data_size_low_bytes_big_endian() {
-        let mut c = chain("<dz 4>");
+        let c = chain("<dz 4>");
         let src = vec![0u8; 0x0102];
         let mut dst = vec![0u8; 4];
         c.obfuscate(&mut dst, &src);
@@ -730,7 +784,7 @@ mod tests {
     #[test]
     fn data_string_roundtrip_various_lengths() {
         for src in [b"".as_slice(), b"a", b"ab", b"abc", b"abcd", b"hello world"] {
-            let mut c = chain("<ds>");
+            let c = chain("<ds>");
             let olen = c.obfuscated_len(src.len());
             assert_eq!(olen, (src.len() * 8).div_ceil(6), "src {:?}", src);
             let mut dst = vec![0u8; olen];
@@ -745,7 +799,7 @@ mod tests {
 
     #[test]
     fn timestamp_uses_injected_value() {
-        let mut c = ObfChain::parse_seeded("<t>", 1, 0x0102_0304)
+        let c = ObfChain::parse_seeded("<t>", 1, 0x0102_0304)
             .unwrap()
             .unwrap();
         assert_eq!(c.obfuscated_len(0), 4);
@@ -758,7 +812,7 @@ mod tests {
 
     #[test]
     fn rand_lengths_and_deobf() {
-        let mut c = chain("<r 10>");
+        let c = chain("<r 10>");
         assert_eq!(c.obfuscated_len(0), 10);
         assert_eq!(c.deobfuscated_len(10), 0);
         let mut dst = vec![0u8; 10];
@@ -768,7 +822,7 @@ mod tests {
 
     #[test]
     fn randchar_charset_and_tamper() {
-        let mut c = chain("<rc 32>");
+        let c = chain("<rc 32>");
         let mut dst = vec![0u8; 32];
         c.obfuscate(&mut dst, b"");
         assert!(dst.iter().all(|b| b.is_ascii_alphabetic()));
@@ -780,7 +834,7 @@ mod tests {
 
     #[test]
     fn randdigits_charset_and_tamper() {
-        let mut c = chain("<rd 32>");
+        let c = chain("<rd 32>");
         let mut dst = vec![0u8; 32];
         c.obfuscate(&mut dst, b"");
         assert!(dst.iter().all(|b| b.is_ascii_digit()));
@@ -792,13 +846,13 @@ mod tests {
 
     #[test]
     fn seeded_random_is_deterministic() {
-        let mut a = ObfChain::parse_seeded("<r 8><rc 8><rd 8>", 7, 0)
+        let a = ObfChain::parse_seeded("<r 8><rc 8><rd 8>", 7, 0)
             .unwrap()
             .unwrap();
-        let mut b = ObfChain::parse_seeded("<r 8><rc 8><rd 8>", 7, 0)
+        let b = ObfChain::parse_seeded("<r 8><rc 8><rd 8>", 7, 0)
             .unwrap()
             .unwrap();
-        let mut c = ObfChain::parse_seeded("<r 8><rc 8><rd 8>", 8, 0)
+        let c = ObfChain::parse_seeded("<r 8><rc 8><rd 8>", 8, 0)
             .unwrap()
             .unwrap();
         let (mut da, mut db, mut dc) = (vec![0u8; 24], vec![0u8; 24], vec![0u8; 24]);
@@ -812,7 +866,7 @@ mod tests {
     #[test]
     fn multi_tag_chain_roundtrip() {
         let src = b"hello";
-        let mut c = chain("<b 0x0102><d><dz 2>");
+        let c = chain("<b 0x0102><d><dz 2>");
         let olen = c.obfuscated_len(src.len());
         assert_eq!(olen, 2 + src.len() + 2);
         let mut dst = vec![0u8; olen];
@@ -830,7 +884,7 @@ mod tests {
     #[test]
     fn chain_same_src_to_all_obfs() {
         let src = b"abc";
-        let mut c = chain("<d><d>");
+        let c = chain("<d><d>");
         let mut dst = vec![0u8; c.obfuscated_len(src.len())];
         assert_eq!(dst.len(), 6);
         c.obfuscate(&mut dst, src);
@@ -919,7 +973,7 @@ mod tests {
 
     #[test]
     fn extra_fields_are_ignored() {
-        let mut c = chain("<b 0102 aabb>");
+        let c = chain("<b 0102 aabb>");
         assert_eq!(c.obfuscated_len(0), 2);
         let mut dst = vec![0u8; 2];
         c.obfuscate(&mut dst, b"");
@@ -982,7 +1036,7 @@ mod tests {
             "<dz 0>",
             "<r 0><rc 0><rd 0><dz 0>",
         ] {
-            let mut c = ObfChain::parse(spec)
+            let c = ObfChain::parse(spec)
                 .unwrap_or_else(|e| panic!("spec {spec:?} should succeed: {e}"))
                 .unwrap_or_else(|| panic!("spec {spec:?} should yield a chain"));
             assert_eq!(c.obfuscated_len(0), 0, "spec {spec:?}");
@@ -999,6 +1053,92 @@ mod tests {
         let expected = (big / 3) * 4;
         assert_eq!(ds.obfuscated_len(big), expected);
         assert_eq!(ds.deobfuscated_len(expected), big);
+        assert_eq!(ds.obfuscated_len(usize::MAX), usize::MAX);
+    }
+
+    #[test]
+    fn parse_caps_raw_spec_len_and_zero_length_tag_count() {
+        // Spec exceeding MAX_SPEC_LEN is rejected immediately.
+        let huge_spec = "x".repeat(MAX_SPEC_LEN + 1);
+        let err = ObfChain::parse(&huge_spec).unwrap_err().to_string();
+        assert!(err.contains("spec length"), "unexpected error: {err}");
+
+        // Zero-length tags cannot bypass the tag count cap.
+        for tag in ["<d>", "<ds>", "<r 0>", "<rc 0>", "<rd 0>", "<dz 0>"] {
+            let over = tag.repeat(MAX_TAGS + 1);
+            let err = ObfChain::parse(&over).unwrap_err().to_string();
+            assert!(
+                err.contains("tag count"),
+                "{tag} x {}: expected tag count error, got: {err}",
+                MAX_TAGS + 1
+            );
+        }
+
+        // Exactly MAX_TAGS zero-length tags remain accepted.
+        let exact = "<d>".repeat(MAX_TAGS);
+        let parsed = ObfChain::parse(&exact).unwrap().unwrap();
+        assert_eq!(parsed.inner.obfs.len(), MAX_TAGS);
+    }
+
+    #[test]
+    fn build_bytes_checks_length_before_hex_decode() {
+        // Invalid hex characters past MAX_OBF_LEN must fail on the length check
+        // before attempting hex decoding or allocating the output vector.
+        let oversized_invalid = "zz".repeat(MAX_OBF_LEN + 1);
+        let err = build_bytes(&oversized_invalid).err().unwrap();
+        assert!(
+            err.contains("length must not exceed"),
+            "expected length-bound error before hex_decode, got: {err}"
+        );
+    }
+
+    #[test]
+    fn clone_shares_compiled_chain_in_o1() {
+        let a = ObfChain::parse_seeded("<b 0x0102><r 8><t>", 99, 1_700_000_000)
+            .unwrap()
+            .unwrap();
+        let b = a.clone();
+        assert!(
+            Arc::ptr_eq(&a.inner, &b.inner),
+            "ObfChain::clone must share compiled nodes via Arc without re-parsing"
+        );
+        assert_eq!(a.spec(), b.spec());
+    }
+
+    #[test]
+    fn deobfuscate_rejects_multiple_dynamic_tags_and_invalid_base64() {
+        // Multiple dynamic tags cannot be deobfuscated unambiguously.
+        for spec in ["<d><d>", "<d><ds>", "<ds><ds>", "<b 0x01><d><ds>"] {
+            let c = chain(spec);
+            let src = b"abc";
+            let mut obf = vec![0u8; c.obfuscated_len(src.len())];
+            c.obfuscate(&mut obf, src);
+            assert_eq!(c.deobfuscated_len(obf.len()), 0, "{spec}");
+            let mut out = vec![0u8; src.len() * 2];
+            assert!(!c.deobfuscate(&mut out, &obf), "{spec}");
+        }
+
+        // DataStringObf must reject invalid base64 characters, invalid lengths,
+        // embedded newlines, and non-zero trailing padding bits.
+        let ds = chain("<ds>");
+        for bad in [
+            b"Y!".as_slice(),
+            b"====".as_slice(),
+            b"YW\nJj".as_slice(),
+            b"A".as_slice(),
+            b"YR".as_slice(), // non-zero trailing bits for 1-byte decode
+        ] {
+            let mut out = vec![0u8; ds.deobfuscated_len(bad.len())];
+            assert!(
+                !ds.deobfuscate(&mut out, bad),
+                "invalid base64 {:?} must be rejected",
+                bad
+            );
+        }
+
+        // Trailing garbage after a fixed-only chain must be rejected.
+        let fixed = chain("<b 0x0102>");
+        assert!(!fixed.deobfuscate(&mut [], &[1, 2, 3]));
     }
 }
 

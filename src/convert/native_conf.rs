@@ -6,6 +6,7 @@
 //! semantics) as well as multi-peer and zero-peer server configurations with
 //! `ListenPort` and optional peer `Endpoint` values.
 
+use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
 use super::{join_host_port, ConvertError, AMNEZIA_AWG_KEYS};
@@ -38,7 +39,10 @@ const PEER_KEYS: &[&str] = &[
 ];
 
 /// Parsed `[Interface]` section of a `.conf` file.
-#[derive(Debug, Default, PartialEq, Eq)]
+///
+/// Redacts `private_key` and `HeaderProtectionKey` in [`fmt::Debug`] and
+/// volatile-zeros their backing buffers on [`Drop`].
+#[derive(Default, PartialEq, Eq)]
 pub(super) struct NativeInterface {
     pub private_key: Option<String>,
     pub listen_port: Option<String>,
@@ -46,6 +50,46 @@ pub(super) struct NativeInterface {
     pub addresses: Vec<String>,
     pub mtu: Option<String>,
     pub awg: Vec<(&'static str, String)>,
+}
+
+impl fmt::Debug for NativeInterface {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_awg: Vec<(&'static str, &str)> = self
+            .awg
+            .iter()
+            .map(|(k, v)| {
+                if *k == "HeaderProtectionKey" {
+                    (*k, "<redacted>")
+                } else {
+                    (*k, v.as_str())
+                }
+            })
+            .collect();
+        f.debug_struct("NativeInterface")
+            .field(
+                "private_key",
+                &self.private_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("listen_port", &self.listen_port)
+            .field("fwmark", &self.fwmark)
+            .field("addresses", &self.addresses)
+            .field("mtu", &self.mtu)
+            .field("awg", &redacted_awg)
+            .finish()
+    }
+}
+
+impl Drop for NativeInterface {
+    fn drop(&mut self) {
+        if let Some(key) = &mut self.private_key {
+            crate::util::volatile_zero_string(key);
+        }
+        for (k, v) in &mut self.awg {
+            if *k == "HeaderProtectionKey" {
+                crate::util::volatile_zero_string(v);
+            }
+        }
+    }
 }
 
 impl NativeInterface {
@@ -59,6 +103,9 @@ impl NativeInterface {
 
     fn set_awg(&mut self, name: &'static str, value: String) {
         if let Some((_, existing)) = self.awg.iter_mut().find(|(key, _)| *key == name) {
+            if name == "HeaderProtectionKey" {
+                crate::util::volatile_zero_string(existing);
+            }
             *existing = value;
         } else {
             self.awg.push((name, value));
@@ -67,13 +114,39 @@ impl NativeInterface {
 }
 
 /// Parsed `[Peer]` section of a `.conf` file.
-#[derive(Debug, Default, PartialEq, Eq)]
+///
+/// Redacts `preshared_key` in [`fmt::Debug`] and volatile-zeros its backing
+/// bytes on [`Drop`].
+#[derive(Default, PartialEq, Eq)]
 pub(super) struct NativePeer {
     pub public_key: Option<String>,
     pub preshared_key: Option<String>,
     pub endpoint: Option<String>,
     pub persistent_keepalive: Option<String>,
     pub allowed_ips: Vec<String>,
+}
+
+impl fmt::Debug for NativePeer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NativePeer")
+            .field("public_key", &self.public_key)
+            .field(
+                "preshared_key",
+                &self.preshared_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("endpoint", &self.endpoint)
+            .field("persistent_keepalive", &self.persistent_keepalive)
+            .field("allowed_ips", &self.allowed_ips)
+            .finish()
+    }
+}
+
+impl Drop for NativePeer {
+    fn drop(&mut self) {
+        if let Some(psk) = &mut self.preshared_key {
+            crate::util::volatile_zero_string(psk);
+        }
+    }
 }
 
 /// Parsed `.conf` file (`[Interface]` and `0..N` `[Peer]` sections).

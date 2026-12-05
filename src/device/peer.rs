@@ -49,6 +49,25 @@ pub const REJECT_AFTER_TIME_SECS: u64 = 180;
 pub const KEEPALIVE_TIMEOUT_SECS: u64 = 10;
 /// `DefaultUdpWindow`.
 pub const DEFAULT_UDP_WINDOW: u32 = 500;
+/// Hard ceiling for `peer.udp_window` so an oversized keepalive or jumbo
+/// datagram cannot latch random trailers/padding to ~60 KiB and cause path-MTU
+/// blackholing or bandwidth amplification.
+pub const MAX_UDP_WINDOW: u32 = 2048;
+
+/// Safe upper bound for `peer.udp_window` given the attached TUN MTU (if any)
+/// and current `AwgParams`.
+///
+/// Always at least [`DEFAULT_UDP_WINDOW`] and never above [`MAX_UDP_WINDOW`].
+pub(crate) fn max_udp_window(tun_mtu: Option<u32>, params: &AwgParams) -> u32 {
+    // When no TUN is attached (tests/headless), fall back to the standard
+    // WireGuard TUN MTU (1420) so realistic payloads grow normally while
+    // oversized keepalives/datagrams stay tightly bounded.
+    let eff_mtu = tun_mtu.unwrap_or(1420);
+    let wire_overhead = (super::noise::MESSAGE_TRANSPORT_SIZE as u32).saturating_add(params.s4);
+    eff_mtu
+        .saturating_add(wire_overhead)
+        .clamp(DEFAULT_UDP_WINDOW, MAX_UDP_WINDOW)
+}
 
 /// A symmetric session keypair (`Keypair` in `keypair.go`).
 ///
@@ -941,18 +960,27 @@ impl Peer {
         self.udp_window.load(Ordering::Relaxed)
     }
 
-    /// Sets the UDP window size.
+    /// Sets the UDP window size, clamped to [`MAX_UDP_WINDOW`].
     pub fn set_udp_window(&self, window: u32) {
-        self.udp_window.store(window, Ordering::Relaxed);
+        self.udp_window
+            .store(window.min(MAX_UDP_WINDOW), Ordering::Relaxed);
     }
 
     /// Grows the UDP window to at least `window` (`udpWindow.Store` under a
-    /// `Load() < udpWindow` guard in `send.go:585` / `receive.go:519`).
+    /// `Load() < udpWindow` guard in `send.go:585` / `receive.go:519`),
+    /// clamped to [`MAX_UDP_WINDOW`].
     ///
     /// `fetch_max` keeps the "only ever grows" rule under concurrent senders:
     /// a load-compare-store pair could let a smaller value win a race.
     pub fn grow_udp_window(&self, window: u32) {
-        self.udp_window.fetch_max(window, Ordering::Relaxed);
+        self.grow_udp_window_bounded(window, MAX_UDP_WINDOW);
+    }
+
+    /// Grows the UDP window to at least `window`, clamped to
+    /// `cap.min(MAX_UDP_WINDOW)`.
+    pub(crate) fn grow_udp_window_bounded(&self, window: u32, cap: u32) {
+        let clamped = window.min(cap).min(MAX_UDP_WINDOW);
+        self.udp_window.fetch_max(clamped, Ordering::Relaxed);
     }
 
     /// Lock the cookie generator (T1.12). May be taken while the handshake lock
@@ -1195,11 +1223,9 @@ mod tests {
     #[test]
     fn timeouts_use_configured_ranges() {
         let (peer, _rx) = peer_with_channel();
-        let params = AwgParams {
-            rekey_timeout: UintRange::from_u32(3, 3),
-            keepalive_timeout: UintRange::from_u32(7, 7),
-            ..Default::default()
-        };
+        let mut params = AwgParams::default();
+        params.rekey_timeout = UintRange::from_u32(3, 3);
+        params.keepalive_timeout = UintRange::from_u32(7, 7);
         assert_eq!(
             peer.retransmit_handshake_timeout(&params),
             Duration::from_secs(3)
@@ -1756,6 +1782,30 @@ mod tests {
         let _guard = peer.endpoint.read().unwrap();
         peer.set_endpoint_ref(&ep);
         assert!(!peer.clear_src_on_tx());
+    }
+
+    #[test]
+    fn udp_window_is_bounded_by_mtu_and_max_cap() {
+        let mut params = AwgParams::default();
+        assert_eq!(max_udp_window(Some(1280), &params), 1280 + 32);
+        assert_eq!(max_udp_window(Some(1420), &params), 1420 + 32);
+        assert_eq!(max_udp_window(Some(68), &params), DEFAULT_UDP_WINDOW);
+        assert_eq!(max_udp_window(Some(9000), &params), MAX_UDP_WINDOW);
+
+        params.s4 = 128;
+        assert_eq!(max_udp_window(Some(1280), &params), 1280 + 32 + 128);
+        params.s4 = 4096;
+        assert_eq!(max_udp_window(Some(1280), &params), MAX_UDP_WINDOW);
+
+        let (peer, _rx) = peer_with_channel();
+        peer.grow_udp_window(60_000);
+        assert_eq!(peer.udp_window(), MAX_UDP_WINDOW);
+        peer.set_udp_window(60_000);
+        assert_eq!(peer.udp_window(), MAX_UDP_WINDOW);
+
+        let (peer2, _rx2) = peer_with_channel();
+        peer2.grow_udp_window_bounded(60_000, 1312);
+        assert_eq!(peer2.udp_window(), 1312);
     }
 }
 

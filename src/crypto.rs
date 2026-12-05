@@ -226,6 +226,21 @@ impl std::hash::Hash for PublicKey {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static X25519_OPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_x25519_op_count() {
+    X25519_OPS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn x25519_op_count() -> u64 {
+    X25519_OPS.with(std::cell::Cell::get)
+}
+
 impl PrivateKey {
     pub fn new() -> Result<Self, KeyError> {
         let mut bytes = [0u8; KEY_SIZE];
@@ -261,10 +276,14 @@ impl PrivateKey {
     }
 
     pub fn public_key(&self) -> PublicKey {
+        #[cfg(test)]
+        X25519_OPS.with(|c| c.set(c.get() + 1));
         PublicKey::from_bytes(x25519(self.0, X25519_BASEPOINT_BYTES))
     }
 
     pub fn shared_secret(&self, peer: &PublicKey) -> Result<[u8; KEY_SIZE], KeyError> {
+        #[cfg(test)]
+        X25519_OPS.with(|c| c.set(c.get() + 1));
         let shared = x25519(self.0, *peer.as_bytes());
         if is_zero_bytes(&shared) {
             return Err(KeyError::InvalidPublicKey);
@@ -276,9 +295,11 @@ impl PrivateKey {
 /// Size of the Poly1305 authentication tag, in bytes.
 pub const TAG_SIZE: usize = 16;
 
-/// The longest message one nonce can cover: ChaCha20's 32-bit block counter
-/// starts at 1 for the message (RFC 8439 section 2.8).
-const MAX_MESSAGE_LEN: u64 = ((1 << 32) - 1) * 64;
+/// The longest message one nonce can cover in portable ChaCha20-Poly1305:
+/// block 0 derives the Poly1305 one-time key, and `chacha20 0.10`'s 32-bit
+/// counter permits `u32::MAX - 1` remaining blocks from counter 1 without
+/// overflowing (`(2^32 - 2) * 64` bytes).
+const MAX_MESSAGE_LEN: u64 = (u32::MAX as u64 - 1) * 64;
 
 /// Failure modes for the symmetric primitives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -410,7 +431,9 @@ impl ChaCha20Poly1305Cipher {
             Some(stitched) => stitched.seal(&self.key, nonce, aad, message),
             None => {
                 let (mut stream, mac) = self.start(nonce);
-                stream.apply_keystream(message);
+                stream
+                    .try_apply_keystream(message)
+                    .map_err(|_| CryptoError::BufferSize)?;
                 Self::tag(mac, aad, message)
             }
         };
@@ -459,7 +482,9 @@ impl ChaCha20Poly1305Cipher {
                 if !constant_time_eq(&Self::tag(mac, aad, ct), tag) {
                     return Err(CryptoError::AuthenticationFailed);
                 }
-                stream.apply_keystream_b2b(ct, dst);
+                stream
+                    .try_apply_keystream_b2b(ct, dst)
+                    .map_err(|_| CryptoError::BufferSize)?;
             }
         }
         Ok(())
@@ -1229,5 +1254,25 @@ mod tests {
         assert_eq!(bytes[0] & 0x07, 0);
         assert_eq!(bytes[31] & 0x80, 0);
         assert_eq!(bytes[31] & 0x40, 0x40);
+    }
+
+    #[test]
+    fn portable_chacha20_max_message_len_matches_stream_cipher_limit() {
+        assert_eq!(MAX_MESSAGE_LEN, (u32::MAX as u64 - 1) * 64);
+        #[cfg(target_pointer_width = "64")]
+        {
+            let cipher = ChaCha20Poly1305Cipher::portable(&[0x42u8; KEY_SIZE]);
+            let (stream, _mac) = cipher.start(&[0u8; 12]);
+            assert!(
+                stream.check_remaining(MAX_MESSAGE_LEN as usize).is_ok(),
+                "MAX_MESSAGE_LEN must fit inside remaining ChaCha20 blocks"
+            );
+            assert!(
+                stream
+                    .check_remaining(MAX_MESSAGE_LEN as usize + 1)
+                    .is_err(),
+                "one byte past MAX_MESSAGE_LEN must fail check_remaining"
+            );
+        }
     }
 }

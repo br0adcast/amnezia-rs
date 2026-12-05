@@ -530,36 +530,94 @@ impl fmt::Debug for Handshake {
     }
 }
 
-/// Decrypts only the initiator's static public key from a handshake initiation
-/// (`ConsumeMessageInitiation`'s first half).
+/// Intermediate state produced by the first half of `ConsumeMessageInitiation`
+/// ([`prepare_initiation`]): the decrypted initiator static public key and the
+/// running Noise transcript `(hash, chain_key)` ready to finish via
+/// [`Handshake::consume_initiation_prepared`] without repeating X25519 DH or
+/// static-key AEAD decryption.
 ///
-/// The device receive path (T1.12) needs the peer's static key to find the
-/// configured [`Peer`](super::peer::Peer) before it can run the per-peer
-/// [`Handshake::consume_initiation`]. This performs the static-key
-/// authentication step without touching any per-peer state.
-pub fn peer_static_from_initiation(
+/// Zeroizes its intermediate transcript secrets on drop.
+pub struct PreparedInitiation {
+    peer_static: PublicKey,
+    hash: ChainKey,
+    chain_key: ChainKey,
+}
+
+impl Drop for PreparedInitiation {
+    fn drop(&mut self) {
+        volatile_zero(&mut self.hash);
+        volatile_zero(&mut self.chain_key);
+    }
+}
+
+impl fmt::Debug for PreparedInitiation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedInitiation")
+            .field("peer_static", &self.peer_static)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PreparedInitiation {
+    /// The authenticated initiator static public key.
+    pub fn peer_static(&self) -> PublicKey {
+        self.peer_static
+    }
+}
+
+/// Runs the first half of `ConsumeMessageInitiation` using the caller's cached
+/// `local_public`, executing a single X25519 scalar multiplication
+/// (`local_static · msg.ephemeral`).
+///
+/// Look up the peer using [`PreparedInitiation::peer_static`], then pass the
+/// result into [`Handshake::consume_initiation_prepared`] to authenticate the
+/// timestamp and update per-peer state with zero additional X25519 operations.
+pub fn prepare_initiation(
     local_static: &PrivateKey,
+    local_public: &PublicKey,
     msg: &MessageInitiation,
-) -> Result<PublicKey, HandshakeError> {
-    let local_public = local_static.public_key();
+) -> Result<PreparedInitiation, HandshakeError> {
     let mut hash = ZeroizeGuard::new(mix_hash(&initial_hash(), local_public.as_bytes()));
     *hash = mix_hash(&hash, msg.ephemeral.as_bytes());
-    let chain_key = ZeroizeGuard::new(kdf1(&initial_chain_key(), msg.ephemeral.as_bytes()));
+    let mut chain_key = ZeroizeGuard::new(kdf1(&initial_chain_key(), msg.ephemeral.as_bytes()));
 
     let ss = ZeroizeGuard::new(
         local_static
             .shared_secret(&msg.ephemeral)
             .map_err(|_| HandshakeError::InvalidPublicKey)?,
     );
-    let (_chain, key) = kdf2(&*chain_key, &*ss);
-    let _chain = ZeroizeGuard::new(_chain);
+    let (chain, key) = kdf2(&*chain_key, &*ss);
     let key = ZeroizeGuard::new(key);
+    drop(ss);
+    *chain_key = chain;
 
     let mut peer_static_bytes = ZeroizeGuard::new([0u8; KEY_SIZE]);
     ChaCha20Poly1305Cipher::new(&key)
         .open(&mut *peer_static_bytes, &ZERO_NONCE, &*hash, &msg.static_)
         .map_err(|_| HandshakeError::AuthenticationFailed)?;
-    Ok(PublicKey::from_bytes(*peer_static_bytes))
+    drop(key);
+    let peer_static = PublicKey::from_bytes(*peer_static_bytes);
+    *hash = mix_hash(&hash, &msg.static_);
+
+    Ok(PreparedInitiation {
+        peer_static,
+        hash: *hash,
+        chain_key: *chain_key,
+    })
+}
+
+/// Decrypts only the initiator's static public key from a handshake initiation
+/// (`ConsumeMessageInitiation`'s first half).
+///
+/// Prefer [`prepare_initiation`] + [`Handshake::consume_initiation_prepared`]
+/// when the caller holds a cached local public key and will continue into the
+/// per-peer consumption step, avoiding duplicate X25519 scalar multiplications.
+pub fn peer_static_from_initiation(
+    local_static: &PrivateKey,
+    msg: &MessageInitiation,
+) -> Result<PublicKey, HandshakeError> {
+    let local_public = local_static.public_key();
+    Ok(prepare_initiation(local_static, &local_public, msg)?.peer_static())
 }
 
 impl Handshake {
@@ -714,28 +772,27 @@ impl Handshake {
         now: Instant,
     ) -> Result<ConsumedInitiation, HandshakeError> {
         let local_public = local_static.public_key();
-        let mut hash = ZeroizeGuard::new(mix_hash(&initial_hash(), local_public.as_bytes()));
-        *hash = mix_hash(&hash, msg.ephemeral.as_bytes());
-        let mut chain_key = ZeroizeGuard::new(kdf1(&initial_chain_key(), msg.ephemeral.as_bytes()));
+        let prepared = prepare_initiation(local_static, &local_public, msg)?;
+        self.consume_initiation_prepared(&prepared, msg, now)
+    }
 
-        // Decrypt static key.
-        let ss = ZeroizeGuard::new(
-            local_static
-                .shared_secret(&msg.ephemeral)
-                .map_err(|_| HandshakeError::InvalidPublicKey)?,
-        );
-        let (chain, key) = kdf2(&*chain_key, &*ss);
-        let key = ZeroizeGuard::new(key);
-        drop(ss);
-        *chain_key = chain;
+    /// Finishes `ConsumeMessageInitiation` from a [`PreparedInitiation`]
+    /// produced by [`prepare_initiation`], without repeating any X25519
+    /// operation or static-key decryption.
+    pub fn consume_initiation_prepared(
+        &mut self,
+        prepared: &PreparedInitiation,
+        msg: &MessageInitiation,
+        now: Instant,
+    ) -> Result<ConsumedInitiation, HandshakeError> {
+        // Defense-in-depth: never accept an initiation whose decrypted static
+        // key does not match this peer's configured remote static key.
+        if prepared.peer_static != self.remote_static {
+            return Err(HandshakeError::AuthenticationFailed);
+        }
 
-        let mut peer_static_bytes = ZeroizeGuard::new([0u8; KEY_SIZE]);
-        ChaCha20Poly1305Cipher::new(&key)
-            .open(&mut *peer_static_bytes, &ZERO_NONCE, &*hash, &msg.static_)
-            .map_err(|_| HandshakeError::AuthenticationFailed)?;
-        drop(key);
-        let peer_static = PublicKey::from_bytes(*peer_static_bytes);
-        *hash = mix_hash(&hash, &msg.static_);
+        let mut hash = ZeroizeGuard::new(prepared.hash);
+        let mut chain_key = ZeroizeGuard::new(prepared.chain_key);
 
         // Decrypt timestamp; requires the peer's precomputed static-static.
         if is_zero_bytes(&self.precomputed_static_static) {
@@ -778,7 +835,7 @@ impl Handshake {
         self.state = HandshakeState::InitiationConsumed;
 
         Ok(ConsumedInitiation {
-            peer_static,
+            peer_static: prepared.peer_static,
             timestamp,
             sender: msg.sender,
         })
@@ -864,6 +921,11 @@ impl Handshake {
     ) -> Result<(), HandshakeError> {
         if self.state != HandshakeState::InitiationCreated {
             return Err(HandshakeError::InvalidState);
+        }
+        // Defense-in-depth: ensure the response targets this handshake's local
+        // index even if called directly outside `Device::handle_response`.
+        if msg.receiver != self.local_index {
+            return Err(HandshakeError::AuthenticationFailed);
         }
 
         let mut hash = ZeroizeGuard::new(mix_hash(&self.hash, msg.ephemeral.as_bytes()));
@@ -1553,5 +1615,100 @@ mod handshake_tests {
             hex32(&initial_hash()),
             "2211b361081ac566691243db458ad5322d9c6c662293e8b70ee19c65ba079ef3"
         );
+    }
+
+    #[test]
+    fn prepare_and_consume_prepared_uses_single_x25519_and_matches_keys() {
+        let (mut init_a, mut resp_a) = make_parties();
+        let (mut init_b, mut resp_b) = make_parties();
+        let resp_pub = resp_a.private.public_key();
+        let ts = tai64n::stamp(1_700_000_010, 0);
+        let now = Instant::now();
+
+        let initiation = init_a
+            .handshake
+            .create_initiation_at(&init_a.private, MESSAGE_INITIATION_TYPE, 0x1111, ts)
+            .unwrap();
+        let _ = init_b
+            .handshake
+            .create_initiation_at(&init_b.private, MESSAGE_INITIATION_TYPE, 0x1111, ts)
+            .unwrap();
+
+        // Standard path for comparison.
+        let std_consumed = resp_b
+            .handshake
+            .consume_initiation(&resp_b.private, &initiation, now)
+            .unwrap();
+
+        // Prepared path with cached `resp_pub`: exactly 1 X25519 op in
+        // `prepare_initiation`, and 0 inside `consume_initiation_prepared`.
+        crate::crypto::reset_x25519_op_count();
+        let prepared = prepare_initiation(&resp_a.private, &resp_pub, &initiation).unwrap();
+        assert_eq!(
+            crate::crypto::x25519_op_count(),
+            1,
+            "prepare_initiation with cached public key must perform exactly 1 X25519 op"
+        );
+        let prep_consumed = resp_a
+            .handshake
+            .consume_initiation_prepared(&prepared, &initiation, now)
+            .unwrap();
+        assert_eq!(
+            crate::crypto::x25519_op_count(),
+            1,
+            "consume_initiation_prepared must perform 0 additional X25519 ops"
+        );
+
+        assert_eq!(prep_consumed, std_consumed);
+        assert_eq!(resp_a.handshake.hash, resp_b.handshake.hash);
+        assert_eq!(resp_a.handshake.chain_key, resp_b.handshake.chain_key);
+    }
+
+    #[test]
+    fn consume_initiation_rejects_mismatched_remote_static() {
+        let (mut initiator, responder) = make_parties();
+        let resp_pub = responder.private.public_key();
+        let other_peer_pub = PrivateKey::from_bytes([0x99u8; 32]).public_key();
+        let ss = responder.private.shared_secret(&other_peer_pub).unwrap();
+        let mut wrong_hs = Handshake::new(PresharedKey::from_bytes([0u8; 32]), other_peer_pub, ss);
+
+        let initiation = initiator
+            .handshake
+            .create_initiation(&initiator.private, MESSAGE_INITIATION_TYPE, 0x55)
+            .unwrap();
+
+        assert_eq!(
+            wrong_hs.consume_initiation(&responder.private, &initiation, Instant::now()),
+            Err(HandshakeError::AuthenticationFailed)
+        );
+        let prepared = prepare_initiation(&responder.private, &resp_pub, &initiation).unwrap();
+        assert_eq!(
+            wrong_hs.consume_initiation_prepared(&prepared, &initiation, Instant::now()),
+            Err(HandshakeError::AuthenticationFailed)
+        );
+    }
+
+    #[test]
+    fn consume_response_rejects_mismatched_receiver_index() {
+        let (mut initiator, mut responder) = make_parties();
+        let initiation = initiator
+            .handshake
+            .create_initiation(&initiator.private, MESSAGE_INITIATION_TYPE, 0x1234)
+            .unwrap();
+        consume_initiation(&mut responder, &initiation);
+        let mut response = responder
+            .handshake
+            .create_response(MESSAGE_RESPONSE_TYPE, 0x5678)
+            .unwrap();
+        assert_eq!(response.receiver, 0x1234);
+
+        response.receiver = 0xDEAD_BEEF;
+        assert_eq!(
+            initiator
+                .handshake
+                .consume_response(&initiator.private, &response),
+            Err(HandshakeError::AuthenticationFailed)
+        );
+        assert_eq!(initiator.handshake.state, HandshakeState::InitiationCreated);
     }
 }

@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use crate::crypto::PublicKey;
+use crate::crypto::{PublicKey, KEY_SIZE};
 
 use super::allowedips::AllowedIPs;
 use super::device::{AwgParams, IndexEntry};
@@ -30,6 +30,7 @@ pub(super) struct Generations {
     pub(super) index: u64,
     pub(super) allowed: u64,
     pub(super) params: u64,
+    pub(super) keys: u64,
 }
 
 /// A consistent, read-only view of everything the per-packet path looks up.
@@ -38,6 +39,10 @@ pub struct Snapshot {
     pub(super) index_table: Arc<IndexTable<IndexEntry>>,
     pub(super) allowed_ips: Arc<AllowedIPs<PublicKey>>,
     pub(super) params: Arc<AwgParams>,
+    /// Precomputed `BLAKE2s("mac1----" || local_public_key)` for RX-thread
+    /// pre-MAC1 filtering and handshake-collision disambiguation. `None` only
+    /// on [`Snapshot::empty`].
+    pub(super) mac1_key: Option<[u8; KEY_SIZE]>,
     pub(super) generations: Generations,
 }
 
@@ -62,6 +67,12 @@ impl Snapshot {
         &self.params
     }
 
+    /// The device's precomputed MAC1 verification key, if a device snapshot
+    /// has been published.
+    pub(crate) fn mac1_key(&self) -> Option<&[u8; KEY_SIZE]> {
+        self.mac1_key.as_ref()
+    }
+
     /// A view with nothing in it: no peers, no sessions, no routes, default
     /// parameters. What a data thread sees if it looks before the control
     /// thread has published anything.
@@ -71,11 +82,13 @@ impl Snapshot {
             index_table: Arc::new(IndexTable::new()),
             allowed_ips: Arc::new(AllowedIPs::new()),
             params: Arc::new(AwgParams::default()),
+            mac1_key: None,
             generations: Generations {
                 peers: 0,
                 index: 0,
                 allowed: 0,
                 params: 0,
+                keys: 0,
             },
         }
     }

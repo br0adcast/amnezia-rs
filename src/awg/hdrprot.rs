@@ -125,10 +125,10 @@ pub(crate) fn apply_with_pad(key: &HeaderCipherKey, pad: &[u8], target: &mut [u8
     }
 }
 
-/// Fills `out` (which must already be zeroed) with the first 64 bytes of
-/// header-protection keystream derived from a pre-validated `key` and the
-/// leading bytes of `pad`. Returns `false` if `pad` is shorter than
-/// [`HEADER_CIPHER_NONCE_SIZE`].
+/// Fills `out` with the first 64 bytes of header-protection keystream derived
+/// from a pre-validated `key` and the leading bytes of `pad`. Overwrites `out`
+/// unconditionally so callers need not pass a pre-zeroed buffer. Returns
+/// `false` if `pad` is shorter than [`HEADER_CIPHER_NONCE_SIZE`].
 #[inline]
 pub(crate) fn fill_keystream_from_pad(
     key: &HeaderCipherKey,
@@ -139,6 +139,7 @@ pub(crate) fn fill_keystream_from_pad(
         return false;
     };
     let salt: &[u8; HEADER_CIPHER_NONCE_SIZE] = salt.try_into().unwrap();
+    out.fill(0);
     chacha20_xor(key.as_bytes(), salt, out);
     true
 }
@@ -372,5 +373,22 @@ mod tests {
         protect(&key(), &SALT, &mut buf);
         unprotect(&key(), &SALT, &mut buf);
         assert_eq!(buf, message);
+    }
+
+    #[test]
+    fn fill_keystream_from_pad_overwrites_nonzero_output_buffer() {
+        let k = key();
+        let pad = pattern(11, 24);
+        let expected = HeaderProtectionCipher::from_pad(&k, &pad)
+            .unwrap()
+            .keystream_block();
+
+        let mut dirty = [0xFFu8; 64];
+        assert!(fill_keystream_from_pad(&k, &pad, &mut dirty));
+        assert_eq!(
+            dirty, expected,
+            "fill_keystream_from_pad must zero out dirty buffers before applying keystream"
+        );
+        assert!(!fill_keystream_from_pad(&k, &pad[..11], &mut dirty));
     }
 }

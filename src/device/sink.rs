@@ -25,11 +25,33 @@ pub(super) trait Sink {
     /// the index table since the last view.
     fn current_snapshot(&mut self) -> Arc<Snapshot>;
 
-    /// An initiation, response or cookie reply, already un-masked.
+    /// Returns `Some(fresh)` iff a newer snapshot than `current` has been
+    /// published. Worker sinks check an atomic generation counter first so
+    /// unknown-receiver floods never contend on the snapshot mutex or bump
+    /// `Arc` reference counts.
+    fn newer_snapshot(&mut self, current: &Arc<Snapshot>) -> Option<Arc<Snapshot>> {
+        let fresh = self.current_snapshot();
+        (!Arc::ptr_eq(&fresh, current)).then_some(fresh)
+    }
+
+    /// Updates `current` in place if a newer snapshot has been published,
+    /// returning `true` iff `current` changed.
+    fn refresh_snapshot(&mut self, current: &mut Arc<Snapshot>) -> bool {
+        if let Some(fresh) = self.newer_snapshot(current) {
+            *current = fresh;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// An initiation, response or cookie reply, already un-masked, together
+    /// with the original on-wire datagram length `wire_len`.
     fn handshake_message(
         &mut self,
         msg_type: u32,
         message: &[u8],
+        wire_len: usize,
         endpoint: Endpoint,
         now: Instant,
     );
@@ -109,11 +131,12 @@ impl Sink for Device {
         &mut self,
         msg_type: u32,
         message: &[u8],
+        wire_len: usize,
         endpoint: Endpoint,
         now: Instant,
     ) {
         self.handshake_backlog += 1;
-        self.handle_handshake_message(msg_type, message, endpoint, now);
+        self.handle_handshake_message(msg_type, message, wire_len, endpoint, now);
     }
 
     fn keypair_confirmed(&mut self, peer: &PublicKey, removed: Vec<u32>, unix_nanos: i64) {
@@ -184,12 +207,13 @@ impl Device {
         &mut self,
         msg_type: u32,
         message: &[u8],
+        wire_len: usize,
         endpoint: Endpoint,
         now: Instant,
     ) {
         match msg_type {
-            MESSAGE_INITIATION_TYPE => self.handle_initiation(message, endpoint, now),
-            MESSAGE_RESPONSE_TYPE => self.handle_response(message, endpoint, now),
+            MESSAGE_INITIATION_TYPE => self.handle_initiation(message, wire_len, endpoint, now),
+            MESSAGE_RESPONSE_TYPE => self.handle_response(message, wire_len, endpoint, now),
             MESSAGE_COOKIE_REPLY_TYPE => self.handle_cookie_reply(message, endpoint, now),
             _ => {}
         }

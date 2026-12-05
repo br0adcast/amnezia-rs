@@ -76,6 +76,12 @@ pub struct AwgParams {
     pub disable_cookies: bool,
 }
 
+impl Drop for AwgParams {
+    fn drop(&mut self) {
+        self.header_protection_key.clear();
+    }
+}
+
 impl Default for AwgParams {
     fn default() -> Self {
         AwgParams {
@@ -202,6 +208,48 @@ impl AwgParams {
         for (name, value, limit) in s_limits {
             if value as usize > limit {
                 return Err(format!("{name} ({value}) must not exceed {limit}"));
+            }
+        }
+
+        // Reject exact wire-size collisions across handshake/cookie kinds so
+        // `S1 + 148`, `S2 + 92`, and `S3 + 64` are always unambiguous.
+        let init_size = self.s1 as usize + crate::device::noise::MESSAGE_INITIATION_SIZE;
+        let resp_size = self.s2 as usize + crate::device::noise::MESSAGE_RESPONSE_SIZE;
+        let cookie_size = self.s3 as usize + crate::device::noise::MESSAGE_COOKIE_REPLY_SIZE;
+        if init_size == resp_size {
+            return Err(format!(
+                "s1 ({}) + 148 and s2 ({}) + 92 must not collide at the same wire size ({init_size})",
+                self.s1, self.s2
+            ));
+        }
+        if init_size == cookie_size {
+            return Err(format!(
+                "s1 ({}) + 148 and s3 ({}) + 64 must not collide at the same wire size ({init_size})",
+                self.s1, self.s3
+            ));
+        }
+        if resp_size == cookie_size {
+            return Err(format!(
+                "s2 ({}) + 92 and s3 ({}) + 64 must not collide at the same wire size ({resp_size})",
+                self.s2, self.s3
+            ));
+        }
+
+        // Reject `0-N` (`lo == 0 && hi > 0`) on timing and attempt ranges: `0`
+        // (i.e. `0-0`) disables the override and uses protocol defaults, while
+        // `lo == 0 && hi > 0` would permit 0 s timer spin storms or disable
+        // outgoing initiation rate-limiting (`rekey_min_timeout == 0`).
+        for (name, range) in [
+            ("rekey_after_time", self.rekey_after_time),
+            ("rekey_timeout", self.rekey_timeout),
+            ("reject_after_time", self.reject_after_time),
+            ("keepalive_timeout", self.keepalive_timeout),
+            ("max_handshake_attempts", self.max_handshake_attempts),
+        ] {
+            if !range.is_zero() && range.lo() == 0 {
+                return Err(format!(
+                    "{name} lower bound must be at least 1 when enabled (got {range})"
+                ));
             }
         }
 
@@ -802,6 +850,10 @@ pub struct Device {
     pub(super) index_table: IndexTable<IndexEntry>,
     pub(super) cookie_checker: CookieChecker,
     pub(super) ratelimiter: RateLimiter,
+    /// Separate per-source rate limiter for unauthenticated cookie reply
+    /// emission so spoofed MAC1-valid floods cannot amplify traffic or starve
+    /// legitimate peers' valid-MAC2 rate-limit buckets.
+    pub(super) cookie_ratelimiter: RateLimiter,
     pub(super) params: AwgParams,
     under_load_until: Option<Instant>,
     event_tx: EventSender,
@@ -843,11 +895,12 @@ pub struct Device {
     /// plane sets it first: the data threads' counted hand-off
     /// (`apply_data_event`), or the inline drain (`Sink::handshake_message`).
     pub(super) handshake_backlog: usize,
-    /// Generations for the two sources that have no counter of their own: the
-    /// peer table (changed only by `new_peer`/`remove_peer`) and the parameters
-    /// (changed only through `params_mut`).
+    /// Generations for the sources that have no counter of their own: the peer
+    /// table (`new_peer`/`remove_peer`), the parameters (`params_mut`), and the
+    /// static identity / MAC1 key (`set_private_key`).
     peers_generation: u64,
     params_generation: u64,
+    keys_generation: u64,
     /// The last snapshot handed out; reused while no source has moved.
     snapshot: Option<Arc<super::snapshot::Snapshot>>,
     /// Reusable buffer for the TUN read path, same reason.
@@ -895,6 +948,7 @@ impl Device {
             index_table: IndexTable::new(),
             cookie_checker: CookieChecker::new(&public_key),
             ratelimiter: RateLimiter::new(),
+            cookie_ratelimiter: RateLimiter::new(),
             params: AwgParams::default(),
             under_load_until: None,
             event_tx,
@@ -914,6 +968,7 @@ impl Device {
             handshake_backlog: 0,
             peers_generation: 0,
             params_generation: 0,
+            keys_generation: 0,
             snapshot: None,
             tun_buf: vec![0u8; crate::device::send::MAX_MESSAGE_SIZE],
             #[cfg(test)]
@@ -1034,6 +1089,7 @@ impl Device {
             index: self.index_table.generation(),
             allowed: self.allowed_ips.generation(),
             params: self.params_generation,
+            keys: self.keys_generation,
         };
         let previous = self.snapshot.take();
         if let Some(current) = previous.as_ref() {
@@ -1060,6 +1116,7 @@ impl Device {
                 Some(p) if p.generations.params == now.params => p.params.clone(),
                 _ => Arc::new(self.params.clone()),
             },
+            mac1_key: Some(self.cookie_checker.mac1_key()),
             generations: now,
         });
         self.snapshot = Some(fresh.clone());
@@ -1301,14 +1358,26 @@ impl Device {
         &self.ratelimiter
     }
 
+    /// The per-source rate limiter governing unauthenticated cookie replies.
+    pub fn cookie_ratelimiter(&self) -> &RateLimiter {
+        &self.cookie_ratelimiter
+    }
+
     /// Runs periodic rate-limiter garbage collection if due.
     pub(super) fn gc_ratelimiter_if_due(&mut self, now: Instant) {
         self.ratelimiter.gc_if_due(now);
+        self.cookie_ratelimiter.gc_if_due(now);
     }
 
     /// Next rate-limiter garbage-collection deadline, or `None` when empty.
     pub(super) fn next_ratelimiter_gc_deadline(&self) -> Option<Instant> {
-        self.ratelimiter.next_gc_deadline()
+        match (
+            self.ratelimiter.next_gc_deadline(),
+            self.cookie_ratelimiter.next_gc_deadline(),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// The MTU the data path pads to, if a TUN device is attached: the TUN's,
@@ -1458,6 +1527,7 @@ impl Device {
         self.public_key = public_key;
         self.cookie_checker.clear();
         self.cookie_checker = CookieChecker::new(&public_key);
+        self.keys_generation = self.keys_generation.wrapping_add(1);
 
         let keys: Vec<PublicKey> = self.peers.keys().copied().collect();
         let params = &self.params;
@@ -2070,9 +2140,11 @@ mod tests {
         for _ in 0..=QUEUE_HANDSHAKE_SIZE / 8 {
             assert!(device.data.admit_handshake());
         }
+        let wire_len = message.len();
         device.apply_data_event(DataEvent::HandshakeMessage {
             msg_type: MESSAGE_INITIATION_TYPE,
             packet: message,
+            wire_len,
             endpoint,
             now: Instant::now(),
         });
@@ -2093,6 +2165,7 @@ mod tests {
             device.apply_data_event(DataEvent::HandshakeMessage {
                 msg_type: MESSAGE_INITIATION_TYPE,
                 packet: message.clone(),
+                wire_len: message.len(),
                 endpoint: endpoint.clone(),
                 now: Instant::now(),
             });
@@ -2112,6 +2185,7 @@ mod tests {
             device.apply_data_event(DataEvent::HandshakeMessage {
                 msg_type: MESSAGE_INITIATION_TYPE,
                 packet: message.clone(),
+                wire_len: message.len(),
                 endpoint: endpoint.clone(),
                 now: Instant::now(),
             })
@@ -2903,5 +2977,94 @@ mod peer_handles {
             !got.contains("::ffff:"),
             "ipc_get must not emit IPv4-mapped IPv6 address:\n{got}"
         );
+    }
+
+    #[test]
+    fn awg_params_validate_rejects_handshake_size_collisions() {
+        // S1 + 148 == S2 + 92 (16 + 148 == 72 + 92 == 164)
+        let mut p = AwgParams::default();
+        p.s1 = 16;
+        p.s2 = 72;
+        assert!(
+            p.validate().unwrap_err().contains("collide"),
+            "S1+148 == S2+92 must be rejected"
+        );
+
+        // S1 + 148 == S3 + 64 (16 + 148 == 100 + 64 == 164)
+        let mut p = AwgParams::default();
+        p.s1 = 16;
+        p.s3 = 100;
+        assert!(
+            p.validate().unwrap_err().contains("collide"),
+            "S1+148 == S3+64 must be rejected"
+        );
+
+        // S2 + 92 == S3 + 64 (16 + 92 == 44 + 64 == 108)
+        let mut p = AwgParams::default();
+        p.s2 = 16;
+        p.s3 = 44;
+        assert!(
+            p.validate().unwrap_err().contains("collide"),
+            "S2+92 == S3+64 must be rejected"
+        );
+
+        // Distinct wire sizes remain accepted (including defaults).
+        assert!(AwgParams::default().validate().is_ok());
+        let mut ok = AwgParams::default();
+        ok.s1 = 16;
+        ok.s2 = 24;
+        ok.s3 = 32;
+        ok.s4 = 20;
+        assert!(ok.validate().is_ok());
+    }
+
+    #[test]
+    fn awg_params_validate_rejects_zero_lower_bound_timing_ranges() {
+        const ZERO_FIVE: UintRange = UintRange::from_u32(0, 5);
+        for (name, setter) in [
+            (
+                "rekey_after_time",
+                (|p: &mut AwgParams| p.rekey_after_time = ZERO_FIVE) as fn(&mut AwgParams),
+            ),
+            ("rekey_timeout", |p| p.rekey_timeout = ZERO_FIVE),
+            ("reject_after_time", |p| p.reject_after_time = ZERO_FIVE),
+            ("keepalive_timeout", |p| p.keepalive_timeout = ZERO_FIVE),
+            ("max_handshake_attempts", |p| {
+                p.max_handshake_attempts = ZERO_FIVE
+            }),
+        ] {
+            let mut p = AwgParams::default();
+            setter(&mut p);
+            let err = p.validate().unwrap_err();
+            assert!(
+                err.contains(name),
+                "expected {name} in validation error, got: {err}"
+            );
+        }
+
+        // `0` (disabled) and `1-5` (positive lower bound) are accepted;
+        // `content_padding_addition` may still start at 0 (`0-100`).
+        let mut valid = AwgParams::default();
+        valid.rekey_after_time = UintRange::from_u32(1, 5);
+        valid.rekey_timeout = UintRange::from_u32(1, 5);
+        valid.reject_after_time = UintRange::from_u32(1, 5);
+        valid.keepalive_timeout = UintRange::from_u32(1, 5);
+        valid.max_handshake_attempts = UintRange::from_u32(1, 5);
+        valid.content_padding_addition = UintRange::from_u32(0, 100);
+        assert!(valid.validate().is_ok());
+    }
+
+    #[test]
+    fn awg_params_debug_redacts_header_protection_key() {
+        let hp = HeaderCipherKey::from_bytes([0x5a; 32]);
+        let hex = hp.to_hex();
+        let mut p = AwgParams::default();
+        p.header_protection_key = hp;
+        let dbg = format!("{p:?}");
+        assert!(
+            !dbg.contains(&hex),
+            "AwgParams Debug leaked header_protection_key: {dbg}"
+        );
+        assert!(dbg.contains("<redacted>"));
     }
 }

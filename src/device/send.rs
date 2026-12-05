@@ -45,7 +45,7 @@ use super::noise::{
     MESSAGE_COOKIE_REPLY_SIZE, MESSAGE_INITIATION_SIZE, MESSAGE_RESPONSE_SIZE,
     MESSAGE_TRANSPORT_HEADER_SIZE, MESSAGE_TRANSPORT_SIZE,
 };
-use super::peer::{Keypair, Peer, PeerName};
+use super::peer::{max_udp_window, Keypair, Peer, PeerName};
 use super::pool::Pool;
 use super::sink::Sink;
 use super::snapshot::Snapshot;
@@ -125,14 +125,32 @@ fn build_handshake_datagram(
     kind: MessageKind,
     message: &[u8],
 ) -> Vec<u8> {
+    build_handshake_datagram_bounded(params, udp_window, kind, message, None)
+}
+
+/// [`build_handshake_datagram`] with an optional hard ceiling `max_wire_len` on
+/// the resulting wire length from random trailers (used for unauthenticated
+/// cookie replies so random trailers never amplify beyond the triggering
+/// datagram).
+fn build_handshake_datagram_bounded(
+    params: &AwgParams,
+    udp_window: u32,
+    kind: MessageKind,
+    message: &[u8],
+    max_wire_len: Option<usize>,
+) -> Vec<u8> {
     let cfg = HeaderConfig::with_udp_window(params, udp_window);
     let pad = cfg.padding_len(kind);
-    let max_trailer = MAX_UDP_PAYLOAD_V4.saturating_sub(pad + message.len());
+    let base_len = pad + message.len();
+    let mut max_trailer = MAX_UDP_PAYLOAD_V4.saturating_sub(base_len);
+    if let Some(cap) = max_wire_len {
+        max_trailer = max_trailer.min(cap.saturating_sub(base_len));
+    }
     let trailer_len = cfg.trailer_len_random(kind, message.len()).min(max_trailer);
 
-    let mut buf = vec![0u8; pad + message.len() + trailer_len];
+    let mut buf = vec![0u8; base_len + trailer_len];
     fill_crypto_random(&mut buf[..pad]);
-    buf[pad..pad + message.len()].copy_from_slice(message);
+    buf[pad..base_len].copy_from_slice(message);
 
     if !params.header_protection_key.is_zero() {
         let (pad_slice, rest) = buf.split_at_mut(pad);
@@ -142,7 +160,7 @@ fn build_handshake_datagram(
             &mut rest[..message.len()],
         );
     }
-    fill_crypto_random(&mut buf[pad + message.len()..]);
+    fill_crypto_random(&mut buf[base_len..]);
     buf
 }
 
@@ -467,8 +485,9 @@ fn encrypt_and_send<S: Sink>(
     mut container: Vec<Vec<u8>>,
 ) -> bool {
     let now = Instant::now();
-    let mtu = io.tun.map(|tun| tun.mtu() as usize).unwrap_or(0);
-    let plan = plan_seal(snapshot.params(), peer, &container);
+    let tun_mtu = io.tun.map(|tun| tun.mtu());
+    let mtu = tun_mtu.unwrap_or(0) as usize;
+    let plan = plan_seal_with_mtu(snapshot.params(), peer, &container, tun_mtu);
     let complete = plan.granted == container.len();
     if !complete {
         let ungranted = container.split_off(plan.granted);
@@ -549,6 +568,9 @@ fn finish_send<S: Sink>(
             false
         }
         Err(err) => {
+            if err.raw_os_error() == Some(libc::EMSGSIZE) {
+                peer.set_udp_window(DEFAULT_UDP_WINDOW);
+            }
             io.logger.errorf(format_args!(
                 "{} - Failed to send data packets: {err}",
                 PeerName(peer_key)
@@ -657,7 +679,17 @@ fn max_wire_for_peer(peer: &Peer) -> usize {
 /// The in-order half of `RoutineEncryption` (`send.go:582-641`): claim the
 /// container's nonces in one step, then grow the peer's UDP window for the
 /// granted packets so nonces stay contiguous whichever thread seals them.
+#[cfg(test)]
 fn plan_seal(params: &AwgParams, peer: &Peer, container: &[Vec<u8>]) -> SealPlan {
+    plan_seal_with_mtu(params, peer, container, None)
+}
+
+fn plan_seal_with_mtu(
+    params: &AwgParams,
+    peer: &Peer,
+    container: &[Vec<u8>],
+    tun_mtu: Option<u32>,
+) -> SealPlan {
     // An `Arc` rather than a borrow: the slot lock is released at once, and the
     // nonce counter inside the pair is atomic, so claiming nonces needs no lock.
     let keypair = peer.current_keypair();
@@ -665,23 +697,23 @@ fn plan_seal(params: &AwgParams, peer: &Peer, container: &[Vec<u8>]) -> SealPlan
         .as_ref()
         .map_or((0, 0), |keypair| keypair.allocate_nonces(container.len()));
     let max_wire = max_wire_for_peer(peer);
+    let window_cap = max_udp_window(tun_mtu, params);
 
     // `send.go:584-587`: Go grows the peer's UDP window per element
     // (`S4 + MessageTransportSize + len(packet)`) *before* choosing that
-    // element's padding. Replaying the running max lets each element see
-    // exactly the window Go would, skipping elements that exceed `max_wire`
-    // (e.g. after a live `s4` increase).
-    let mut running = peer.udp_window();
+    // element's padding, capped at `window_cap` so oversized packets cannot
+    // blackhole PMTU or amplify random trailers/padding.
+    let mut running = peer.udp_window().min(window_cap);
     let mut windows: Vec<u32> = Vec::with_capacity(granted);
     for packet in &container[..granted] {
         let packet_size = params.s4 as usize + MESSAGE_TRANSPORT_SIZE + packet.len();
         if packet_size <= max_wire {
-            running = running.max(packet_size as u32);
+            running = running.max((packet_size as u32).min(window_cap));
         }
         windows.push(running);
     }
     if granted > 0 {
-        peer.grow_udp_window(running);
+        peer.grow_udp_window_bounded(running, window_cap);
     }
 
     SealPlan {
@@ -1280,8 +1312,9 @@ impl Transmit for Pipeline {
         mut container: Vec<Vec<u8>>,
     ) -> bool {
         let now = Instant::now();
-        let mtu = io.tun.map(|tun| tun.mtu() as usize).unwrap_or(0);
-        let plan = plan_seal(snapshot.params(), peer, &container);
+        let tun_mtu = io.tun.map(|tun| tun.mtu());
+        let mtu = tun_mtu.unwrap_or(0) as usize;
+        let plan = plan_seal_with_mtu(snapshot.params(), peer, &container, tun_mtu);
         let complete = plan.granted == container.len();
         if !complete {
             let ungranted = container.split_off(plan.granted);
@@ -1403,12 +1436,12 @@ impl Device {
             Err(_) => return,
         };
 
-        let local_static = self.private_key;
         let msg_type = self.params.h1.pick_one_random();
+        let window_cap = max_udp_window(self.mtu(), &self.params);
         let udp_window = self
             .peers
             .get(peer_key)
-            .map(|peer| peer.udp_window())
+            .map(|peer| peer.udp_window().min(window_cap))
             .unwrap_or(DEFAULT_UDP_WINDOW);
         let message = {
             let Some(peer) = self.peers.get(peer_key) else {
@@ -1418,7 +1451,7 @@ impl Device {
             peer.set_last_sent_handshake(now);
             match peer
                 .handshake_mut()
-                .create_initiation(&local_static, msg_type, index)
+                .create_initiation(&self.private_key, msg_type, index)
             {
                 Ok(msg) => {
                     let mut packet = msg.to_bytes().to_vec();
@@ -1443,13 +1476,9 @@ impl Device {
 
         // `send.go:137-147`: I1-I5 standalone obfuscated datagrams then junk.
         let mut send_buffer = {
-            // Deliberately not `params_mut()`: the I1-I5 chains only advance their
-            // own random state here, the configuration does not change, and
-            // bumping the parameter generation would make every handshake
-            // republish (and re-parse) the obfuscation parameters.
-            let params = &mut self.params;
+            let params = &self.params;
             let mut bufs: Vec<Vec<u8>> = Vec::new();
-            for chain in params.ipackets.iter_mut().flatten() {
+            for chain in params.ipackets.iter().flatten() {
                 let mut buf = vec![0u8; chain.obfuscated_len(0)];
                 chain.obfuscate(&mut buf, &[]);
                 bufs.push(buf);
@@ -1467,6 +1496,11 @@ impl Device {
             MessageKind::Initiation,
             &message,
         ));
+
+        // Publish the newly registered handshake index before the initiation
+        // leaves the socket so worker RX threads immediately recognize replies
+        // (cookies and responses) targeting `index`.
+        self.publish_snapshot();
 
         if let Some(endpoint) = self.peers.get(peer_key).and_then(|p| p.endpoint()) {
             if let Err(err) = self.send_peer_buffers(peer_key, &send_buffer, &endpoint) {
@@ -1504,10 +1538,11 @@ impl Device {
         };
 
         let msg_type = self.params.h2.pick_one_random();
+        let window_cap = max_udp_window(self.mtu(), &self.params);
         let udp_window = self
             .peers
             .get(peer_key)
-            .map(|peer| peer.udp_window())
+            .map(|peer| peer.udp_window().min(window_cap))
             .unwrap_or(DEFAULT_UDP_WINDOW);
         let message = {
             let Some(peer) = self.peers.get(peer_key) else {
@@ -1544,6 +1579,11 @@ impl Device {
 
         let datagram =
             build_handshake_datagram(&self.params, udp_window, MessageKind::Response, &message);
+        // Publish the newly registered handshake index before the initiation
+        // leaves the socket so worker RX threads immediately recognize replies
+        // (cookies and responses) targeting `index`.
+        self.publish_snapshot();
+
         if let Some(endpoint) = self.peers.get(peer_key).and_then(|p| p.endpoint()) {
             if let Err(err) = self.send_peer_buffers(peer_key, &[datagram], &endpoint) {
                 self.logger.errorf(format_args!(
@@ -1560,6 +1600,28 @@ impl Device {
     /// The reply's receiver is the initiation's `Sender` field and its AAD is
     /// the message MAC1, exactly as in `cookie.go`.
     pub fn send_handshake_cookie(&mut self, packet: &[u8], endpoint: &Endpoint, now: Instant) {
+        self.send_handshake_cookie_bounded(packet, packet.len(), endpoint, now);
+    }
+
+    /// Rate-limited, amplification-bounded cookie reply emitter.
+    ///
+    /// Caps random trailers so the cookie reply wire length never exceeds
+    /// `triggering_len` via trailer, and applies `self.cookie_ratelimiter` per
+    /// source IPv4 `/32` or IPv6 `/64` so spoofed `MAC1`-valid floods cannot
+    /// reflect amplified traffic.
+    pub(super) fn send_handshake_cookie_bounded(
+        &mut self,
+        packet: &[u8],
+        triggering_len: usize,
+        endpoint: &Endpoint,
+        now: Instant,
+    ) {
+        if !self
+            .cookie_ratelimiter
+            .allow(endpoint.to_socket_addr().ip(), now)
+        {
+            return;
+        }
         self.logger.verbosef(format_args!(
             "Sending cookie response for denied handshake message for {}",
             endpoint.to_socket_addr()
@@ -1582,11 +1644,12 @@ impl Device {
             }
         };
         let bytes = reply.to_bytes().to_vec();
-        let datagram = build_handshake_datagram(
+        let datagram = build_handshake_datagram_bounded(
             &self.params,
             DEFAULT_UDP_WINDOW,
             MessageKind::Cookie,
             &bytes,
+            Some(triggering_len),
         );
         if let Some(bind) = self.bind.as_ref() {
             // Go does not report this one either: the initiator retries.
@@ -1838,18 +1901,17 @@ mod tests {
     use crate::util::UintRange;
 
     fn awg_params() -> AwgParams {
-        AwgParams {
-            h1: UintRange::from_u32(100, 200),
-            h2: UintRange::from_u32(300, 400),
-            h3: UintRange::from_u32(500, 600),
-            h4: UintRange::from_u32(700, 800),
-            s1: 16,
-            s2: 16,
-            s3: 16,
-            s4: 16,
-            header_protection_key: HeaderCipherKey::from_bytes([0x42u8; 32]),
-            ..AwgParams::default()
-        }
+        let mut p = AwgParams::default();
+        p.h1 = UintRange::from_u32(100, 200);
+        p.h2 = UintRange::from_u32(300, 400);
+        p.h3 = UintRange::from_u32(500, 600);
+        p.h4 = UintRange::from_u32(700, 800);
+        p.s1 = 16;
+        p.s2 = 16;
+        p.s3 = 16;
+        p.s4 = 16;
+        p.header_protection_key = HeaderCipherKey::from_bytes([0x42u8; 32]);
+        p
     }
 
     fn type_hash(params: &AwgParams, datagram: &[u8]) -> [u8; 4] {
@@ -1904,18 +1966,14 @@ mod tests {
         let disabled = AwgParams::default();
         assert_eq!(random_padding_addition(&disabled, 500, 100), -1);
 
-        let fixed = AwgParams {
-            content_padding_addition: UintRange::from_u32(10, 10),
-            ..AwgParams::default()
-        };
+        let mut fixed = AwgParams::default();
+        fixed.content_padding_addition = UintRange::from_u32(10, 10);
         assert_eq!(random_padding_addition(&fixed, 500, 100), 10);
         assert_eq!(random_padding_addition(&fixed, 100, 100), 0);
         assert_eq!(random_padding_addition(&fixed, 50, 100), 0);
 
-        let big = AwgParams {
-            content_padding_addition: UintRange::from_u32(1000, 1000),
-            ..AwgParams::default()
-        };
+        let mut big = AwgParams::default();
+        big.content_padding_addition = UintRange::from_u32(1000, 1000);
         // Clamped to the remaining window space.
         assert_eq!(random_padding_addition(&big, 500, 100), 400);
     }
@@ -1924,10 +1982,8 @@ mod tests {
     /// a buffer held before survives, not even in the content padding.
     #[test]
     fn sealing_into_reused_buffers_leaves_nothing_of_them() {
-        let params = AwgParams {
-            content_padding_addition: UintRange::from_u32(7, 7),
-            ..awg_params()
-        };
+        let mut params = awg_params();
+        params.content_padding_addition = UintRange::from_u32(7, 7);
         let mut device = Device::new(None, None, crate::device::device::Logger::new());
         let peer_key = PublicKey::from_bytes([9u8; 32]);
         device.new_peer(peer_key).unwrap();
@@ -1984,10 +2040,8 @@ mod tests {
 
     #[test]
     fn transport_datagram_places_s4_header_and_protects_header_only() {
-        let params = AwgParams {
-            content_padding_addition: UintRange::from_u32(7, 7),
-            ..awg_params()
-        };
+        let mut params = awg_params();
+        params.content_padding_addition = UintRange::from_u32(7, 7);
         let mut device = Device::new(None, None, crate::device::device::Logger::new());
         let peer_key = PublicKey::from_bytes([9u8; 32]);
         device.new_peer(peer_key).unwrap();
@@ -2553,18 +2607,16 @@ mod tests {
     /// response size so the receiver classifies it as transport, not response.
     #[test]
     fn transport_packet_of_response_exact_size_arrives_when_s2_equals_s4_plus_4() {
-        let params = AwgParams {
-            s1: 40,
-            s2: 24,
-            s3: 60,
-            s4: 20,
-            h1: UintRange::from_u32(1, 1),
-            h2: UintRange::from_u32(5, u32::MAX),
-            h3: UintRange::from_u32(2, 2),
-            h4: UintRange::from_u32(3, 3),
-            random_trailers: false,
-            ..AwgParams::default()
-        };
+        let mut params = AwgParams::default();
+        params.s1 = 40;
+        params.s2 = 24;
+        params.s3 = 60;
+        params.s4 = 20;
+        params.h1 = UintRange::from_u32(1, 1);
+        params.h2 = UintRange::from_u32(5, u32::MAX);
+        params.h3 = UintRange::from_u32(2, 2);
+        params.h4 = UintRange::from_u32(3, 3);
+        params.random_trailers = false;
         params.validate().unwrap();
 
         let mut device = Device::new(None, None, Logger::new());
@@ -2630,14 +2682,12 @@ mod tests {
 
     #[test]
     fn handshake_sized_padding_handles_single_stacked_and_random_trailers() {
-        let mut params = AwgParams {
-            s1: 40, // 188
-            s2: 24, // 116
-            s3: 68, // 132 (stacked 16 bytes above 116!)
-            s4: 20,
-            random_trailers: false,
-            ..AwgParams::default()
-        };
+        let mut params = AwgParams::default();
+        params.s1 = 40; // 188
+        params.s2 = 24; // 116
+        params.s3 = 68; // 132 (stacked 16 bytes above 116!)
+        params.s4 = 20;
+        params.random_trailers = false;
         assert_eq!(handshake_sized_padding(&params, 100), 0);
         // 116 matches S2+92, +16 = 132 matches S3+64, +32 = 148 is clear.
         assert_eq!(handshake_sized_padding(&params, 116), 32);
@@ -2654,20 +2704,18 @@ mod tests {
         // content_padding_addition yields 0), a transport packet can hit S2+92.
         // The sender must still pad off exact handshake sizes so unpatched Go
         // receivers never misclassify it as a handshake response.
-        let params = AwgParams {
-            s1: 40,
-            s2: 24,
-            s3: 60,
-            s4: 20,
-            h1: UintRange::from_u32(1, 1),
-            h2: UintRange::from_u32(5, u32::MAX),
-            h3: UintRange::from_u32(2, 2),
-            h4: UintRange::from_u32(3, 3),
-            random_trailers: true,
-            // Zero content padding addition triggers exact size without random trailer draw.
-            content_padding_addition: UintRange::from_u32(12, 12),
-            ..AwgParams::default()
-        };
+        let mut params = AwgParams::default();
+        params.s1 = 40;
+        params.s2 = 24;
+        params.s3 = 60;
+        params.s4 = 20;
+        params.h1 = UintRange::from_u32(1, 1);
+        params.h2 = UintRange::from_u32(5, u32::MAX);
+        params.h3 = UintRange::from_u32(2, 2);
+        params.h4 = UintRange::from_u32(3, 3);
+        params.random_trailers = true;
+        // Zero content padding addition triggers exact size without random trailer draw.
+        params.content_padding_addition = UintRange::from_u32(12, 12);
         params.validate().unwrap();
 
         let mut device = Device::new(None, None, Logger::new());
@@ -2754,10 +2802,8 @@ mod tests {
 
     #[test]
     fn seal_packets_respects_ipv4_and_ipv6_udp_payload_limits() {
-        let params = AwgParams {
-            s4: 64500,
-            ..AwgParams::default()
-        };
+        let mut params = AwgParams::default();
+        params.s4 = 64500;
         params.validate().unwrap();
 
         for (endpoint_str, payload_len, expect_sent, max_len) in [
@@ -2819,12 +2865,10 @@ mod tests {
         // S1 = 65355 -> S1 + 148 = 65503 (4 bytes below IPv4 UDP max 65507).
         // Adding 16 would exceed 65507, so bounded padding must add 1..=4 bytes
         // instead of clamping back to 0 (which would stay at 65503).
-        let params = AwgParams {
-            s1: 65355,
-            s4: 64500,
-            random_trailers: false,
-            ..AwgParams::default()
-        };
+        let mut params = AwgParams::default();
+        params.s1 = 65355;
+        params.s4 = 64500;
+        params.random_trailers = false;
         params.validate().unwrap();
         let mut device = Device::new(None, None, Logger::new());
         *device.params_mut() = params.clone();
@@ -2865,13 +2909,12 @@ mod tests {
     #[test]
     fn device_new_handshake_index_avoids_h1_h3_ranges() {
         let mut device = Device::new(None, None, Logger::new());
-        *device.params_mut() = AwgParams {
-            h1: UintRange::from_u32(0, 1 << 30),
-            h2: UintRange::from_u32((1 << 30) + 1, 1 << 31),
-            h3: UintRange::from_u32((1 << 31) + 1, 3 << 30),
-            h4: UintRange::from_u32((3 << 30) + 1, u32::MAX),
-            ..AwgParams::default()
-        };
+        let mut params = AwgParams::default();
+        params.h1 = UintRange::from_u32(0, 1 << 30);
+        params.h2 = UintRange::from_u32((1 << 30) + 1, 1 << 31);
+        params.h3 = UintRange::from_u32((1 << 31) + 1, 3 << 30);
+        params.h4 = UintRange::from_u32((3 << 30) + 1, u32::MAX);
+        *device.params_mut() = params;
         let peer_key = PublicKey::from_bytes([0x22u8; 32]);
         for _ in 0..1000 {
             let index = device.new_handshake_index(peer_key).unwrap();

@@ -161,7 +161,11 @@ impl InputKind {
 }
 
 /// The result of [`convert`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Redacts `config` in [`fmt::Debug`] and volatile-zeros its backing bytes on
+/// [`Drop`] so converted private keys and preshared keys do not linger in
+/// memory or diagnostic output.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Conversion {
     /// What was read.
     pub input: InputKind,
@@ -175,6 +179,23 @@ pub struct Conversion {
     pub addresses: Vec<String>,
 }
 
+impl fmt::Debug for Conversion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Conversion")
+            .field("input", &self.input)
+            .field("config", &"<redacted>")
+            .field("mtu", &self.mtu)
+            .field("addresses", &self.addresses)
+            .finish()
+    }
+}
+
+impl Drop for Conversion {
+    fn drop(&mut self) {
+        crate::util::volatile_zero_string(&mut self.config);
+    }
+}
+
 /// Converts what the AmneziaVPN app issues into a `--config` file, validated
 /// through the daemon's own parser. `keep_mtu` writes the profile's MTU as
 /// the first line; without it the MTU is only reported.
@@ -186,9 +207,9 @@ pub fn convert(input: &str, keep_mtu: bool) -> Result<Conversion, ConvertError> 
         )));
     }
     let text = input.strip_prefix('\u{feff}').unwrap_or(input).trim();
-    let unpacked: String;
+    let unpacked: crate::util::ZeroizeGuard<String>;
     let (from_key, text) = if text.starts_with(vpn_key::PREFIX) {
-        unpacked = vpn_key::unpack(text)?;
+        unpacked = crate::util::ZeroizeGuard::new(vpn_key::unpack(text)?);
         let stripped = unpacked.strip_prefix('\u{feff}').unwrap_or(&unpacked);
         (true, stripped.trim())
     } else {
@@ -219,7 +240,7 @@ fn convert_json(
     let protocol = locate_protocol_config(root)?;
     let client = locate_client_config(protocol)?;
     let mtu = export_mtu(&client, protocol)?;
-    let uapi = build_uapi(&client, protocol)?;
+    let uapi = crate::util::ZeroizeGuard::new(build_uapi(&client, protocol)?);
     let addresses = tunnel_addresses(&client, protocol)?;
     emit_and_validate(input, mtu, &uapi, addresses, keep_mtu)
 }
@@ -239,7 +260,7 @@ fn convert_native_conf(
             })?,
         None => None,
     };
-    let uapi = build_native_conf_uapi(conf)?;
+    let uapi = crate::util::ZeroizeGuard::new(build_native_conf_uapi(conf)?);
     let addresses = conf
         .interface
         .addresses
@@ -349,7 +370,8 @@ pub fn convert_amnezia_json(json_text: &str) -> Result<String, ConvertError> {
     if is_subscription(&root) {
         return Err(ConvertError::Invalid(SUBSCRIPTION.to_string()));
     }
-    Ok(convert_json(&root, InputKind::AmneziaJson, true)?.config)
+    let mut conversion = convert_json(&root, InputKind::AmneziaJson, true)?;
+    Ok(std::mem::take(&mut conversion.config))
 }
 
 /// The export's MTU: `mtu` in the client config, which
@@ -1394,7 +1416,8 @@ allowed_ip=::/0\n"
         // as the golden tests above also assert.
         let json =
             client_json(r#","persistent_keep_alive":"25","Jc":"5","allowed_ips":["0.0.0.0/0"]"#);
-        let config = convert(&json, true).unwrap().config;
+        let conversion = convert(&json, true).unwrap();
+        let config = &conversion.config;
         for needle in [
             "jc=5\n",
             "persistent_keepalive_interval=25\n",
@@ -1472,8 +1495,8 @@ allowed_ip=::/0\n"
         assert_eq!(kept.config, format!("mtu=1376\n{}", expected_profile()));
         let left_out = convert(&conf, false).unwrap();
         assert_eq!(
-            (left_out.config, left_out.mtu),
-            (expected_profile(), Some(1376))
+            (left_out.config.as_str(), left_out.mtu),
+            (expected_profile().as_str(), Some(1376))
         );
     }
 
@@ -1537,7 +1560,8 @@ allowed_ip=::/0\n"
                 "Endpoint = 192.0.2.1:51820",
                 &format!("Endpoint = {endpoint}"),
             );
-            let config = convert(&text, true).unwrap().config;
+            let conversion = convert(&text, true).unwrap();
+            let config = &conversion.config;
             assert!(
                 config.contains(&format!("\nendpoint={expected}\n")),
                 "{endpoint}: {config}"
@@ -2405,5 +2429,62 @@ allowed_ip=::/0\n"
             let err = convert(bad_vpn, true).unwrap_err();
             assert_eq!(err.to_string(), "the vpn:// key is not valid base64");
         }
+    }
+
+    #[test]
+    fn conversion_and_native_conf_debug_redact_secret_keys() {
+        let priv_b64 = seq_b64(0x10);
+        let pub_b64 = seq_b64(0x20);
+        let psk_b64 = seq_b64(0x30);
+        let hp_b64 = seq_b64(0x40);
+        let conf_text = format!(
+            "[Interface]\n\
+             PrivateKey = {priv_b64}\n\
+             HeaderProtectionKey = {hp_b64}\n\
+             S1 = 16\n\
+             S2 = 24\n\
+             S3 = 32\n\
+             S4 = 20\n\
+             [Peer]\n\
+             PublicKey = {pub_b64}\n\
+             PresharedKey = {psk_b64}\n\
+             Endpoint = 192.0.2.1:51820\n\
+             AllowedIPs = 10.0.0.0/24\n"
+        );
+
+        let parsed = native_conf::read(&conf_text).unwrap();
+        let parsed_dbg = format!("{parsed:?}");
+        assert!(
+            !parsed_dbg.contains(&priv_b64),
+            "leaked PrivateKey: {parsed_dbg}"
+        );
+        assert!(
+            !parsed_dbg.contains(&psk_b64),
+            "leaked PresharedKey: {parsed_dbg}"
+        );
+        assert!(
+            !parsed_dbg.contains(&hp_b64),
+            "leaked HeaderProtectionKey: {parsed_dbg}"
+        );
+        assert!(parsed_dbg.contains("<redacted>"));
+
+        let conv = convert(&conf_text, true).unwrap();
+        let conv_dbg = format!("{conv:?}");
+        let priv_hex = key_to_hex(&priv_b64, "private key").unwrap();
+        let psk_hex = key_to_hex(&psk_b64, "preshared key").unwrap();
+        let hp_hex = key_to_hex(&hp_b64, "header protection key").unwrap();
+        assert!(
+            !conv_dbg.contains(&priv_hex),
+            "leaked private_key: {conv_dbg}"
+        );
+        assert!(
+            !conv_dbg.contains(&psk_hex),
+            "leaked preshared_key: {conv_dbg}"
+        );
+        assert!(
+            !conv_dbg.contains(&hp_hex),
+            "leaked header_protection_key: {conv_dbg}"
+        );
+        assert!(conv_dbg.contains("<redacted>"));
     }
 }

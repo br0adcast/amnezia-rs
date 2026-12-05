@@ -23,9 +23,9 @@ harness = false
 [dependencies]
 libc = "=0.2.189"
 x25519-dalek = "=3.0.0"
-chacha20poly1305 = "=0.11.0"
-chacha20 = "=0.10.2"
-blake2 = "=0.11.0"
+chacha20poly1305 = { version = "=0.11.0", features = ["zeroize"] }
+chacha20 = { version = "=0.10.2", features = ["zeroize"] }
+blake2 = { version = "=0.11.0", features = ["zeroize"] }
 getrandom = "=0.4.3"
 dlmalloc = { version = "=0.2.14", features = ["global"] }
 # zlib for `vpn://` keys (Qt's qCompress), used only by `convert`.
@@ -35,7 +35,7 @@ miniz_oxide = "=0.9.1"
 serde_json = "=1.0.151"
 # Reference for the tests of our own Poly1305 (already in the tree through
 # chacha20poly1305).
-poly1305 = "=0.9.1"
+poly1305 = { version = "=0.9.1", features = ["zeroize"] }
 
 # Release profile for the shipped musl static binary (size budget <= 5 MiB).
 # `panic = "abort"` is scoped here so the test profile keeps unwind semantics.
