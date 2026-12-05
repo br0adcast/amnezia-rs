@@ -75,6 +75,10 @@ case "$op" in
     -L) ;;
     -C) grep -qxF "$table $*" "$rules" ;;
     -A)
+        if [ "${FLOW_REFUSE_V4_SNAT:-0}" = 1 ] && [ "${0##*/}" = iptables-legacy ] \
+                && [ "$table" = nat ]; then
+            case "$*" in *"-j SNAT"*) exit 1 ;; esac
+        fi
         if [ "${FLOW_REFUSE_V6_MASQ:-0}" = 1 ] && [ "${0##*/}" = ip6tables-legacy ] \
                 && [ "$table" = nat ]; then
             case "$*" in *MASQUERADE*) exit 1 ;; esac
@@ -84,7 +88,9 @@ case "$op" in
         fi
         echo "$table $*" >> "$rules"
         ;;
-    -D) grep -qxF "$table $*" "$rules" || exit 1
+    -D)
+        if [ -n "${FLOW_IPT_OPS:-}" ]; then echo "${0##*/} -t $table -D $*" >> "$FLOW_IPT_OPS"; fi
+        grep -qxF "$table $*" "$rules" || exit 1
         grep -vxF "$table $*" "$rules" > "$rules.new"
         mv "$rules.new" "$rules" ;;
     -S) sed -n "s/^$table \($1 \)/-A \1/p" "$rules" ;;
@@ -108,9 +114,17 @@ flow_gw6="default via fe80::1 dev awgflowveth"
 flow_exact4=""
 flow_exact6=""
 flow_addr_mode=""
+flow_route6_fail_iface=0
 ip() {
     case "$*" in
-        "link show "*) [ -f "$FLOW_DIR/link.$3" ] ;;
+        "link show "*)
+            if [ -n "${FLOW_PAUSE_BEFORE_DAEMON:-}" ] && [ ! -e "$FLOW_PAUSE_BEFORE_DAEMON" ]; then
+                sh -c 'echo $PPID' > "$FLOW_PAUSE_BEFORE_DAEMON.tmp"
+                mv "$FLOW_PAUSE_BEFORE_DAEMON.tmp" "$FLOW_PAUSE_BEFORE_DAEMON"
+                sleep 0.4
+            fi
+            [ -f "$FLOW_DIR/link.$3" ]
+            ;;
         "-o link show "*) [ -f "$FLOW_DIR/link.$4" ] ;;
         "link set "*" up") [ -f "$FLOW_DIR/link.$3" ] ;;
         "addr add "*)
@@ -119,6 +133,11 @@ ip() {
                 eexist_bb) echo "ip: RTNETLINK answers: File exists" >&2; return 2 ;;
                 eexist_ipr2) echo "Error: ipv4: Address already assigned." >&2; return 2 ;;
                 bad) echo "Error: invalid prefix $3" >&2; return 1 ;;
+                fail_v6)
+                    case "$3" in
+                        *:*) echo "RTNETLINK answers: Invalid argument" >&2; return 2 ;;
+                    esac
+                    ;;
             esac
             case "$3" in
                 *'*'*|*'?'*|*,*) echo "Error: invalid prefix $3" >&2; return 1 ;;
@@ -144,6 +163,14 @@ ip() {
         "-6 addr show dev "*" scope global") [ "$flow_v6" = 0 ] || echo "inet6 fd00::2/128 scope global" ;;
         *"addr show dev "*" scope global") [ "$flow_v6" = 0 ] || echo "inet6 fd00::2/128" ;;
         "route replace "*|"-6 route replace "*)
+            if [ "$flow_route6_fail_iface" = 1 ]; then
+                case "$*" in
+                    "-6 route replace "*" dev awgflow0")
+                        echo "RTNETLINK answers: Permission denied" >&2
+                        return 2
+                        ;;
+                esac
+            fi
             if [ -n "${FLOW_ROUTES:-}" ]; then echo "$*" >> "$FLOW_ROUTES"; fi
             ;;
     esac
@@ -797,6 +824,159 @@ check_has "underlay6_if MTU: exit code" "rc=0" "$FLOW_DIR/v6_underlay_mtu"
 check_has "underlay6_if MTU: uses ethv6 1400" "underlay 1400, outer headers 48" "$FLOW_DIR/v6_underlay_mtu"
 flow_gw4="default via 172.30.0.1 dev awgflowveth"
 flow_gw6="default via fe80::1 dev awgflowveth"
+
+# --- Issue #62 regression tests ---
+
+# 1. IPv4-mapped IPv6 endpoint ([::ffff:198.51.100.7]:51820) + allowed_ip=198.51.100.7/32
+#    triggers exact_ep_conflict (FATAL) before daemon launch; overlap pins IPv4 & uses outer=28.
+before_mapped=$(grep -c '' "$FLOW_DIR/daemon")
+printf 'private_key=x\npublic_key=y\nendpoint=[::ffff:198.51.100.7]:51820\nallowed_ip=198.51.100.7/32\n' \
+    > "$FLOW_DIR/mapped_conflict.conf"
+start mapped_conflict AWG_CONF="$FLOW_DIR/mapped_conflict.conf"
+check_has "mapped v6 endpoint /32 conflict: FATAL" \
+    "FATAL: allowed_ip 198.51.100.7/32 matches active peer endpoint 198.51.100.7" \
+    "$FLOW_DIR/mapped_conflict"
+check_has "mapped v6 endpoint /32 conflict: exit code" "rc=1" "$FLOW_DIR/mapped_conflict"
+check "mapped v6 endpoint /32 conflict did not start daemon" "$before_mapped" "$(grep -c '' "$FLOW_DIR/daemon")"
+
+printf 'private_key=x\npublic_key=y\nendpoint=[::ffff:c633:6407]:51820\nallowed_ip=198.51.100.0/24\n' \
+    > "$FLOW_DIR/mapped_overlap.conf"
+: > "$FLOW_DIR/routes.mapped_overlap"
+start mapped_overlap AWG_CONF="$FLOW_DIR/mapped_overlap.conf" FLOW_ROUTES="$FLOW_DIR/routes.mapped_overlap"
+check_has "mapped v6 endpoint overlap: exit code" "rc=0" "$FLOW_DIR/mapped_overlap"
+check_has "mapped v6 endpoint overlap: outer=28" "outer headers 28" "$FLOW_DIR/mapped_overlap"
+check_has "mapped v6 endpoint overlap: pins v4 endpoint" \
+    "route replace 198.51.100.7/32 via 172.30.0.1 dev awgflowveth" \
+    "$FLOW_DIR/routes.mapped_overlap"
+
+# 2. Scoped IPv6 endpoint ([fe80::1%eth0]:51820 / [fe80::1%3]:51820):
+#    exact /128 conflict is FATAL; overlap/full-tunnel pins dev <zone>; invalid/unknown zones fail closed.
+before_scoped=$(grep -c '' "$FLOW_DIR/daemon")
+printf 'private_key=x\npublic_key=y\nendpoint=[fe80::1%%eth0]:51820\nallowed_ip=fe80::1/128\n' \
+    > "$FLOW_DIR/scoped_conflict.conf"
+start scoped_conflict AWG_CONF="$FLOW_DIR/scoped_conflict.conf" AWG_ADDR="fd00::2/128"
+check_has "scoped v6 /128 conflict: FATAL" \
+    "FATAL: allowed_ip fe80::1/128 matches active peer endpoint fe80::1%eth0" \
+    "$FLOW_DIR/scoped_conflict"
+check_has "scoped v6 /128 conflict: exit code" "rc=1" "$FLOW_DIR/scoped_conflict"
+
+printf 'private_key=x\npublic_key=y\nendpoint=[fe80::1%%]:51820\nallowed_ip=::/0\n' \
+    > "$FLOW_DIR/scoped_empty.conf"
+start scoped_empty AWG_CONF="$FLOW_DIR/scoped_empty.conf" AWG_ADDR="fd00::2/128"
+check_has "scoped v6 empty zone: FATAL" "FATAL: full-tunnel routing requires numeric peer endpoints" "$FLOW_DIR/scoped_empty"
+check_has "scoped v6 empty zone: exit code" "rc=1" "$FLOW_DIR/scoped_empty"
+
+printf 'private_key=x\npublic_key=y\nendpoint=[fe80::1%%../bad]:51820\nallowed_ip=::/0\n' \
+    > "$FLOW_DIR/scoped_trav.conf"
+start scoped_trav AWG_CONF="$FLOW_DIR/scoped_trav.conf" AWG_ADDR="fd00::2/128"
+check_has "scoped v6 traversal zone: FATAL" "FATAL: full-tunnel routing requires numeric peer endpoints" "$FLOW_DIR/scoped_trav"
+check_has "scoped v6 traversal zone: exit code" "rc=1" "$FLOW_DIR/scoped_trav"
+check "scoped v6 pre-flight rejects did not start daemon" "$before_scoped" "$(grep -c '' "$FLOW_DIR/daemon")"
+
+flow_v4=0
+flow_v6=1
+printf 'private_key=x\npublic_key=y\nendpoint=[fe80::1%%eth0]:51820\nallowed_ip=fe80::/64\n' \
+    > "$FLOW_DIR/scoped_overlap.conf"
+: > "$FLOW_DIR/routes.scoped_overlap"
+start scoped_overlap AWG_CONF="$FLOW_DIR/scoped_overlap.conf" AWG_ADDR="fd00::2/128" FLOW_ROUTES="$FLOW_DIR/routes.scoped_overlap"
+check_has "scoped v6 overlap: exit code" "rc=0" "$FLOW_DIR/scoped_overlap"
+check_has "scoped v6 overlap: pins via dev eth0" "-6 route replace fe80::1/128 dev eth0" "$FLOW_DIR/routes.scoped_overlap"
+
+echo 3 > "$FLOW_DIR/sysnet/ethv6/ifindex"
+printf 'private_key=x\npublic_key=y\nendpoint=[fe80::1%%3]:51820\nallowed_ip=::/0\n' \
+    > "$FLOW_DIR/scoped_num.conf"
+: > "$FLOW_DIR/routes.scoped_num"
+start scoped_num AWG_CONF="$FLOW_DIR/scoped_num.conf" AWG_ADDR="fd00::2/128" \
+    AWG_SYS_CLASS_NET="$FLOW_DIR/sysnet" FLOW_ROUTES="$FLOW_DIR/routes.scoped_num"
+check_has "scoped v6 numeric ifindex: exit code" "rc=0" "$FLOW_DIR/scoped_num"
+check_has "scoped v6 numeric ifindex: uses ethv6 MTU 1400" "underlay 1400, outer headers 48" "$FLOW_DIR/scoped_num"
+check_has "scoped v6 numeric ifindex: pins via dev ethv6" "-6 route replace fe80::1/128 dev ethv6" "$FLOW_DIR/routes.scoped_num"
+
+printf 'private_key=x\npublic_key=y\nendpoint=[fe80::1%%999]:51820\nallowed_ip=::/0\n' \
+    > "$FLOW_DIR/scoped_unknown.conf"
+start scoped_unknown AWG_CONF="$FLOW_DIR/scoped_unknown.conf" AWG_ADDR="fd00::2/128" \
+    AWG_SYS_CLASS_NET="$FLOW_DIR/sysnet"
+check_has "scoped v6 unknown ifindex: FATAL" "FATAL: unknown IPv6 endpoint scope zone '999'" "$FLOW_DIR/scoped_unknown"
+check_has "scoped v6 unknown ifindex: exit code" "rc=1" "$FLOW_DIR/scoped_unknown"
+
+# 3. Bug #1: Dual-stack profile with WG_MTU < 1280 or conf/$IFACE/disable_ipv6=1
+#    (all=0) skips IPv6 addr & non-default IPv6 routes on $IFACE with WARN while
+#    keeping IPv4 working and blocking IPv6 underlay (unreachable ::/0).
+flow_v4=1
+flow_v6=0
+flow_addr_mode=fail_v6
+flow_route6_fail_iface=1
+printf 'private_key=x\npublic_key=y\nendpoint=198.51.100.7:51820\nallowed_ip=0.0.0.0/0\nallowed_ip=::/0\nallowed_ip=2001:db8:42::/48\n' \
+    > "$FLOW_DIR/dual_extra_v6.conf"
+: > "$FLOW_DIR/routes.low_mtu_dual"
+: > "$FLOW_DIR/addrs.low_mtu_dual"
+start low_mtu_dual AWG_CONF="$FLOW_DIR/dual_extra_v6.conf" AWG_ADDR="10.8.1.2/32 fd00::2/128" \
+    WG_MTU=1200 FLOW_ROUTES="$FLOW_DIR/routes.low_mtu_dual" FLOW_ADDRS="$FLOW_DIR/addrs.low_mtu_dual"
+check_has "low MTU dual-stack: exit code" "rc=0" "$FLOW_DIR/low_mtu_dual"
+check_has "low MTU dual-stack: warns skipping IPv6 addr" "WARN: skipping IPv6 address fd00::2/128: awgflow0 MTU (1200)" "$FLOW_DIR/low_mtu_dual"
+check_has "low MTU dual-stack: warns skipping non-default IPv6 route" "WARN: skipping IPv6 route 2001:db8:42::/48: awgflow0 MTU (1200)" "$FLOW_DIR/low_mtu_dual"
+check_lacks "low MTU dual-stack: never called ip addr add for v6" "fd00::2/128" "$FLOW_DIR/addrs.low_mtu_dual"
+check_has "low MTU dual-stack: installs IPv4 default" "route replace 0.0.0.0/0 dev awgflow0" "$FLOW_DIR/routes.low_mtu_dual"
+check_has "low MTU dual-stack: blocks IPv6 underlay" "-6 route replace unreachable ::/0" "$FLOW_DIR/routes.low_mtu_dual"
+check_lacks "low MTU dual-stack: skips non-default IPv6 route" "2001:db8:42::/48" "$FLOW_DIR/routes.low_mtu_dual"
+
+mkdir -p "$FLOW_DIR/proc_defdis/conf/all" "$FLOW_DIR/proc_defdis/conf/awgflow0"
+echo 0 > "$FLOW_DIR/proc_defdis/conf/all/disable_ipv6"
+echo 1 > "$FLOW_DIR/proc_defdis/conf/awgflow0/disable_ipv6"
+: > "$FLOW_DIR/routes.defdis_dual"
+: > "$FLOW_DIR/addrs.defdis_dual"
+start defdis_dual AWG_CONF="$FLOW_DIR/dual_extra_v6.conf" AWG_ADDR="10.8.1.2/32 fd00::2/128" \
+    AWG_PROC_SYS_IPV6="$FLOW_DIR/proc_defdis" FLOW_ROUTES="$FLOW_DIR/routes.defdis_dual" FLOW_ADDRS="$FLOW_DIR/addrs.defdis_dual"
+check_has "iface disable_ipv6=1 dual-stack: exit code" "rc=0" "$FLOW_DIR/defdis_dual"
+check_has "iface disable_ipv6=1 dual-stack: warns skipping IPv6 addr" "WARN: skipping IPv6 address fd00::2/128: IPv6 is disabled on awgflow0" "$FLOW_DIR/defdis_dual"
+check_has "iface disable_ipv6=1 dual-stack: warns skipping non-default IPv6 route" "WARN: skipping IPv6 route 2001:db8:42::/48: IPv6 is disabled on awgflow0" "$FLOW_DIR/defdis_dual"
+check_lacks "iface disable_ipv6=1 dual-stack: never called ip addr add for v6" "fd00::2/128" "$FLOW_DIR/addrs.defdis_dual"
+check_has "iface disable_ipv6=1 dual-stack: installs IPv4 default" "route replace 0.0.0.0/0 dev awgflow0" "$FLOW_DIR/routes.defdis_dual"
+check_has "iface disable_ipv6=1 dual-stack: blocks IPv6 underlay" "-6 route replace unreachable ::/0" "$FLOW_DIR/routes.defdis_dual"
+check_lacks "iface disable_ipv6=1 dual-stack: skips non-default IPv6 route" "2001:db8:42::/48" "$FLOW_DIR/routes.defdis_dual"
+flow_addr_mode=""
+flow_route6_fail_iface=0
+
+# 4. P3 #8: IPv4 client NAT restart when SNAT is refused preserves existing
+#    MASQUERADE without deleting and re-adding it (no transient NAT drop).
+: > "$FLOW_DIR/rules.iptables-legacy"
+: > "$FLOW_DIR/ipt_ops.masq"
+start nat_masq_1 AWG_CONF="$FLOW_DIR/plain.conf" FLOW_REFUSE_V4_SNAT=1 FLOW_IPT_OPS="$FLOW_DIR/ipt_ops.masq"
+check_has "v4 SNAT refused run 1: exit code" "rc=0" "$FLOW_DIR/nat_masq_1"
+check_has "v4 SNAT refused run 1: enabled masquerade" "nat POSTROUTING -o awgflow0 -j MASQUERADE" "$FLOW_DIR/rules.iptables-legacy"
+: > "$FLOW_DIR/ipt_ops.masq"
+start nat_masq_2 AWG_CONF="$FLOW_DIR/plain.conf" FLOW_REFUSE_V4_SNAT=1 FLOW_IPT_OPS="$FLOW_DIR/ipt_ops.masq"
+check_has "v4 SNAT refused run 2: exit code" "rc=0" "$FLOW_DIR/nat_masq_2"
+check_has "v4 SNAT refused run 2: kept existing masquerade" "nat: masquerade on awgflow0 already present" "$FLOW_DIR/nat_masq_2"
+check_lacks "v4 SNAT refused run 2: never deleted MASQUERADE" "MASQUERADE" "$FLOW_DIR/ipt_ops.masq"
+
+# 5. P3 #8: Signal-accurate abort_if_stopping exit code (SIGINT -> 130, SIGTERM -> 143).
+# Run the entrypoint subshell in the foreground (so POSIX non-interactive `&`
+# does not ignore SIGINT) and send the signal from a background helper.
+for sig_spec in "INT:130" "TERM:143"; do
+    sig_name=${sig_spec%%:*}
+    sig_rc=${sig_spec##*:}
+    rm -f "$FLOW_DIR/link.awgflow0" "$FLOW_DIR/pause.$sig_name" "$FLOW_DIR/pause.$sig_name.tmp"
+    (
+        _w=0
+        while [ ! -s "$FLOW_DIR/pause.$sig_name" ] && [ "$_w" -lt 80 ]; do
+            _w=$((_w + 1))
+            sleep 0.05
+        done
+        if [ -s "$FLOW_DIR/pause.$sig_name" ]; then
+            kill "-$sig_name" "$(cat "$FLOW_DIR/pause.$sig_name")" 2>/dev/null || true
+        fi
+    ) &
+    _killer_pid=$!
+    (
+        export AWG_CONF="$FLOW_DIR/plain.conf" FLOW_PAUSE_BEFORE_DAEMON="$FLOW_DIR/pause.$sig_name"
+        set --
+        . "$entry"
+    ) > "$FLOW_DIR/sig_abort_$sig_name" 2>&1
+    echo "rc=$?" >> "$FLOW_DIR/sig_abort_$sig_name"
+    wait "$_killer_pid" 2>/dev/null || true
+    check_has "startup abort on SIG$sig_name exits $sig_rc" "rc=$sig_rc" "$FLOW_DIR/sig_abort_$sig_name"
+done
 
 rm -rf "$FLOW_DIR"
 exit "$failed"

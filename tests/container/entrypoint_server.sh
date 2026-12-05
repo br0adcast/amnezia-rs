@@ -63,6 +63,9 @@ public_key=d0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeef
 allowed_ip=10.8.0.3/32
 UAPI
     case "$data" in
+        *NESTED_COVER_TEST*)
+            printf 'allowed_ip=0.0.0.0/1\nallowed_ip=128.0.0.0/1\nallowed_ip=::/1\nallowed_ip=8000::/1\npublic_key=e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff\nallowed_ip=0.0.0.0/2\nallowed_ip=64.0.0.0/2\nallowed_ip=128.0.0.0/2\nallowed_ip=192.0.0.0/2\nallowed_ip=::/2\nallowed_ip=4000::/2\nallowed_ip=8000::/2\nallowed_ip=c000::/2\nallowed_ip=fd00::3/128\n' >> "$out"
+            ;;
         *SPLIT_DEFAULT_TEST*) printf 'allowed_ip=0.0.0.0/1\nallowed_ip=128.0.0.0/1\nallowed_ip=::/1\nallowed_ip=8000::/1\nallowed_ip=fd00::3/128\n' >> "$out" ;;
         *EXPANDED_DEFAULT_TEST*) printf 'allowed_ip=1.2.3.4/0\nallowed_ip=0:0:0:0:0:0:0:0/0\n' >> "$out" ;;
         *DEFAULT_TEST*) printf 'allowed_ip=0.0.0.0/0\nallowed_ip=::/0\n' >> "$out" ;;
@@ -70,7 +73,7 @@ UAPI
     esac
     if [ -n "$addr" ]; then
         case "$data" in
-            *V6_TEST*|*SPLIT_DEFAULT_TEST*) echo "10.8.0.1/24 fd00::1/64" > "$addr" ;;
+            *V6_TEST*|*SPLIT_DEFAULT_TEST*|*NESTED_COVER_TEST*) echo "10.8.0.1/24 fd00::1/64" > "$addr" ;;
             *) echo "10.8.0.1/24" > "$addr" ;;
         esac
     fi
@@ -250,6 +253,22 @@ check_lacks "server split-default: no ::/1 route" "::/1" "$S_DIR/routes"
 check_lacks "server split-default: no 8000::/1 route" "8000::/1" "$S_DIR/routes"
 check_has "server split-default: keeps normal v4 peer route" "route replace 10.8.0.2/32 dev awgsrv0" "$S_DIR/routes"
 check_has "server split-default: keeps normal v6 peer route" "route replace fd00::3/128 dev awgsrv0" "$S_DIR/routes"
+
+# 6b. Issue #62 (Bug #9): Redundant nested full-space covers (/1x2 on Peer 1
+#     and /2x4 on Peer 2, for both IPv4 and IPv6) must ALL be ignored in server
+#     mode while keeping normal peer routes.
+mkdir -p "$S_DIR/config_nesteddef"
+cp "$S_DIR/config/server_v6.conf" "$S_DIR/config_nesteddef/server.conf"
+echo "# NESTED_COVER_TEST" >> "$S_DIR/config_nesteddef/server.conf"
+srv_v6=1
+start srv_nesteddef "AWG_CONFIG_DIR=$S_DIR/config_nesteddef" AWG_NAT=on
+check_has "server nested covers: exit code" "rc=0" "$S_DIR/srv_nesteddef"
+for pfx in 0.0.0.0/1 128.0.0.0/1 0.0.0.0/2 64.0.0.0/2 128.0.0.0/2 192.0.0.0/2 ::/1 8000::/1 ::/2 4000::/2 8000::/2 c000::/2; do
+    check_has "server nested covers: warned $pfx" "ignoring default-covering allowed_ip $pfx" "$S_DIR/srv_nesteddef"
+    check_lacks "server nested covers: no $pfx route" "$pfx" "$S_DIR/routes"
+done
+check_has "server nested covers: keeps normal v4 peer route" "route replace 10.8.0.2/32 dev awgsrv0" "$S_DIR/routes"
+check_has "server nested covers: keeps normal v6 peer route" "route replace fd00::3/128 dev awgsrv0" "$S_DIR/routes"
 
 # 7. P2 #42: Server mode with AWG_NAT=on fails closed if egress interface is
 #    missing or -t nat fails; AWG_NAT=off still installs -t mangle MSS rules

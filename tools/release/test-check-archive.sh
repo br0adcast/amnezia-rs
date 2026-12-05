@@ -6,7 +6,8 @@
 # empty/missing layers, missing/whiteout runtime files, mismatched --binary,
 # `..` path traversal, absolute paths, non-canonical `././` paths, corrupted
 # OCI blob SHA-256 digests, OCI-vs-manifest.json mismatches, non-regular
-# manifest entries, dangling/traversal hardlinks, and missing runtime tools
+# manifest.json entries, dangling/traversal hardlinks, FIFO layer replacement,
+# trailing-slash non-directory entries, and missing runtime tools
 # (`/config/README.txt`, `/bin/sh`, `/sbin/ip`, iptables) fail.
 #
 #   bash tools/release/test-check-archive.sh
@@ -44,6 +45,9 @@ def make_layer(entries):
                 lt.addfile(info)
             elif kind == "dir":
                 info.type = tarfile.DIRTYPE
+                lt.addfile(info)
+            elif kind == "fifo":
+                info.type = tarfile.FIFOTYPE
                 lt.addfile(info)
             else:
                 info.size = len(payload)
@@ -110,6 +114,14 @@ elif flag == "single-dotslash":
     base_entries = [("./" + e[0], e[1], e[2], e[3]) for e in base_entries]
 elif flag == "double-dotslash":
     base_entries.append(("././etc/bad", "file", b"bad\n", 0o644))
+elif flag == "trailing-slash-file":
+    base_entries = [
+        ("entrypoint.sh/", "file", e[2], e[3]) if e[0] == "entrypoint.sh" else e
+        for e in base_entries
+    ]
+elif flag == "trailing-slash-dir":
+    base_entries.insert(0, ("./", "dir", b"", 0o755))
+    base_entries.insert(1, ("etc/", "dir", b"", 0o755))
 
 oci_layers = []
 docker_layers = []
@@ -127,6 +139,12 @@ else:
     docker_layers.append(f"blobs/sha256/{l1_digest}")
     if flag == "whiteout-binary":
         l2 = make_layer([("usr/local/bin/.wh.amnezia-rs", "file", b"", 0o644)])
+        l2_digest = hashlib.sha256(l2).hexdigest()
+        files[f"blobs/sha256/{l2_digest}"] = l2
+        oci_layers.append({"digest": f"sha256:{l2_digest}", "size": len(l2)})
+        docker_layers.append(f"blobs/sha256/{l2_digest}")
+    elif flag == "fifo-replace-binary":
+        l2 = make_layer([("usr/local/bin/amnezia-rs", "fifo", b"", 0o755)])
         l2_digest = hashlib.sha256(l2).hexdigest()
         files[f"blobs/sha256/{l2_digest}"] = l2
         oci_layers.append({"digest": f"sha256:{l2_digest}", "size": len(l2)})
@@ -239,6 +257,9 @@ archive corruptlayer amd64 "" /entrypoint.sh corrupt-layer-blob
 archive ocilayermismatch amd64 "" /entrypoint.sh oci-layer-mismatch
 archive ociconfigmismatch amd64 "" /entrypoint.sh oci-config-mismatch
 archive manifestsymlink amd64 "" /entrypoint.sh manifest-symlink
+archive fiforeplace amd64 "" /entrypoint.sh fifo-replace-binary
+archive trailfile amd64 "" /entrypoint.sh trailing-slash-file
+archive traildir amd64 "" /entrypoint.sh trailing-slash-dir
 
 expect "armv7 passes" pass armv7 armv7
 expect "arm64 passes" pass arm64 arm64
@@ -278,4 +299,7 @@ expect "corrupted OCI layer blob sha256 fails" fail corruptlayer amd64
 expect "OCI vs manifest.json layer mismatch fails" fail ocilayermismatch amd64
 expect "OCI vs manifest.json config mismatch fails" fail ociconfigmismatch amd64
 expect "symlink manifest.json fails" fail manifestsymlink amd64
+expect "upper-layer FIFO replacing binary fails" fail fiforeplace amd64
+expect "regular file with trailing slash fails" fail trailfile amd64
+expect "directory entries with trailing slash pass" pass traildir amd64
 exit "$failed"

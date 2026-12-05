@@ -79,6 +79,73 @@ ipv6_disabled_in_kernel() {
     [ ! -d "$PROC_SYS_IPV6" ] || [ "$(cat "$PROC_SYS_IPV6/conf/all/disable_ipv6" 2>/dev/null)" = 1 ]
 }
 
+# True when IPv6 cannot be configured on $IFACE: IPv6 is disabled in the kernel,
+# disabled on $IFACE itself (e.g. inherited from conf/default/disable_ipv6=1
+# while conf/all/disable_ipv6=0), or $IFACE has MTU below IPv6's 1280 minimum.
+ipv6_disabled_on_iface() {
+    ipv6_disabled_in_kernel \
+        || [ "$(cat "$PROC_SYS_IPV6/conf/$IFACE/disable_ipv6" 2>/dev/null)" = 1 ] \
+        || [ "${tun_mtu:-1280}" -lt 1280 ]
+}
+
+# Resolves an IPv6 %zone token (interface name or numeric ifindex) to a
+# validated Linux interface name, failing closed (rc=1) if unknown or invalid.
+resolve_zone_dev() {
+    _rz_zone=${1:-}
+    [ -n "$_rz_zone" ] || return 1
+    case "$_rz_zone" in
+        *[!0-9]*)
+            validate_iface "$_rz_zone" || return 1
+            echo "$_rz_zone"
+            return 0
+            ;;
+    esac
+    _rz_idx=$(dec_int "$_rz_zone" 0)
+    [ "$_rz_idx" -gt 0 ] || return 1
+    if [ "$SYS_CLASS_NET" = "/sys/class/net" ]; then
+        _rz_links=$(ip -o link show 2>/dev/null)
+        if [ -n "$_rz_links" ]; then
+            _rz_dev=$(printf '%s\n' "$_rz_links" | awk -v idx="$_rz_idx" '
+                $1 == idx ":" {
+                    name = $2
+                    sub(/:$/, "", name)
+                    sub(/@.*$/, "", name)
+                    print name
+                    exit
+                }
+            ')
+            if [ -n "$_rz_dev" ] && validate_iface "$_rz_dev"; then
+                echo "$_rz_dev"
+                return 0
+            fi
+            return 1
+        fi
+    fi
+    case $- in
+        *f*) _rz_noglob=1; set +f ;;
+        *)   _rz_noglob=0 ;;
+    esac
+    _rz_found=""
+    for _rz_f in "$SYS_CLASS_NET"/*/ifindex; do
+        [ -r "$_rz_f" ] || continue
+        _rz_val=$(dec_int "$(cat "$_rz_f" 2>/dev/null)" 0)
+        if [ "$_rz_val" = "$_rz_idx" ]; then
+            _rz_dir=${_rz_f%/ifindex}
+            _rz_dev=${_rz_dir##*/}
+            if validate_iface "$_rz_dev"; then
+                _rz_found=$_rz_dev
+            fi
+            break
+        fi
+    done
+    [ "$_rz_noglob" = 1 ] && set -f
+    if [ -n "$_rz_found" ]; then
+        echo "$_rz_found"
+        return 0
+    fi
+    return 1
+}
+
 # The host part of an `endpoint=<host>:<port>` value: a bracketed IPv6 literal
 # (`[2001:db8::1]:51820`) is handled explicitly; an unbracketed address keeps
 # everything before the last colon.
@@ -625,69 +692,79 @@ uapi_analyze() {
         }
 
         # Checks full-space coverage for family `fam` ("v4" or "v6") and records
-        # default-covering prefixes (both literal /0 and split-default leaves)
-        # in global `defcover[]`.
-        function analyze_family_cover(fam,    i, pfx, is6, b, has_zero, tree, leaves, k, anc, blen, pruned, merged, par, sib, n_dc, dc_arr) {
-            has_zero = 0
-            for (k in tree) delete tree[k]
-            for (k in leaves) delete leaves[k]
+        # default-covering prefixes (both literal /0 and all non-overlapping or
+        # redundant nested split-default cover sets) in global `defcover[]`.
+        function analyze_family_cover(fam,    i, pfx, is6, b, full, found, tree, leaves, k, anc, blen, pruned, merged, par, sib, n_dc, dc_arr) {
+            full = 0
             for (i = 1; i <= ord_n; i++) {
                 pfx = order[i]
                 if (!(pfx in owner)) continue
                 is6 = (index(pfx, ":") > 0)
                 if ((fam == "v6" && !is6) || (fam == "v4" && is6)) continue
-                b = cidr_bits(pfx)
-                if (b == "") {
-                    has_zero = 1
+                if (cidr_bits(pfx) == "") {
+                    full = 1
                     defcover[pfx] = 1
-                } else {
-                    tree[b] = pfx
                 }
             }
-            # Prune strict sub-prefixes already covered by a shorter non-/0 prefix.
-            for (b in tree) {
-                blen = length(b)
-                pruned = 0
-                for (k = 1; k < blen; k++) {
-                    anc = substr(b, 1, k)
-                    if (anc in tree) { pruned = 1; break }
+            found = 1
+            while (found) {
+                found = 0
+                for (k in tree) delete tree[k]
+                for (k in leaves) delete leaves[k]
+                for (i = 1; i <= ord_n; i++) {
+                    pfx = order[i]
+                    if (!(pfx in owner) || (pfx in defcover)) continue
+                    is6 = (index(pfx, ":") > 0)
+                    if ((fam == "v6" && !is6) || (fam == "v4" && is6)) continue
+                    b = cidr_bits(pfx)
+                    if (b != "") tree[b] = pfx
                 }
-                if (!pruned) {
-                    leaves[b] = tree[b]
-                }
-            }
-            for (k in tree) delete tree[k]
-            for (b in leaves) tree[b] = 1
-            # Coalesce sibling pairs until fixed point; root "" means full cover.
-            merged = 1
-            while (merged) {
-                merged = 0
+                # Prune strict sub-prefixes already covered by a shorter remaining prefix.
                 for (b in tree) {
                     blen = length(b)
-                    if (blen == 0) continue
-                    if (substr(b, blen, 1) != "0") continue
-                    par = substr(b, 1, blen - 1)
-                    sib = par "1"
-                    if (sib in tree) {
-                        tree[par] = 1
-                        leaves[par] = leaves[b] " " leaves[sib]
-                        delete tree[b]
-                        delete tree[sib]
-                        delete leaves[b]
-                        delete leaves[sib]
-                        merged = 1
-                        break
+                    pruned = 0
+                    for (k = 1; k < blen; k++) {
+                        anc = substr(b, 1, k)
+                        if (anc in tree) { pruned = 1; break }
+                    }
+                    if (!pruned) {
+                        leaves[b] = tree[b]
                     }
                 }
-            }
-            if ("" in tree) {
-                n_dc = split(leaves[""], dc_arr, " ")
-                for (i = 1; i <= n_dc; i++) {
-                    if (dc_arr[i] != "") defcover[dc_arr[i]] = 1
+                for (k in tree) delete tree[k]
+                for (b in leaves) tree[b] = 1
+                # Coalesce sibling pairs until fixed point; root "" means full cover.
+                merged = 1
+                while (merged) {
+                    merged = 0
+                    for (b in tree) {
+                        blen = length(b)
+                        if (blen == 0) continue
+                        if (substr(b, blen, 1) != "0") continue
+                        par = substr(b, 1, blen - 1)
+                        sib = par "1"
+                        if (sib in tree) {
+                            tree[par] = 1
+                            leaves[par] = leaves[b] " " leaves[sib]
+                            delete tree[b]
+                            delete tree[sib]
+                            delete leaves[b]
+                            delete leaves[sib]
+                            merged = 1
+                            break
+                        }
+                    }
                 }
-                return 1
+                if ("" in tree) {
+                    n_dc = split(leaves[""], dc_arr, " ")
+                    for (i = 1; i <= n_dc; i++) {
+                        if (dc_arr[i] != "") defcover[dc_arr[i]] = 1
+                    }
+                    full = 1
+                    found = 1
+                }
             }
-            return has_zero
+            return full
         }
 
         BEGIN {
@@ -814,22 +891,63 @@ uapi_analyze() {
             }
 
             # Collect unique active peer endpoints in peer encounter order.
+            # Unmaps IPv4-mapped IPv6 endpoints ([::ffff:a.b.c.d]:port) to IPv4
+            # matching src/conn.rs, and parses bracketed scoped IPv6 endpoints
+            # ([fe80::1%eth0]:51820 / [fe80::1%3]:51820).
             ep_n = 0
             for (i = 1; i <= peer_ord_n; i++) {
                 pk = peer_ord[i]
                 if (!(pk in peer_exists) || !(pk in peer_ep) || peer_ep[pk] == "") continue
-                raw_h = extract_ep_host(peer_ep[pk])
-                c4 = norm_ipv4(raw_h, "32")
-                if (c4 != "") {
-                    sub(/\/32$/, "", c4)
-                    fam = "v4"; host = c4
-                } else {
-                    c6 = norm_ipv6(raw_h, "128")
-                    if (c6 != "") {
-                        sub(/\/128$/, "", c6)
-                        fam = "v6"; host = c6
+                raw_ep = peer_ep[pk]
+                ep_zone = ""
+                if (substr(raw_ep, 1, 1) == "[") {
+                    rb = index(raw_ep, "]")
+                    if (rb > 2 && substr(raw_ep, rb + 1, 1) == ":" && substr(raw_ep, rb + 2) ~ /^[0-9]+$/) {
+                        raw_h = substr(raw_ep, 2, rb - 2)
+                        pct = index(raw_h, "%")
+                        if (pct > 0) {
+                            ep_base_raw = substr(raw_h, 1, pct - 1)
+                            ep_zone = substr(raw_h, pct + 1)
+                        } else {
+                            ep_base_raw = raw_h
+                        }
+                        if ((pct > 0 && ep_zone == "") || (ep_zone != "" && (ep_zone !~ /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/ || index(ep_zone, "..") > 0))) {
+                            fam = "other"; base = raw_h; host = raw_h
+                        } else if (parse_v6_words(ep_base_raw, ep_w)) {
+                            if (ep_w[1] == 0 && ep_w[2] == 0 && ep_w[3] == 0 && ep_w[4] == 0 && ep_w[5] == 0 && ep_w[6] == 65535) {
+                                fam = "v4"
+                                base = int(ep_w[7] / 256) "." (ep_w[7] % 256) "." int(ep_w[8] / 256) "." (ep_w[8] % 256)
+                                host = base
+                            } else {
+                                fam = "v6"
+                                base = format_v6_words(ep_w)
+                                host = (ep_zone != "" ? base "%" ep_zone : base)
+                            }
+                        } else {
+                            fam = "other"; base = raw_h; host = raw_h
+                        }
                     } else {
-                        fam = "other"; host = raw_h
+                        raw_h = extract_ep_host(raw_ep)
+                        fam = "other"; base = raw_h; host = raw_h
+                    }
+                } else {
+                    raw_h = extract_ep_host(raw_ep)
+                    c4 = norm_ipv4(raw_h, "32")
+                    if (c4 != "") {
+                        sub(/\/32$/, "", c4)
+                        fam = "v4"; base = c4; host = c4
+                    } else if (parse_v6_words(raw_h, ep_w)) {
+                        if (ep_w[1] == 0 && ep_w[2] == 0 && ep_w[3] == 0 && ep_w[4] == 0 && ep_w[5] == 0 && ep_w[6] == 65535) {
+                            fam = "v4"
+                            base = int(ep_w[7] / 256) "." (ep_w[7] % 256) "." int(ep_w[8] / 256) "." (ep_w[8] % 256)
+                            host = base
+                        } else {
+                            fam = "v6"
+                            base = format_v6_words(ep_w)
+                            host = base
+                        }
+                    } else {
+                        fam = "other"; base = raw_h; host = raw_h
                     }
                 }
                 key = fam ":" host
@@ -837,6 +955,7 @@ uapi_analyze() {
                     ep_seen[key] = 1
                     ep_n++
                     ep_fam[ep_n] = fam
+                    ep_base[ep_n] = base
                     ep_host[ep_n] = host
                     print "endpoint " fam " " host
                 }
@@ -846,8 +965,9 @@ uapi_analyze() {
             for (e = 1; e <= ep_n; e++) {
                 fam = ep_fam[e]
                 if (fam != "v4" && fam != "v6") continue
+                base = ep_base[e]
                 host = ep_host[e]
-                ebits = (fam == "v4" ? addr_bits_v4(host) : addr_bits_v6(host))
+                ebits = (fam == "v4" ? addr_bits_v4(base) : addr_bits_v6(base))
                 host_len = (fam == "v4" ? 32 : 128)
                 need_pin = 0
                 need_pin_nondef = 0
@@ -1132,7 +1252,7 @@ convert_profile() {
     fi
     _cp_out="$RUNTIME_DIR/$IFACE.conf"
     _cp_addr_out="$RUNTIME_DIR/$IFACE.addr"
-    _cp_notes="$RUNTIME_DIR/convert.log"
+    _cp_notes="$RUNTIME_DIR/convert.$$.log"
     created_runtime_conf=$_cp_out
     created_runtime_addr=$_cp_addr_out
     created_runtime_notes=$_cp_notes
@@ -1215,20 +1335,28 @@ fi
 trap cleanup_runtime_secrets EXIT
 
 stop_requested=0
+stop_exit_rc=143
 daemon_pid=""
 daemon_reaped=0
 daemon_rc=0
 
 forward_stop() {
+    _fs_sig=${1:-TERM}
     stop_requested=1
+    case "$_fs_sig" in
+        INT)  stop_exit_rc=130 ;;
+        TERM) stop_exit_rc=143 ;;
+        *)    stop_exit_rc=143 ;;
+    esac
     if [ -n "${daemon_pid:-}" ]; then
-        log "stop requested; forwarding SIGTERM to daemon pid=$daemon_pid"
-        kill -TERM "$daemon_pid" 2>/dev/null
+        log "stop requested (SIG$_fs_sig); forwarding SIG$_fs_sig to daemon pid=$daemon_pid"
+        kill "-$_fs_sig" "$daemon_pid" 2>/dev/null
     else
-        log "stop requested during startup"
+        log "stop requested (SIG$_fs_sig) during startup"
     fi
 }
-trap forward_stop TERM INT
+trap 'forward_stop TERM' TERM
+trap 'forward_stop INT' INT
 
 wait_daemon() {
     [ -n "${daemon_pid:-}" ] || return 0
@@ -1252,7 +1380,7 @@ abort_if_stopping() {
         wait_daemon
         exit "$daemon_rc"
     fi
-    exit 143
+    exit "$stop_exit_rc"
 }
 
 if ! validate_iface "$IFACE"; then
@@ -1342,7 +1470,6 @@ s2=0
 s3=0
 s4=0
 pad=0
-rand_trailers=false
 
 while IFS= read -r _ul; do
     [ -n "$_ul" ] || continue
@@ -1393,7 +1520,6 @@ while IFS= read -r _ul; do
         "param s3 "*)  s3=$(dec_int "${_ul#param s3 }" 0) ;;
         "param s4 "*)  s4=$(dec_int "${_ul#param s4 }" 0) ;;
         "param pad "*) pad=$(dec_int "${_ul#param pad }" 0) ;;
-        "param rt "*)  rand_trailers=${_ul#param rt } ;;
     esac
 done <<EOF
 $uapi_summary
@@ -1455,7 +1581,14 @@ for _ep in $endpoints_v4; do
     consider_underlay_if "${_dev:-${underlay_if:-$underlay6_if}}"
 done
 for _ep in $endpoints_v6; do
-    _dev=$(route_get_dev "-6" "$_ep")
+    case "$_ep" in
+        *%*)
+            _dev=$(resolve_zone_dev "${_ep#*\%}" 2>/dev/null) || _dev=""
+            ;;
+        *)
+            _dev=$(route_get_dev "-6" "$_ep")
+            ;;
+    esac
     consider_underlay_if "${_dev:-${underlay6_if:-$underlay_if}}"
 done
 set +f
@@ -1542,6 +1675,19 @@ log "$IFACE is present"
 # The daemon reads `--config` before creating $IFACE; remove converted secrets now.
 cleanup_runtime_secrets
 
+# Read actual tunnel MTU before configuring IPv6 addresses or routes (Linux
+# disables IPv6 on interfaces whose MTU is below 1280).
+tun_mtu=$(cat "$SYS_CLASS_NET/$IFACE/mtu" 2>/dev/null)
+case "$tun_mtu" in
+    ''|*[!0-9]*)
+        tun_mtu=$(ip -o link show "$IFACE" 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "mtu") { print $(i + 1); exit } }')
+        ;;
+esac
+case "$tun_mtu" in
+    ''|*[!0-9]*) tun_mtu=$WG_MTU ;;
+    *) tun_mtu=$(dec_int "$tun_mtu" "$WG_MTU") ;;
+esac
+
 # Best-effort default flush used during fail-closed teardown on setup errors.
 flush_default_routes_best_effort() {
     _fb_tries=0
@@ -1591,8 +1737,14 @@ ip -o addr show "$IFACE"
 set -f
 for a in $addrs; do
     [ -n "$a" ] || continue
-    if is_ipv6 "$a" && ipv6_disabled_in_kernel; then
-        log "WARN: skipping IPv6 address $a: kernel IPv6 is disabled"
+    if is_ipv6 "$a" && ipv6_disabled_on_iface; then
+        if ipv6_disabled_in_kernel; then
+            log "WARN: skipping IPv6 address $a: kernel IPv6 is disabled"
+        elif [ "$tun_mtu" -lt 1280 ]; then
+            log "WARN: skipping IPv6 address $a: $IFACE MTU ($tun_mtu) is below IPv6 minimum 1280"
+        else
+            log "WARN: skipping IPv6 address $a: IPv6 is disabled on $IFACE"
+        fi
         continue
     fi
     log "addr: $a dev $IFACE"
@@ -1618,7 +1770,7 @@ if ip -4 addr show dev "$IFACE" scope global 2>/dev/null | grep -q "inet "; then
     have_v4=1
 fi
 have_v6=0
-if ! ipv6_disabled_in_kernel && ip -6 addr show dev "$IFACE" scope global 2>/dev/null | grep -q "inet6"; then
+if ! ipv6_disabled_on_iface && ip -6 addr show dev "$IFACE" scope global 2>/dev/null | grep -q "inet6"; then
     have_v6=1
 fi
 log "tunnel IPv4: $([ "$have_v4" = 1 ] && echo "address present" || echo "no IPv4 address in this profile")"
@@ -1772,6 +1924,8 @@ list_contains() {
 }
 
 # Pins endpoint `$2` (family `$1`: v4|v6) via its underlay route if not already pinned.
+# For scoped IPv6 endpoints (`<addr>%<zone>`), resolves `<zone>` (interface name
+# or numeric ifindex) and pins `<addr>/128 dev <dev>` directly.
 pin_endpoint() {
     _pe_fam=$1 _pe_ep=$2 _pe_reason=$3
     case "$_pe_fam" in
@@ -1781,7 +1935,22 @@ pin_endpoint() {
             ;;
         v6)
             list_contains "$pinned_v6_list" "$_pe_ep" && return 0
-            _pe_ipfam="-6" _pe_host="$_pe_ep/128" _pe_label="IPv6"
+            _pe_ipfam="-6" _pe_label="IPv6"
+            case "$_pe_ep" in
+                *%*)
+                    _pe_addr=${_pe_ep%%\%*}
+                    _pe_zone=${_pe_ep#*\%}
+                    _pe_dev=$(resolve_zone_dev "$_pe_zone") || fail_route "unknown IPv6 endpoint scope zone '$_pe_zone' for endpoint $_pe_ep"
+                    if [ "$_pe_dev" = "$IFACE" ] || [ "$_pe_dev" = "lo" ]; then
+                        fail_route "IPv6 endpoint $_pe_ep scope zone resolves to disallowed device $_pe_dev"
+                    fi
+                    log "$_pe_reason: pinning scoped endpoint $_pe_addr dev $_pe_dev (zone $_pe_zone)"
+                    ip -6 route replace "$_pe_addr/128" dev "$_pe_dev" || fail_route "could not pin scoped endpoint $_pe_ep dev $_pe_dev"
+                    pinned_v6_list="${pinned_v6_list:+$pinned_v6_list }$_pe_ep"
+                    return 0
+                    ;;
+            esac
+            _pe_host="$_pe_ep/128"
             ;;
         *) return 1 ;;
     esac
@@ -1832,9 +2001,6 @@ if [ "$client_full_tunnel" = 1 ]; then
     fi
     if [ "$full_v6" = 1 ] || [ "$AWG_BLOCK_UNROUTED_FAMILY" = on ]; then
         if ipv6_disabled_in_kernel; then
-            if [ "$have_v6" = 1 ]; then
-                fail_route "IPv6 full-tunnel requested with IPv6 disabled in kernel"
-            fi
             log "default ::/0: kernel IPv6 is disabled; no IPv6 underlay leak possible"
         else
             block_or_replace_v6=1
@@ -1959,26 +2125,27 @@ configure_client_nat() {
     if [ "$have_v4" = 1 ] || [ "$have_v6" = 0 ]; then
         if [ -n "$nat_tool" ]; then
             if [ -n "$snat_src" ]; then
-                prune_stale_client_nat "$nat_tool" nat snat "$snat_src"
                 if "$nat_tool" -t nat -C POSTROUTING -o "$IFACE" -j SNAT --to-source "$snat_src" 2>/dev/null; then
+                    prune_stale_client_nat "$nat_tool" nat snat "$snat_src"
                     log "nat: SNAT to $snat_src on $IFACE already present ($nat_tool)"
                 elif "$nat_tool" -t nat -A POSTROUTING -o "$IFACE" -j SNAT --to-source "$snat_src" 2>/dev/null; then
+                    prune_stale_client_nat "$nat_tool" nat snat "$snat_src"
                     log "nat: SNAT to $snat_src on $IFACE enabled ($nat_tool)"
-                else
+                elif "$nat_tool" -t nat -C POSTROUTING -o "$IFACE" -j MASQUERADE 2>/dev/null; then
                     prune_stale_client_nat "$nat_tool" nat masq ""
-                    if "$nat_tool" -t nat -C POSTROUTING -o "$IFACE" -j MASQUERADE 2>/dev/null; then
-                        log "nat: masquerade on $IFACE already present ($nat_tool; SNAT was refused)"
-                    elif "$nat_tool" -t nat -A POSTROUTING -o "$IFACE" -j MASQUERADE 2>/dev/null; then
-                        log "nat: masquerade on $IFACE enabled ($nat_tool; SNAT was refused)"
-                    else
-                        nat_fail_or_warn "$nat_tool could not add a source-NAT rule on $IFACE"
-                    fi
+                    log "nat: masquerade on $IFACE already present ($nat_tool; SNAT was refused)"
+                elif "$nat_tool" -t nat -A POSTROUTING -o "$IFACE" -j MASQUERADE 2>/dev/null; then
+                    prune_stale_client_nat "$nat_tool" nat masq ""
+                    log "nat: masquerade on $IFACE enabled ($nat_tool; SNAT was refused)"
+                else
+                    nat_fail_or_warn "$nat_tool could not add a source-NAT rule on $IFACE"
                 fi
             else
-                prune_stale_client_nat "$nat_tool" nat masq ""
                 if "$nat_tool" -t nat -C POSTROUTING -o "$IFACE" -j MASQUERADE 2>/dev/null; then
+                    prune_stale_client_nat "$nat_tool" nat masq ""
                     log "nat: MASQUERADE on $IFACE already present ($nat_tool)"
                 elif "$nat_tool" -t nat -A POSTROUTING -o "$IFACE" -j MASQUERADE 2>/dev/null; then
+                    prune_stale_client_nat "$nat_tool" nat masq ""
                     log "nat: MASQUERADE on $IFACE enabled ($nat_tool)"
                 else
                     nat_fail_or_warn "$nat_tool could not add a source-NAT rule on $IFACE"
@@ -1998,10 +2165,11 @@ configure_client_nat() {
                 prune_stale_client_nat "$nat6_tool" nat6 masq ""
                 log "nat6: masquerade on $IFACE enabled ($nat6_tool)"
             elif [ -n "$snat6_src" ]; then
-                prune_stale_client_nat "$nat6_tool" nat6 snat "$snat6_src"
                 if "$nat6_tool" -t nat -C POSTROUTING -o "$IFACE" -j SNAT --to-source "$snat6_src" 2>/dev/null; then
+                    prune_stale_client_nat "$nat6_tool" nat6 snat "$snat6_src"
                     log "nat6: SNAT to $snat6_src on $IFACE already present ($nat6_tool; masquerade was refused)"
                 elif "$nat6_tool" -t nat -A POSTROUTING -o "$IFACE" -j SNAT --to-source "$snat6_src" 2>/dev/null; then
+                    prune_stale_client_nat "$nat6_tool" nat6 snat "$snat6_src"
                     log "nat6: SNAT to $snat6_src on $IFACE enabled ($nat6_tool; masquerade was refused)"
                 else
                     nat_fail_or_warn "$nat6_tool could not add masquerade or SNAT rule on $IFACE"
@@ -2058,11 +2226,6 @@ else
 fi
 
 # Clamp TCP MSS in both directions on $IFACE using independently probed mangle tools.
-tun_mtu=$(cat "$SYS_CLASS_NET/$IFACE/mtu" 2>/dev/null)
-case "$tun_mtu" in
-    ''|*[!0-9]*) tun_mtu=$WG_MTU ;;
-    *) tun_mtu=$(dec_int "$tun_mtu" "$WG_MTU") ;;
-esac
 if [ -n "$mangle_tool" ]; then
     clamp_mss "$mangle_tool" ipv4 40
     clamp_mss_in "$mangle_tool" ipv4 40
@@ -2163,8 +2326,14 @@ for prefix in $allowed_ips; do
         fi
     fi
     if is_ipv6 "$prefix"; then
-        if ipv6_disabled_in_kernel; then
-            log "WARN: skipping IPv6 route $prefix: kernel IPv6 is disabled"
+        if ipv6_disabled_on_iface; then
+            if ipv6_disabled_in_kernel; then
+                log "WARN: skipping IPv6 route $prefix: kernel IPv6 is disabled"
+            elif [ "$tun_mtu" -lt 1280 ]; then
+                log "WARN: skipping IPv6 route $prefix: $IFACE MTU ($tun_mtu) is below IPv6 minimum 1280"
+            else
+                log "WARN: skipping IPv6 route $prefix: IPv6 is disabled on $IFACE"
+            fi
             continue
         fi
         log "route: $prefix dev $IFACE"

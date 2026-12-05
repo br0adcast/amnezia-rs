@@ -393,6 +393,123 @@ allowed_ip=198.51.100.7/32
 EOF
 uout=$(uapi_analyze "$uconf")
 check_has "uapi_analyze detects exact /32 endpoint conflict" "exact_ep_conflict 198.51.100.7/32 198.51.100.7" "$uout"
+
+# Issue #62: IPv4-mapped IPv6 endpoints unmap to v4 (dotted and hex forms)
+cat > "$uconf" <<'EOF'
+private_key=x
+public_key=p1
+endpoint=[::ffff:198.51.100.7]:51820
+allowed_ip=198.51.100.0/24
+public_key=p2
+endpoint=[0:0:0:0:0:FFFF:cb00:7109]:51820
+allowed_ip=203.0.113.9/32
+EOF
+uout=$(uapi_analyze "$uconf")
+check_has "uapi_analyze unmaps [::ffff:198.51.100.7] to v4" "endpoint v4 198.51.100.7" "$uout"
+check_has "uapi_analyze pins unmapped v4 overlap" "pin_ep v4 198.51.100.7" "$uout"
+check_has "uapi_analyze unmaps hex [::ffff:cb00:7109] to v4" "endpoint v4 203.0.113.9" "$uout"
+check_has "uapi_analyze detects /32 conflict on unmapped endpoint" "exact_ep_conflict 203.0.113.9/32 203.0.113.9" "$uout"
+
+# Issue #62: Scoped IPv6 endpoints ([fe80::1%eth0]:51820 / [fe80::1%3]:51820)
+cat > "$uconf" <<'EOF'
+private_key=x
+public_key=p1
+endpoint=[fe80::0001%eth0]:51820
+allowed_ip=fe80::/64
+public_key=p2
+endpoint=[fe80::2%3]:51820
+allowed_ip=fe80::2/128
+public_key=p3
+endpoint=[fe80::3%]:51820
+public_key=p4
+endpoint=[fe80::4%../bad]:51820
+EOF
+uout=$(uapi_analyze "$uconf")
+check_has "uapi_analyze parses scoped v6 name" "endpoint v6 fe80::1%eth0" "$uout"
+check_has "uapi_analyze pins scoped v6 overlap" "pin_ep v6 fe80::1%eth0" "$uout"
+check_has "uapi_analyze parses scoped v6 numeric ifindex" "endpoint v6 fe80::2%3" "$uout"
+check_has "uapi_analyze detects /128 conflict on scoped v6 base" "exact_ep_conflict fe80::2/128 fe80::2%3" "$uout"
+check_has "uapi_analyze rejects empty %zone as other" "endpoint other fe80::3%" "$uout"
+check_has "uapi_analyze rejects traversal %zone as other" "endpoint other fe80::4%../bad" "$uout"
+
+# Issue #62: Redundant nested full-space covers (/1x2 + /2x4) put ALL prefixes in defcover
+cat > "$uconf" <<'EOF'
+private_key=x
+public_key=p1
+allowed_ip=0.0.0.0/1
+allowed_ip=128.0.0.0/1
+allowed_ip=::/1
+allowed_ip=8000::/1
+public_key=p2
+allowed_ip=0.0.0.0/2
+allowed_ip=64.0.0.0/2
+allowed_ip=128.0.0.0/2
+allowed_ip=192.0.0.0/2
+allowed_ip=::/2
+allowed_ip=4000::/2
+allowed_ip=8000::/2
+allowed_ip=c000::/2
+allowed_ip=10.8.0.2/32
+allowed_ip=fd00::2/128
+EOF
+uout=$(uapi_analyze "$uconf")
+for pfx in 0.0.0.0/1 128.0.0.0/1 0.0.0.0/2 64.0.0.0/2 128.0.0.0/2 192.0.0.0/2 ::/1 8000::/1 ::/2 4000::/2 8000::/2 c000::/2; do
+    check_has "uapi_analyze nested defcover includes $pfx" "defcover $pfx" "$uout"
+done
+check_lacks "uapi_analyze nested defcover excludes 10.8.0.2/32" "defcover 10.8.0.2/32" "$uout"
+check_lacks "uapi_analyze nested defcover excludes fd00::2/128" "defcover fd00::2/128" "$uout"
+
+# Issue #62: ipv6_disabled_on_iface and resolve_zone_dev helpers
+tmp_sys=$(mktemp -d) || exit 1
+mkdir -p "$tmp_sys/proc/conf/all" "$tmp_sys/proc/conf/awg0" "$tmp_sys/sys/eth0"
+echo 0 > "$tmp_sys/proc/conf/all/disable_ipv6"
+echo 0 > "$tmp_sys/proc/conf/awg0/disable_ipv6"
+echo 7 > "$tmp_sys/sys/eth0/ifindex"
+old_proc=$PROC_SYS_IPV6
+old_sys=$SYS_CLASS_NET
+PROC_SYS_IPV6="$tmp_sys/proc"
+SYS_CLASS_NET="$tmp_sys/sys"
+tun_mtu=1280
+if ipv6_disabled_on_iface; then
+    check "ipv6_disabled_on_iface enabled at 1280" false true
+else
+    check "ipv6_disabled_on_iface enabled at 1280" false false
+fi
+tun_mtu=1200
+if ipv6_disabled_on_iface; then
+    check "ipv6_disabled_on_iface true when tun_mtu < 1280" true true
+else
+    check "ipv6_disabled_on_iface true when tun_mtu < 1280" true false
+fi
+tun_mtu=1280
+echo 1 > "$tmp_sys/proc/conf/awg0/disable_ipv6"
+if ipv6_disabled_on_iface; then
+    check "ipv6_disabled_on_iface true when conf/iface/disable_ipv6=1" true true
+else
+    check "ipv6_disabled_on_iface true when conf/iface/disable_ipv6=1" true false
+fi
+if ipv6_disabled_in_kernel; then
+    check "ipv6_disabled_in_kernel stays false when only iface disabled" false true
+else
+    check "ipv6_disabled_in_kernel stays false when only iface disabled" false false
+fi
+check "resolve_zone_dev interface name" "eth0" "$(resolve_zone_dev eth0)"
+set -f
+check "resolve_zone_dev numeric ifindex under set -f" "eth0" "$(resolve_zone_dev 7)"
+set +f
+if resolve_zone_dev 99 >/dev/null 2>&1; then
+    check "resolve_zone_dev rejects unknown ifindex" fail pass
+else
+    check "resolve_zone_dev rejects unknown ifindex" fail fail
+fi
+if resolve_zone_dev "../bad" >/dev/null 2>&1; then
+    check "resolve_zone_dev rejects traversal name" fail pass
+else
+    check "resolve_zone_dev rejects traversal name" fail fail
+fi
+PROC_SYS_IPV6=$old_proc
+SYS_CLASS_NET=$old_sys
+rm -rf "$tmp_sys"
 rm -f "$uconf"
 
 exit "$failed"

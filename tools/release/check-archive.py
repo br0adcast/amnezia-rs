@@ -65,10 +65,15 @@ def parse_sha256_digest(digest: object, context: str) -> str:
     return hex_part
 
 
-def validate_rel_path(name: str, context: str, allow_root: bool = False) -> str:
+def validate_rel_path(
+    name: str,
+    context: str,
+    allow_root: bool = False,
+    allow_trailing_slash: bool = False,
+) -> str:
     """Validate and normalize an archive path without collapsing `..` or
     stripping arbitrary leading dots/slashes. Allows at most one leading `./`
-    prefix and optional trailing slashes on directory entries."""
+    prefix and optional trailing slashes only on directory entries."""
     if not isinstance(name, str):
         sys.exit(f"{context}: path must be a string, got {type(name).__name__}")
     if "\x00" in name:
@@ -82,11 +87,14 @@ def validate_rel_path(name: str, context: str, allow_root: bool = False) -> str:
             return ""
         sys.exit(f"{context}: root/empty path not allowed: {name!r}")
 
-    stripped = stripped.rstrip("/")
-    if not stripped:
-        if allow_root:
-            return ""
-        sys.exit(f"{context}: empty path not allowed: {name!r}")
+    if allow_trailing_slash:
+        stripped = stripped.rstrip("/")
+        if not stripped:
+            if allow_root:
+                return ""
+            sys.exit(f"{context}: empty path not allowed: {name!r}")
+    elif stripped.endswith("/"):
+        sys.exit(f"{context}: trailing slash not allowed on non-directory: {name!r}")
 
     parts = stripped.split("/")
     for part in parts:
@@ -197,7 +205,12 @@ def verify_layer_blob(
 def apply_layer(layer_fh, fs: dict, layer_label: str) -> None:
     with tarfile.open(fileobj=layer_fh, mode="r:*") as layer:
         for member in layer.getmembers():
-            rel = validate_rel_path(member.name, layer_label, allow_root=True)
+            rel = validate_rel_path(
+                member.name,
+                layer_label,
+                allow_root=True,
+                allow_trailing_slash=member.isdir(),
+            )
             if not rel:
                 if not member.isdir():
                     sys.exit(f"{layer_label}: non-directory root entry: {member.name!r}")
@@ -238,6 +251,8 @@ def apply_layer(layer_fh, fs: dict, layer_label: str) -> None:
                 fs[rel] = ("file", member.mode, member.size, digest)
             elif member.isdir():
                 fs[rel] = ("dir", member.mode, 0, None)
+            else:
+                fs[rel] = ("other", member.mode, 0, None)
 
 
 def resolve_in_fs(fs: dict, rel_path: str):
@@ -291,7 +306,12 @@ def main() -> None:
     with tarfile.open(path) as tar:
         members: dict[str, tarfile.TarInfo] = {}
         for member in tar.getmembers():
-            key = validate_rel_path(member.name, f"{path}: outer archive", allow_root=True)
+            key = validate_rel_path(
+                member.name,
+                f"{path}: outer archive",
+                allow_root=True,
+                allow_trailing_slash=member.isdir(),
+            )
             if not key:
                 if not member.isdir():
                     sys.exit(f"{path}: outer archive has non-directory root entry: {member.name!r}")

@@ -6,7 +6,7 @@
 
 ## 1. Threading & dataplane pipeline
 
-Startup (`src/main.rs`) parses CLI arguments (`[-f|--foreground] IFACE [--config FILE]` or `convert`), resolves `WG_MTU` / `WG_WORKERS` / `WG_UDP_OFFLOAD`, opens the Linux TUN and UAPI socket (re-execing with inherited descriptors 3 and 4 when daemonizing), and enters `Device::run` (`src/device/run.rs`).
+Startup (`src/main.rs`) parses CLI arguments (`[-f|--foreground] IFACE [--config FILE]` or `convert`), resolves `WG_MTU` / `WG_WORKERS` / `WG_UDP_OFFLOAD`, opens the Linux TUN and UAPI socket (re-execing with inherited descriptors 3 and 4, plus an optional staged-config memfd via `WG_CONFIG_FD=5`, when daemonizing), and enters `Device::run` (`src/device/run.rs`).
 
 When `WG_WORKERS == 1`, `Device::run` polls the TUN, UDP IPv4/IPv6, netlink, UAPI, `eventfd`, and `signalfd` descriptors inline on the control thread. By default (`WG_WORKERS > 1`, defaulting to `min(available_cpus, 2)` and capped at `64`), `src/device/dataplane.rs` spawns the dedicated multi-threaded pipeline:
 
