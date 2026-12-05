@@ -39,7 +39,7 @@ if [ "${AWG_E2E_INNER:-0}" != "1" ]; then
 
     if [ ! -x "$BIN" ]; then
         echo "building amnezia-rs (static musl release)..." >&2
-        ( cd "$ROOT" && cargo build --release --target x86_64-unknown-linux-musl ) || {
+        ( cd "$ROOT" && cargo build --release --locked --target x86_64-unknown-linux-musl ) || {
             echo "error: failed to build $BIN" >&2; exit 1; }
     fi
 

@@ -9,7 +9,7 @@
 #
 # This is a reproducible *host* (KVM) baseline. It is NOT a CHR/RouterOS
 # benchmark: the CHR free licence caps forwarding at ~1 Mbit/s (documented in
-# docs/testing-and-benchmarking.md) and must not be read as a performance number.
+# docs/mikrotik-routeros.md) and must not be read as a performance number.
 #
 # Matrix (server is peer A / responder, client is peer B / initiator):
 #   rust-go-pure   server=Go   client=Rust   no AWG params
@@ -52,7 +52,7 @@ if [ "${AWG_PERF_INNER:-0}" != "1" ]; then
 
     if [ ! -x "$BIN" ]; then
         echo "building amnezia-rs (static musl release)..." >&2
-        ( cd "$ROOT" && cargo build --release --target x86_64-unknown-linux-musl ) || {
+        ( cd "$ROOT" && cargo build --release --locked --target x86_64-unknown-linux-musl ) || {
             echo "error: failed to build $BIN" >&2; exit 1; }
     fi
     if [ ! -x "$REF" ] && [ -d "$ROOT/third_party/amneziawg-go" ]; then
@@ -281,25 +281,36 @@ wait_handshake() {
 
 parse_iperf() { # json_file proto
     python3 - "$1" "$2" <<'PY'
-import json, sys
+import json, math, sys
 f, proto = sys.argv[1], sys.argv[2]
+def is_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 try:
-    d = json.load(open(f))
+    with open(f) as fh:
+        d = json.load(fh)
 except Exception:
     print("ERR 0 0 0"); sys.exit(0)
-if "error" in d:
+if not isinstance(d, dict) or "error" in d:
     print("ERR 0 0 0"); sys.exit(0)
-end = d["end"]
+end = d.get("end")
+if not isinstance(end, dict):
+    print("ERR 0 0 0"); sys.exit(0)
+r = end.get("sum_received")
+if not isinstance(r, dict):
+    print("ERR 0 0 0"); sys.exit(0)
+bps = r.get("bits_per_second")
+if not is_num(bps) or bps < 0:
+    print("ERR 0 0 0"); sys.exit(0)
 if proto == "tcp":
-    r = end["sum_received"]
-    print("OK %.2f 0 0" % (r["bits_per_second"] / 1e6))
+    print("OK %.2f 0 0" % (bps / 1e6))
 else:
     # For UDP, sum_sent is the offered rate; sum_received is what actually
     # arrived at the far TUN, which is the comparable throughput number.
-    s = end["sum_received"]
-    print("OK %.2f %.3f %.3f" % (s["bits_per_second"] / 1e6,
-                                 s.get("lost_percent", 100.0),
-                                 s.get("jitter_ms", 0.0)))
+    lost_pct = r.get("lost_percent", 100.0)
+    jitter = r.get("jitter_ms", 0.0)
+    if not is_num(lost_pct) or lost_pct < 0 or not is_num(jitter) or jitter < 0:
+        print("ERR 0 0 0"); sys.exit(0)
+    print("OK %.2f %.3f %.3f" % (bps / 1e6, lost_pct, jitter))
 PY
 }
 
@@ -308,11 +319,12 @@ run_one() { # slug proto dir src_ns dst_ns dst_ip run
     local tag="${slug}_${proto}_${dir//->/_}_r${run}"
     local srv_log="$OUTDIR/iperf-${tag}.srv.log"
     local cli_json="$OUTDIR/iperf-${tag}.json"
-    local srv_pid parsed st mbps loss jit
+    local iperf_timeout=$((DURATION + 30))
+    local srv_pid rc=0 parsed st mbps loss jit
     local t0 t1 c0a c1a c0b c1b dA dB ela ca cb ct
     local args
 
-    ip netns exec "$dst_ns" "$IPERF3" -s -1 -4 -p "$TPORT" >"$srv_log" 2>&1 &
+    ip netns exec "$dst_ns" timeout -k 5 "$((iperf_timeout + 5))" "$IPERF3" -s -1 -4 -p "$TPORT" >"$srv_log" 2>&1 &
     srv_pid=$!; PIDS+=("$srv_pid")
     sleep 1
 
@@ -323,9 +335,16 @@ run_one() { # slug proto dir src_ns dst_ns dst_ip run
     fi
 
     t0="$(date +%s%N)"; c0a="$(cpu_ticks "$PID_A")"; c0b="$(cpu_ticks "$PID_B")"
-    ip netns exec "$src_ns" "$IPERF3" "${args[@]}" >"$cli_json" 2>&1
+    ip netns exec "$src_ns" timeout -k 5 "$iperf_timeout" "$IPERF3" "${args[@]}" >"$cli_json" 2>&1 || rc=$?
     t1="$(date +%s%N)"; c1a="$(cpu_ticks "$PID_A")"; c1b="$(cpu_ticks "$PID_B")"
+    if [ "$rc" -ne 0 ]; then
+        kill "$srv_pid" 2>/dev/null || true
+    fi
     wait "$srv_pid" 2>/dev/null
+    if [ "$rc" -ne 0 ]; then
+        bad "$slug $proto $dir r$run: iperf3 failed (rc=$rc; see $cli_json)"
+        return 1
+    fi
 
     ela="$(awk -v a="$t0" -v b="$t1" 'BEGIN{printf "%.3f",(b-a)/1e9}')"
     dA=$((c1a - c0a)); dB=$((c1b - c0b))
