@@ -112,8 +112,8 @@ case "$*" in
     "link show "*) [ -f "$S_DIR/link.$3" ] ;;
     "-o link show "*) [ -f "$S_DIR/link.$4" ] ;;
     "link set "*" up") [ -f "$S_DIR/link.$3" ] ;;
-    "route show default") [ -n "${SRV_GW4:-}" ] && printf '%s\n' "$SRV_GW4" ;;
-    "-6 route show default") [ -n "${SRV_GW6:-}" ] && printf '%s\n' "$SRV_GW6" ;;
+    "route show default") if [ -n "${SRV_GW4:-}" ]; then printf '%s\n' "$SRV_GW4"; fi ;;
+    "-6 route show default") if [ -n "${SRV_GW6:-}" ]; then printf '%s\n' "$SRV_GW6"; fi ;;
     "-4 addr show dev "*" scope global") echo "inet 10.8.0.1/24 scope global awgsrv0" ;;
     "-6 addr show dev "*" scope global") [ "${SRV_V6:-0}" = 0 ] || echo "inet6 fd00::1/64 scope global" ;;
     *"addr show dev "*" scope global") [ "${SRV_V6:-0}" = 0 ] || echo "inet6 fd00::1/64" ;;

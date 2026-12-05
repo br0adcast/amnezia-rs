@@ -584,7 +584,7 @@ impl<'a> SetupCtx<'a> {
 
     fn arm_full_tunnel_guards_if_needed(&mut self) {
         if self.preserve_guards() {
-            block_full_tunnel_defaults(
+            if let Err(err) = block_full_tunnel_defaults(
                 self.effective.full_tunnel_intent(),
                 self.env.mode,
                 self.env.block_unrouted_family,
@@ -592,7 +592,11 @@ impl<'a> SetupCtx<'a> {
                 self.runner,
                 self.sysfs,
                 &mut self.applied.routes,
-            );
+            ) {
+                self.log.log(&format!(
+                    "ERROR: fail-closed routing could not be established: {err}"
+                ));
+            }
         }
     }
 
@@ -803,6 +807,32 @@ fn spawn_daemon(
         .map_err(|e| format!("failed to start daemon: {e}"))
 }
 
+fn arm_pre_setup_guards_if_safe(
+    intent: crate::container::FullTunnelIntent,
+    env: &ContainerEnv,
+    runner: &mut dyn CmdRunner,
+    sysfs: &dyn SysFs,
+    log: &mut dyn LogSink,
+) {
+    if env.mode == ContainerMode::Client && intent.any() {
+        let mut guard_routes = AppliedRoutes::default();
+        if let Err(err) = block_full_tunnel_defaults_if_safe(
+            intent,
+            env.mode,
+            env.block_unrouted_family,
+            &env.iface,
+            &env.proc_sys_ipv6,
+            runner,
+            sysfs,
+            &mut guard_routes,
+        ) {
+            log.log(&format!(
+                "ERROR: fail-closed routing could not be established: {err}"
+            ));
+        }
+    }
+}
+
 /// Runs the container runtime entrypoint using real OS dependencies.
 pub fn run_container(iface_arg: Option<&str>) -> i32 {
     let mut log = StdoutLog;
@@ -898,19 +928,7 @@ pub fn run_container_with(
         Ok(analyzed) => analyzed,
         Err(analyzed_err) => {
             log.log(&format!("FATAL: {analyzed_err}"));
-            if env.mode == ContainerMode::Client && analyzed_err.full_tunnel_intent.any() {
-                let mut guard_routes = AppliedRoutes::default();
-                block_full_tunnel_defaults_if_safe(
-                    analyzed_err.full_tunnel_intent,
-                    env.mode,
-                    env.block_unrouted_family,
-                    &env.iface,
-                    &env.proc_sys_ipv6,
-                    runner,
-                    sysfs,
-                    &mut guard_routes,
-                );
-            }
+            arm_pre_setup_guards_if_safe(analyzed_err.full_tunnel_intent, &env, runner, sysfs, log);
             return 1;
         }
     };
@@ -944,16 +962,12 @@ pub fn run_container_with(
         Err(err) => {
             log.log(&format!("FATAL: {err}"));
             if effective.client_full_tunnel {
-                let mut guard_routes = AppliedRoutes::default();
-                block_full_tunnel_defaults_if_safe(
+                arm_pre_setup_guards_if_safe(
                     effective.full_tunnel_intent(),
-                    env.mode,
-                    env.block_unrouted_family,
-                    &env.iface,
-                    &env.proc_sys_ipv6,
+                    &env,
                     runner,
                     sysfs,
-                    &mut guard_routes,
+                    log,
                 );
             }
             return 1;
@@ -972,17 +986,7 @@ pub fn run_container_with(
     if let Some(sig) = stop.received() {
         log.log("aborting setup because stop was requested");
         if effective.client_full_tunnel {
-            let mut guard_routes = AppliedRoutes::default();
-            block_full_tunnel_defaults_if_safe(
-                effective.full_tunnel_intent(),
-                env.mode,
-                env.block_unrouted_family,
-                &env.iface,
-                &env.proc_sys_ipv6,
-                runner,
-                sysfs,
-                &mut guard_routes,
-            );
+            arm_pre_setup_guards_if_safe(effective.full_tunnel_intent(), &env, runner, sysfs, log);
         }
         return 128 + sig;
     }
@@ -2425,6 +2429,312 @@ mod tests {
             !rt_dir.join("awg0.conf").exists(),
             "temporary secret file must be cleaned up after readiness"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn guard_failure_logs_error_on_startup_failure_and_stop_cancellation() {
+        let root = tempdir("guard-fail");
+        let cfg_dir = root.join("config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(cfg_dir.join("client.conf"), client_full_conf()).unwrap();
+        let options = RuntimeOptions {
+            uapi_dir: root.join("uapi"),
+            allow_dns: false,
+        };
+
+        // 1. Pre-setup startup failure (WG_MTU=10) when `ip route replace unreachable` fails.
+        {
+            let mut sysfs = base_sysfs("awg0");
+            let mut spawner = MockDaemonSpawner::new();
+            let mut runner = MockRunner::with_commands(&["ip", "iptables", "ip6tables"]);
+            runner.set_handler(|prog, args| match (prog, args) {
+                ("ip", ["link", "show", "awg0"]) => Ok(fail_out("Device does not exist")),
+                ("ip", ["route", "show", "default"]) => {
+                    Ok(ok_out("default via 172.17.0.1 dev eth0\n"))
+                }
+                ("ip", ["route", "del", "default"]) => Ok(ok_out("")),
+                ("ip", ["route", "replace", "unreachable", "0.0.0.0/0"]) => {
+                    Ok(fail_out("RTNETLINK answers: Operation not permitted"))
+                }
+                _ => Ok(ok_out("")),
+            });
+            let stop = MockStopSignal::none();
+            let mut probe = MockReadinessProbe::always(true);
+            let lookup = env_map(vec![
+                ("AWG_CONFIG_DIR", cfg_dir.display().to_string()),
+                ("WG_MTU", "10".to_string()),
+            ]);
+            let mut log = VecLog::new();
+            let rc = run_container_with(
+                None,
+                &lookup,
+                &mut runner,
+                &mut sysfs,
+                &mut spawner,
+                &stop,
+                &mut probe,
+                &options,
+                &mut log,
+            );
+            assert_eq!(rc, 1);
+            assert!(log.contains("ERROR: fail-closed routing could not be established:"));
+        }
+
+        // 2. Mid-setup startup failure (early daemon crash) when `ip route show default` fails.
+        {
+            let mut sysfs = base_sysfs("awg0");
+            let mut spawner = MockDaemonSpawner::new();
+            let post_launch = Rc::new(RefCell::new(false));
+            let post_launch_spawn = Rc::clone(&post_launch);
+            spawner.on_spawn = Some(Box::new(move || {
+                *post_launch_spawn.borrow_mut() = true;
+            }));
+            spawner
+                .handle_state
+                .borrow_mut()
+                .try_waits
+                .push_back(Ok(Some(DaemonExit::Code(42))));
+            let mut has_default_v4 = true;
+            let mut has_default_v6 = true;
+            let post_launch_r = Rc::clone(&post_launch);
+            let mut runner = MockRunner::with_commands(&["ip", "iptables", "ip6tables"]);
+            runner.set_handler(move |prog, args| match (prog, args) {
+                ("ip", ["link", "show", "awg0"]) => Ok(fail_out("Device does not exist")),
+                ("ip", ["route", "get", "198.51.100.7"]) => {
+                    Ok(ok_out("198.51.100.7 via 172.17.0.1 dev eth0\n"))
+                }
+                ("ip", ["route", "show", "default"]) => {
+                    if *post_launch_r.borrow() {
+                        Ok(fail_out("rtnetlink permission denied"))
+                    } else if has_default_v4 {
+                        Ok(ok_out("default via 172.17.0.1 dev eth0\n"))
+                    } else {
+                        Ok(ok_out(""))
+                    }
+                }
+                ("ip", ["route", "del", "default"]) => {
+                    has_default_v4 = false;
+                    Ok(ok_out(""))
+                }
+                ("ip", ["-6", "route", "show", "default"]) => {
+                    if has_default_v6 {
+                        Ok(ok_out("default via fe80::1 dev eth0\n"))
+                    } else {
+                        Ok(ok_out(""))
+                    }
+                }
+                ("ip", ["-6", "route", "del", "default"]) => {
+                    has_default_v6 = false;
+                    Ok(ok_out(""))
+                }
+                _ => Ok(ok_out("")),
+            });
+            let stop = MockStopSignal::none();
+            let mut probe = MockReadinessProbe::always(true);
+            let lookup = env_map(vec![("AWG_CONFIG_DIR", cfg_dir.display().to_string())]);
+            let mut log = VecLog::new();
+            let rc = run_container_with(
+                None,
+                &lookup,
+                &mut runner,
+                &mut sysfs,
+                &mut spawner,
+                &stop,
+                &mut probe,
+                &options,
+                &mut log,
+            );
+            assert_eq!(rc, 42);
+            assert!(log.contains("ERROR: fail-closed routing could not be established:"));
+        }
+
+        // 3. Stop-signal cancellation after daemon launch when `ip route show default` fails,
+        //    and direct SetupCtx check verifying guard_v4_armed stays false.
+        {
+            let mut sysfs = base_sysfs("awg0");
+            let mut spawner = MockDaemonSpawner::new();
+            let post_launch = Rc::new(RefCell::new(false));
+            let post_launch_spawn = Rc::clone(&post_launch);
+            spawner.on_spawn = Some(Box::new(move || {
+                *post_launch_spawn.borrow_mut() = true;
+            }));
+            spawner.handle_state.borrow_mut().wait_result =
+                Some(Ok(DaemonExit::Signal(libc::SIGTERM)));
+            let mut has_default_v4 = true;
+            let mut has_default_v6 = true;
+            let post_launch_r = Rc::clone(&post_launch);
+            let mut runner = MockRunner::with_commands(&["ip", "iptables", "ip6tables"]);
+            runner.set_handler(move |prog, args| match (prog, args) {
+                ("ip", ["link", "show", "awg0"]) => Ok(fail_out("Device does not exist")),
+                ("ip", ["route", "get", "198.51.100.7"]) => {
+                    Ok(ok_out("198.51.100.7 via 172.17.0.1 dev eth0\n"))
+                }
+                ("ip", ["route", "show", "default"]) => {
+                    if *post_launch_r.borrow() {
+                        Ok(fail_out("rtnetlink error"))
+                    } else if has_default_v4 {
+                        Ok(ok_out("default via 172.17.0.1 dev eth0\n"))
+                    } else {
+                        Ok(ok_out(""))
+                    }
+                }
+                ("ip", ["route", "del", "default"]) => {
+                    has_default_v4 = false;
+                    Ok(ok_out(""))
+                }
+                ("ip", ["-6", "route", "show", "default"]) => {
+                    if has_default_v6 {
+                        Ok(ok_out("default via fe80::1 dev eth0\n"))
+                    } else {
+                        Ok(ok_out(""))
+                    }
+                }
+                ("ip", ["-6", "route", "del", "default"]) => {
+                    has_default_v6 = false;
+                    Ok(ok_out(""))
+                }
+                _ => Ok(ok_out("")),
+            });
+            let stop = MockStopSignal::trigger_on_set_pid(libc::SIGTERM);
+            let mut probe = MockReadinessProbe::always(true);
+            let lookup = env_map(vec![("AWG_CONFIG_DIR", cfg_dir.display().to_string())]);
+            let mut log = VecLog::new();
+            let rc = run_container_with(
+                None,
+                &lookup,
+                &mut runner,
+                &mut sysfs,
+                &mut spawner,
+                &stop,
+                &mut probe,
+                &options,
+                &mut log,
+            );
+            assert_eq!(rc, 143);
+            assert!(log.contains("ERROR: fail-closed routing could not be established:"));
+
+            // Verify SetupCtx::arm_full_tunnel_guards_if_needed leaves guard_v4_armed == false.
+            let env = ContainerEnv::from_lookup(None, &lookup).unwrap();
+            let uapi_conf = format!(
+                "private_key={}\npublic_key={}\nendpoint=198.51.100.7:51820\nallowed_ip=0.0.0.0/0\n",
+                priv_hex(1),
+                pub_hex(2)
+            );
+            let (_, eff) = crate::container::analyze::analyze_config_text(
+                &uapi_conf,
+                "c",
+                ContainerMode::Client,
+            )
+            .unwrap();
+            let mut ctx_runner = MockRunner::with_commands(&["ip"]);
+            ctx_runner.set_handler(|_, args| match args {
+                ["route", "show", "default"] => Ok(fail_out("rtnetlink error")),
+                _ => Ok(ok_out("")),
+            });
+            let mut ctx_log = VecLog::new();
+            let mut ctx = SetupCtx {
+                env: &env,
+                effective: &eff,
+                applied: AppliedState::new(env.proc_sys_ipv6.clone()),
+                temp_secret: None,
+                runner: &mut ctx_runner,
+                sysfs: &mut sysfs,
+                stop: &stop,
+                log: &mut ctx_log,
+            };
+            ctx.arm_full_tunnel_guards_if_needed();
+            assert!(!ctx.applied.routes.guard_v4_armed);
+            assert!(ctx_log.contains("ERROR: fail-closed routing could not be established:"));
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn split_tunnel_rollback_deletes_owned_route_and_preserves_conflicting_operator_route() {
+        let root = tempdir("split-conflict-rollback");
+        let cfg_dir = root.join("config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let conf = format!(
+            "[Interface]\nPrivateKey = {}\nAddress = 10.8.0.2/24\n\n\
+             [Peer]\nPublicKey = {}\nEndpoint = 198.18.0.7:51820\nAllowedIPs = 198.51.100.0/24, 203.0.113.0/24\n",
+            priv_hex(1),
+            pub_hex(2)
+        );
+        std::fs::write(cfg_dir.join("split.conf"), conf).unwrap();
+
+        let mut sysfs = base_sysfs("awg0");
+        let mut spawner = MockDaemonSpawner::new();
+        let link_ready = Rc::new(RefCell::new(false));
+        let link_flag = Rc::clone(&link_ready);
+        spawner.on_spawn = Some(Box::new(move || {
+            *link_flag.borrow_mut() = true;
+        }));
+        let link_flag_r = Rc::clone(&link_ready);
+
+        let mut runner = MockRunner::with_commands(&["ip", "iptables"]);
+        runner.set_handler(move |prog, args| match (prog, args) {
+            ("ip", ["link", "show", "awg0"]) => {
+                if *link_flag_r.borrow() {
+                    Ok(ok_out("5: awg0: <POINTOPOINT,UP> mtu 1280\n"))
+                } else {
+                    Ok(fail_out("Device does not exist"))
+                }
+            }
+            ("ip", ["route", "show", "default"]) => Ok(ok_out("default via 172.17.0.1 dev eth0\n")),
+            ("ip", ["route", "show", "exact", "203.0.113.0/24"]) => {
+                Ok(ok_out("203.0.113.0/24 via 192.0.2.1 dev eth0\n"))
+            }
+            ("ip", ["route", "show", "exact", _]) => Ok(ok_out("")),
+            ("ip", ["-4", "addr", "show", "dev", "awg0", "scope", "global"]) => {
+                Ok(ok_out("5: awg0    inet 10.8.0.2/24 scope global awg0\n"))
+            }
+            ("ip", ["-6", "addr", "show", "dev", "awg0", "scope", "global"]) => Ok(ok_out("")),
+            ("iptables", ["-t", _, "-C", ..]) => Ok(fail_out("missing")),
+            _ => Ok(ok_out("")),
+        });
+
+        let stop = MockStopSignal::none();
+        let mut probe = MockReadinessProbe::always(true);
+        let options = RuntimeOptions {
+            uapi_dir: root.join("uapi"),
+            allow_dns: false,
+        };
+        let lookup = env_map(vec![("AWG_CONFIG_DIR", cfg_dir.display().to_string())]);
+        let mut log = VecLog::new();
+
+        let rc = run_container_with(
+            None,
+            &lookup,
+            &mut runner,
+            &mut sysfs,
+            &mut spawner,
+            &stop,
+            &mut probe,
+            &options,
+            &mut log,
+        );
+
+        assert_eq!(rc, 1);
+        assert!(
+            log.contains("FATAL: refusing to overwrite pre-existing IPv4 route for 203.0.113.0/24")
+        );
+        // First owned tunnel route was installed and then rolled back on failure.
+        assert!(runner.calls.iter().any(|(p, a)| {
+            p == "ip" && a == &vec!["route", "replace", "198.51.100.0/24", "dev", "awg0"]
+        }));
+        assert!(runner.calls.iter().any(|(p, a)| {
+            p == "ip" && a == &vec!["route", "del", "198.51.100.0/24", "dev", "awg0"]
+        }));
+        // Conflicting operator route was NEVER replaced or deleted.
+        assert!(!runner.calls.iter().any(|(p, a)| {
+            p == "ip"
+                && (a.starts_with(&["route".into(), "replace".into()])
+                    || a.starts_with(&["route".into(), "del".into()]))
+                && a.contains(&"203.0.113.0/24".to_string())
+        }));
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -1,7 +1,7 @@
 //! Two-phase fail-closed routing engine and ownership-tracked route teardown.
 
 use std::collections::BTreeSet;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
 use crate::container::analyze::{format_prefix, EffectiveConfig, Ipv6Endpoint};
@@ -476,16 +476,24 @@ pub fn resolve_endpoint_nexthop(
     Some(EndpointNexthop::Resolved(nh))
 }
 
-fn has_default_route(fam: IpFamily, runner: &mut dyn CmdRunner) -> bool {
-    let Ok(out) = run_ip(fam, &["route", "show", "default"], runner) else {
-        return false;
-    };
+fn has_default_route(fam: IpFamily, runner: &mut dyn CmdRunner) -> Result<bool, ContainerError> {
+    let out = run_ip(fam, &["route", "show", "default"], runner).map_err(|err| {
+        ContainerError::Route(format!(
+            "failed to inspect {} default route: {err}",
+            fam.label()
+        ))
+    })?;
     if !out.success() {
-        return false;
+        return Err(ContainerError::Route(format!(
+            "could not inspect {} default route (exit {})",
+            fam.label(),
+            out.status_code
+        )));
     }
-    out.stdout
+    Ok(out
+        .stdout
         .lines()
-        .any(|line| line.split_whitespace().next() == Some("default"))
+        .any(|line| line.split_whitespace().next() == Some("default")))
 }
 
 /// Removes all existing regular default routes for `fam` (up to 32 tries).
@@ -495,14 +503,14 @@ pub fn flush_default_routes(
     strict: bool,
 ) -> Result<(), ContainerError> {
     for _ in 0..32 {
-        if !has_default_route(fam, runner) {
+        if !has_default_route(fam, runner)? {
             break;
         }
         if !matches!(run_ip(fam, &["route", "del", "default"], runner), Ok(o) if o.success()) {
             break;
         }
     }
-    if strict && has_default_route(fam, runner) {
+    if strict && has_default_route(fam, runner)? {
         return Err(ContainerError::Route(format!(
             "could not remove existing {} underlay default route",
             fam.label()
@@ -522,19 +530,61 @@ pub fn block_full_tunnel_defaults(
     runner: &mut dyn CmdRunner,
     sysfs: &dyn SysFs,
     state: &mut AppliedRoutes,
-) {
+) -> Result<(), ContainerError> {
     if mode != ContainerMode::Client || !intent.any() {
-        return;
+        return Ok(());
     }
+    let mut errors = Vec::new();
+    let mut block_family = |fam: IpFamily, prefix: &str| {
+        let flush_res = flush_default_routes(fam, runner, true);
+        let guard_res = run_ip(fam, &["route", "replace", "unreachable", prefix], runner);
+        let guard_ok = matches!(&guard_res, Ok(o) if o.success());
+        if flush_res.is_ok() && guard_ok {
+            match fam {
+                IpFamily::V4 => state.guard_v4_armed = true,
+                IpFamily::V6 => state.guard_v6_armed = true,
+            }
+        }
+        if let Err(err) = flush_res {
+            errors.push(err.to_string());
+        }
+        match guard_res {
+            Ok(out) if out.success() => {}
+            Ok(out) => {
+                let detail = out.combined_trimmed();
+                if detail.is_empty() {
+                    errors.push(format!(
+                        "could not install {} unreachable guard for {prefix} (exit {})",
+                        fam.label(),
+                        out.status_code
+                    ));
+                } else {
+                    errors.push(format!(
+                        "could not install {} unreachable guard for {prefix}: {detail}",
+                        fam.label()
+                    ));
+                }
+            }
+            Err(err) => {
+                errors.push(format!(
+                    "failed to install {} unreachable guard for {prefix}: {err}",
+                    fam.label()
+                ));
+            }
+        }
+    };
+
     if intent.full_v4 || block_unrouted_family {
-        let _ = flush_default_routes(IpFamily::V4, runner, false);
-        let _ = runner.run("ip", &["route", "replace", "unreachable", "0.0.0.0/0"]);
-        state.guard_v4_armed = true;
+        block_family(IpFamily::V4, "0.0.0.0/0");
     }
     if !ipv6_disabled_in_kernel(sysfs, proc_sys_ipv6) && (intent.full_v6 || block_unrouted_family) {
-        let _ = flush_default_routes(IpFamily::V6, runner, false);
-        let _ = runner.run("ip", &["-6", "route", "replace", "unreachable", "::/0"]);
-        state.guard_v6_armed = true;
+        block_family(IpFamily::V6, "::/0");
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(ContainerError::Route(errors.join("; ")))
     }
 }
 
@@ -550,12 +600,12 @@ pub fn block_full_tunnel_defaults_if_safe(
     runner: &mut dyn CmdRunner,
     sysfs: &dyn SysFs,
     state: &mut AppliedRoutes,
-) {
+) -> Result<(), ContainerError> {
     if mode != ContainerMode::Client || !intent.any() {
-        return;
+        return Ok(());
     }
     if matches!(runner.run("ip", &["link", "show", iface]), Ok(o) if o.success()) {
-        return;
+        return Ok(());
     }
     block_full_tunnel_defaults(
         intent,
@@ -565,7 +615,7 @@ pub fn block_full_tunnel_defaults_if_safe(
         runner,
         sysfs,
         state,
-    );
+    )
 }
 
 fn format_already_pinned_desc(nh: &Nexthop) -> String {
@@ -817,6 +867,141 @@ pub fn apply_phase1_routes(
     Ok(outcome)
 }
 
+const SPECIAL_ROUTE_TYPES: &[&str] = &[
+    "unreachable",
+    "blackhole",
+    "prohibit",
+    "throw",
+    "local",
+    "broadcast",
+    "anycast",
+    "multicast",
+    "nat",
+];
+
+fn is_special_route_type(tok: &str) -> bool {
+    SPECIAL_ROUTE_TYPES.contains(&tok)
+}
+
+fn mask_v4(addr: Ipv4Addr, cidr: u8) -> Option<Ipv4Addr> {
+    if cidr > 32 {
+        return None;
+    }
+    let mask = if cidr == 0 { 0 } else { !0u32 << (32 - cidr) };
+    Some(Ipv4Addr::from(u32::from(addr) & mask))
+}
+
+fn mask_v6(addr: Ipv6Addr, cidr: u8) -> Option<Ipv6Addr> {
+    if cidr > 128 {
+        return None;
+    }
+    let mask = if cidr == 0 { 0 } else { !0u128 << (128 - cidr) };
+    Some(Ipv6Addr::from(u128::from(addr) & mask))
+}
+
+fn parse_canonical_prefix(raw: &str) -> Option<(IpAddr, u8)> {
+    if let Some((ip_str, len_str)) = raw.split_once('/') {
+        let addr: IpAddr = ip_str.parse().ok()?;
+        let cidr: u8 = len_str.parse().ok()?;
+        match addr {
+            IpAddr::V4(v4) => Some((IpAddr::V4(mask_v4(v4, cidr)?), cidr)),
+            IpAddr::V6(v6) => Some((IpAddr::V6(mask_v6(v6, cidr)?), cidr)),
+        }
+    } else {
+        let addr: IpAddr = raw.parse().ok()?;
+        match addr {
+            IpAddr::V4(v4) => Some((IpAddr::V4(v4), 32)),
+            IpAddr::V6(v6) => Some((IpAddr::V6(v6), 128)),
+        }
+    }
+}
+
+fn route_line_matches_prefix(line: &str, prefix: &str) -> bool {
+    let mut toks = line.split_whitespace();
+    let Some(first) = toks.next() else {
+        return false;
+    };
+    let dest = if is_special_route_type(first) {
+        let Some(next) = toks.next() else {
+            return false;
+        };
+        next
+    } else {
+        first
+    };
+
+    let Some(want) = parse_canonical_prefix(prefix) else {
+        return false;
+    };
+    if dest == "default" {
+        return want.1 == 0
+            && match want.0 {
+                IpAddr::V4(v4) => v4 == Ipv4Addr::UNSPECIFIED,
+                IpAddr::V6(v6) => v6 == Ipv6Addr::UNSPECIFIED,
+            };
+    }
+    parse_canonical_prefix(dest) == Some(want)
+}
+
+fn inspect_exact_routes(
+    fam: IpFamily,
+    prefix: &str,
+    runner: &mut dyn CmdRunner,
+) -> Result<Vec<String>, ContainerError> {
+    let out = run_ip(fam, &["route", "show", "exact", prefix], runner).map_err(|err| {
+        ContainerError::Route(format!(
+            "failed to inspect existing {} route for {prefix}: {err}",
+            fam.label()
+        ))
+    })?;
+    if !out.success() {
+        let detail = out.combined_trimmed();
+        return Err(ContainerError::Route(if detail.is_empty() {
+            format!(
+                "could not inspect existing {} route for {prefix} (exit {})",
+                fam.label(),
+                out.status_code
+            )
+        } else {
+            format!(
+                "could not inspect existing {} route for {prefix}: {detail}",
+                fam.label()
+            )
+        }));
+    }
+    Ok(out
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && route_line_matches_prefix(line, prefix))
+        .map(str::to_string)
+        .collect())
+}
+
+fn is_identical_direct_route(line: &str, iface: &str) -> bool {
+    let mut toks = line.split_whitespace();
+    let Some(first) = toks.next() else {
+        return false;
+    };
+    if is_special_route_type(first) {
+        return false;
+    }
+    let mut has_dev = false;
+    while let Some(tok) = toks.next() {
+        match tok {
+            "via" | "nexthop" => return false,
+            "dev" => {
+                if toks.next() != Some(iface) {
+                    return false;
+                }
+                has_dev = true;
+            }
+            _ => {}
+        }
+    }
+    has_dev
+}
+
 fn install_tunnel_route(
     fam: IpFamily,
     prefix: &str,
@@ -825,6 +1010,25 @@ fn install_tunnel_route(
     state: &mut AppliedRoutes,
     log: &mut dyn LogSink,
 ) -> Result<(), ContainerError> {
+    if prefix != "0.0.0.0/0" && prefix != "::/0" {
+        let existing = inspect_exact_routes(fam, prefix, runner)?;
+        if !existing.is_empty() {
+            if let Some(conflict) = existing
+                .iter()
+                .find(|line| !is_identical_direct_route(line, iface))
+            {
+                return Err(ContainerError::Route(format!(
+                    "refusing to overwrite pre-existing {} route for {prefix}: {conflict}",
+                    fam.label()
+                )));
+            }
+            log.log(&format!(
+                "route: {prefix} dev {iface} already present; preserving original ownership"
+            ));
+            return Ok(());
+        }
+    }
+
     log.log(&format!("route: {prefix} dev {iface}"));
     let args = vec![prefix.to_string(), "dev".to_string(), iface.to_string()];
     if !replace_route(fam, &args, runner) {
@@ -1821,7 +2025,8 @@ default via 172.18.0.1 dev eth2 metric 200
             &mut runner,
             &sysfs,
             &mut state,
-        );
+        )
+        .unwrap();
         assert!(!state.guard_v4_armed);
         assert_eq!(runner.calls.len(), 1);
 
@@ -1848,7 +2053,8 @@ default via 172.18.0.1 dev eth2 metric 200
             &mut runner2,
             &sysfs,
             &mut state,
-        );
+        )
+        .unwrap();
         assert!(state.guard_v4_armed);
         assert!(state.guard_v6_armed);
 
@@ -1924,5 +2130,471 @@ default via 172.18.0.1 dev eth2 metric 200
         runner3.calls.clear();
         state3.teardown(&mut runner3, false, &mut log3);
         assert!(runner3.calls.is_empty());
+    }
+
+    #[test]
+    fn route_line_matching_and_identical_direct_route_detection() {
+        assert!(route_line_matches_prefix(
+            "203.0.113.5 via 10.0.0.1 dev eth0",
+            "203.0.113.5/32"
+        ));
+        assert!(route_line_matches_prefix(
+            "203.0.113.5/32 dev awg0",
+            "203.0.113.5/32"
+        ));
+        assert!(route_line_matches_prefix(
+            "2001:db8::5 dev awg0 metric 1024",
+            "2001:db8:0:0::5/128"
+        ));
+        assert!(route_line_matches_prefix(
+            "2001:db8::/48 dev awg0",
+            "2001:db8:0::/48"
+        ));
+        assert!(route_line_matches_prefix(
+            "default via 192.0.2.1 dev eth0",
+            "0.0.0.0/0"
+        ));
+        assert!(route_line_matches_prefix(
+            "default via fe80::1 dev eth0",
+            "::/0"
+        ));
+        assert!(route_line_matches_prefix(
+            "unreachable 203.0.113.0/24",
+            "203.0.113.0/24"
+        ));
+        assert!(!route_line_matches_prefix(
+            "198.51.100.7 via 172.30.0.1 dev eth0",
+            "192.0.2.0/24"
+        ));
+        assert!(!route_line_matches_prefix(
+            "198.51.100.7 via 172.30.0.1 dev eth0",
+            "198.51.100.0/24"
+        ));
+
+        assert!(is_identical_direct_route("203.0.113.0/24 dev awg0", "awg0"));
+        assert!(is_identical_direct_route(
+            "10.8.0.0/24 dev awg0 proto kernel scope link src 10.8.0.1",
+            "awg0"
+        ));
+        assert!(!is_identical_direct_route(
+            "203.0.113.0/24 via 192.0.2.1 dev eth0",
+            "eth0"
+        ));
+        assert!(!is_identical_direct_route(
+            "203.0.113.0/24 via 192.0.2.1 dev awg0",
+            "awg0"
+        ));
+        assert!(!is_identical_direct_route(
+            "203.0.113.0/24 dev eth0",
+            "awg0"
+        ));
+        assert!(!is_identical_direct_route(
+            "unreachable 203.0.113.0/24 dev awg0",
+            "awg0"
+        ));
+        assert!(!is_identical_direct_route(
+            "203.0.113.0/24 nexthop dev awg0 weight 1",
+            "awg0"
+        ));
+    }
+
+    #[test]
+    fn phase2_refuses_conflicting_preexisting_v4_and_v6_routes_without_modifying_them() {
+        let pk = peer_key(2);
+        let sysfs = setup_sysfs_dual_stack();
+        let proc6 = Path::new("/proc/sys/net/ipv6");
+
+        // Conflicting IPv4 route.
+        let text_v4 = base_uapi(&format!(
+            "public_key={pk}\nendpoint=198.51.100.7:51820\nallowed_ip=203.0.113.0/24\n"
+        ));
+        let (_, eff_v4) = analyze_config_text(&text_v4, "c4.conf", ContainerMode::Client).unwrap();
+        let mut runner_v4 = MockRunner::new();
+        runner_v4.set_handler(|_, args| match args {
+            ["route", "show", "exact", "203.0.113.0/24"] => Ok(CmdOutput {
+                status_code: 0,
+                stdout: "203.0.113.0/24 via 192.0.2.1 dev eth0\n".to_string(),
+                stderr: String::new(),
+            }),
+            _ => Ok(CmdOutput {
+                status_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+        });
+        let mut state_v4 = AppliedRoutes::default();
+        let mut log_v4 = VecLog::new();
+        let err = apply_phase2_routes(
+            &eff_v4,
+            ContainerMode::Client,
+            true,
+            Phase1Outcome::default(),
+            "awg0",
+            true,
+            false,
+            1420,
+            proc6,
+            &mut runner_v4,
+            &sysfs,
+            &mut state_v4,
+            &mut log_v4,
+        )
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("refusing to overwrite pre-existing IPv4 route for 203.0.113.0/24"));
+        assert!(state_v4.owned_tunnel_routes.is_empty());
+        state_v4.teardown(&mut runner_v4, false, &mut log_v4);
+        assert!(!runner_v4.calls.iter().any(|(p, a)| {
+            p == "ip"
+                && (a.starts_with(&["route".into(), "replace".into()])
+                    || a.starts_with(&["route".into(), "del".into()]))
+                && a.contains(&"203.0.113.0/24".to_string())
+        }));
+
+        // Conflicting IPv6 route.
+        let text_v6 = base_uapi(&format!(
+            "public_key={pk}\nendpoint=198.51.100.7:51820\nallowed_ip=2001:db8:42::/48\n"
+        ));
+        let (_, eff_v6) = analyze_config_text(&text_v6, "c6.conf", ContainerMode::Client).unwrap();
+        let mut runner_v6 = MockRunner::new();
+        runner_v6.set_handler(|_, args| match args {
+            ["-6", "route", "show", "exact", "2001:db8:42::/48"] => Ok(CmdOutput {
+                status_code: 0,
+                stdout: "unreachable 2001:db8:42::/48 dev lo metric 1024\n".to_string(),
+                stderr: String::new(),
+            }),
+            _ => Ok(CmdOutput {
+                status_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+        });
+        let mut state_v6 = AppliedRoutes::default();
+        let mut log_v6 = VecLog::new();
+        let err6 = apply_phase2_routes(
+            &eff_v6,
+            ContainerMode::Client,
+            true,
+            Phase1Outcome::default(),
+            "awg0",
+            false,
+            true,
+            1420,
+            proc6,
+            &mut runner_v6,
+            &sysfs,
+            &mut state_v6,
+            &mut log_v6,
+        )
+        .unwrap_err();
+        assert!(err6
+            .to_string()
+            .contains("refusing to overwrite pre-existing IPv6 route for 2001:db8:42::/48"));
+        assert!(state_v6.owned_tunnel_routes.is_empty());
+        state_v6.teardown(&mut runner_v6, false, &mut log_v6);
+        assert!(!runner_v6.calls.iter().any(|(p, a)| {
+            p == "ip"
+                && (a.contains(&"replace".to_string()) || a.contains(&"del".to_string()))
+                && a.contains(&"2001:db8:42::/48".to_string())
+        }));
+    }
+
+    #[test]
+    fn phase2_preserves_already_present_identical_and_kernel_connected_routes() {
+        let pk = peer_key(2);
+        let text = base_uapi(&format!(
+            "public_key={pk}\nendpoint=198.51.100.7:51820\nallowed_ip=203.0.113.0/24\nallowed_ip=10.8.0.0/24\n"
+        ));
+        let (_, eff) = analyze_config_text(&text, "ident.conf", ContainerMode::Client).unwrap();
+        let sysfs = setup_sysfs_dual_stack();
+        let proc6 = Path::new("/proc/sys/net/ipv6");
+        let mut runner = MockRunner::new();
+        runner.set_handler(|_, args| match args {
+            ["route", "show", "exact", "203.0.113.0/24"] => Ok(CmdOutput {
+                status_code: 0,
+                stdout: "203.0.113.0/24 dev awg0\n".to_string(),
+                stderr: String::new(),
+            }),
+            ["route", "show", "exact", "10.8.0.0/24"] => Ok(CmdOutput {
+                status_code: 0,
+                stdout: "10.8.0.0/24 dev awg0 proto kernel scope link src 10.8.0.1\n".to_string(),
+                stderr: String::new(),
+            }),
+            _ => Ok(CmdOutput {
+                status_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+        });
+
+        let mut state = AppliedRoutes::default();
+        let mut log = VecLog::new();
+        apply_phase2_routes(
+            &eff,
+            ContainerMode::Client,
+            true,
+            Phase1Outcome::default(),
+            "awg0",
+            true,
+            false,
+            1420,
+            proc6,
+            &mut runner,
+            &sysfs,
+            &mut state,
+            &mut log,
+        )
+        .unwrap();
+
+        assert!(state.owned_tunnel_routes.is_empty());
+        assert!(log.contains(
+            "route: 203.0.113.0/24 dev awg0 already present; preserving original ownership"
+        ));
+        assert!(log.contains(
+            "route: 10.8.0.0/24 dev awg0 already present; preserving original ownership"
+        ));
+        assert!(!runner
+            .calls
+            .iter()
+            .any(|(p, a)| p == "ip" && a.starts_with(&["route".into(), "replace".into()])));
+
+        runner.calls.clear();
+        state.teardown(&mut runner, false, &mut log);
+        assert!(runner.calls.is_empty());
+    }
+
+    #[test]
+    fn inspect_exact_routes_propagates_nonzero_exit_and_io_error() {
+        let mut runner_exit = MockRunner::new();
+        runner_exit.push_fail(2, "netlink failure");
+        let err_exit =
+            inspect_exact_routes(IpFamily::V4, "203.0.113.0/24", &mut runner_exit).unwrap_err();
+        assert!(err_exit
+            .to_string()
+            .contains("could not inspect existing IPv4 route for 203.0.113.0/24"));
+
+        let mut runner_io = MockRunner::new();
+        runner_io.push_response(Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "ip missing",
+        )));
+        let err_io =
+            inspect_exact_routes(IpFamily::V4, "203.0.113.0/24", &mut runner_io).unwrap_err();
+        assert!(err_io
+            .to_string()
+            .contains("failed to inspect existing IPv4 route for 203.0.113.0/24"));
+    }
+
+    #[test]
+    fn flush_default_routes_strict_propagates_inspection_failures() {
+        // Nonzero exit on `ip route show default` -> Err.
+        let mut runner_exit = MockRunner::new();
+        runner_exit.push_fail(1, "permission denied");
+        let err_exit = flush_default_routes(IpFamily::V4, &mut runner_exit, true).unwrap_err();
+        assert!(err_exit
+            .to_string()
+            .contains("could not inspect IPv4 default route"));
+
+        // IO error on `ip route show default` -> Err.
+        let mut runner_io = MockRunner::new();
+        runner_io.push_response(Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "ip not found",
+        )));
+        let err_io = flush_default_routes(IpFamily::V4, &mut runner_io, true).unwrap_err();
+        assert!(err_io
+            .to_string()
+            .contains("failed to inspect IPv4 default route"));
+
+        // Inspection failure AFTER loop (on strict re-check) also returns Err.
+        let mut runner_after = MockRunner::new();
+        runner_after.push_ok("default via 192.0.2.1 dev eth0\n");
+        runner_after.push_fail(1, "del failed");
+        runner_after.push_fail(1, "show failed");
+        let err_after = flush_default_routes(IpFamily::V4, &mut runner_after, true).unwrap_err();
+        assert!(err_after
+            .to_string()
+            .contains("could not inspect IPv4 default route"));
+    }
+
+    #[test]
+    fn block_full_tunnel_defaults_failure_modes_and_per_family_arming() {
+        let sysfs = setup_sysfs_dual_stack();
+        let proc6 = Path::new("/proc/sys/net/ipv6");
+        let intent_v4_only_flag = FullTunnelIntent {
+            full_v4: true,
+            full_v6: false,
+        };
+
+        // 1. `ip route show default` fails (nonzero exit) -> Err, guard_v4_armed stays false,
+        //    and `unreachable` replace was still attempted (defense in depth).
+        let mut runner1 = MockRunner::new();
+        runner1.set_handler(|_, args| match args {
+            ["route", "show", "default"] => Ok(CmdOutput {
+                status_code: 2,
+                stdout: String::new(),
+                stderr: "rtnetlink error".into(),
+            }),
+            _ => Ok(CmdOutput {
+                status_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+        });
+        let mut state1 = AppliedRoutes::default();
+        let err1 = block_full_tunnel_defaults(
+            intent_v4_only_flag,
+            ContainerMode::Client,
+            false,
+            proc6,
+            &mut runner1,
+            &sysfs,
+            &mut state1,
+        )
+        .unwrap_err();
+        assert!(!state1.guard_v4_armed);
+        assert!(err1
+            .to_string()
+            .contains("could not inspect IPv4 default route"));
+        assert!(runner1.calls.iter().any(|(p, a)| {
+            p == "ip" && a == &vec!["route", "replace", "unreachable", "0.0.0.0/0"]
+        }));
+
+        // 2. `ip route show default` IO error -> Err, guard_v4_armed stays false.
+        let mut runner1b = MockRunner::new();
+        runner1b.set_handler(|_, args| match args {
+            ["route", "show", "default"] => Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "ip missing",
+            )),
+            _ => Ok(CmdOutput {
+                status_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+        });
+        let mut state1b = AppliedRoutes::default();
+        let err1b = block_full_tunnel_defaults(
+            intent_v4_only_flag,
+            ContainerMode::Client,
+            false,
+            proc6,
+            &mut runner1b,
+            &sysfs,
+            &mut state1b,
+        )
+        .unwrap_err();
+        assert!(!state1b.guard_v4_armed);
+        assert!(err1b
+            .to_string()
+            .contains("failed to inspect IPv4 default route"));
+
+        // 3. `ip route del default` fails AND `ip route replace unreachable 0.0.0.0/0` fails.
+        let mut runner2 = MockRunner::new();
+        runner2.set_handler(|_, args| match args {
+            ["route", "show", "default"] => Ok(CmdOutput {
+                status_code: 0,
+                stdout: "default via 192.0.2.1 dev eth0\n".into(),
+                stderr: String::new(),
+            }),
+            ["route", "del", "default"] => Ok(CmdOutput {
+                status_code: 2,
+                stdout: String::new(),
+                stderr: "Operation not permitted".into(),
+            }),
+            ["route", "replace", "unreachable", "0.0.0.0/0"] => Ok(CmdOutput {
+                status_code: 2,
+                stdout: String::new(),
+                stderr: "Operation not permitted".into(),
+            }),
+            _ => Ok(CmdOutput {
+                status_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+        });
+        let mut state2 = AppliedRoutes::default();
+        let err2 = block_full_tunnel_defaults(
+            intent_v4_only_flag,
+            ContainerMode::Client,
+            false,
+            proc6,
+            &mut runner2,
+            &sysfs,
+            &mut state2,
+        )
+        .unwrap_err();
+        assert!(!state2.guard_v4_armed);
+        assert!(err2
+            .to_string()
+            .contains("could not remove existing IPv4 underlay default route"));
+        assert!(err2
+            .to_string()
+            .contains("could not install IPv4 unreachable guard for 0.0.0.0/0"));
+
+        // 4. `flush_default_routes` fails while `unreachable` succeeds -> Err and guard_v4_armed stays false.
+        let mut runner3 = MockRunner::new();
+        runner3.set_handler(|_, args| match args {
+            ["route", "show", "default"] => Ok(CmdOutput {
+                status_code: 0,
+                stdout: "default via 192.0.2.1 dev eth0\n".into(),
+                stderr: String::new(),
+            }),
+            ["route", "del", "default"] => Ok(CmdOutput {
+                status_code: 2,
+                stdout: String::new(),
+                stderr: "Operation not permitted".into(),
+            }),
+            _ => Ok(CmdOutput {
+                status_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+        });
+        let mut state3 = AppliedRoutes::default();
+        let err3 = block_full_tunnel_defaults(
+            intent_v4_only_flag,
+            ContainerMode::Client,
+            false,
+            proc6,
+            &mut runner3,
+            &sysfs,
+            &mut state3,
+        )
+        .unwrap_err();
+        assert!(!state3.guard_v4_armed);
+        assert!(err3
+            .to_string()
+            .contains("could not remove existing IPv4 underlay default route"));
+
+        // 5. IPv4 guard fails while IPv6 guard succeeds -> guard_v4_armed == false, guard_v6_armed == true, Err reports IPv4.
+        let mut runner4 = MockRunner::new();
+        runner4.set_handler(|_, args| match args {
+            ["route", "replace", "unreachable", "0.0.0.0/0"] => Ok(CmdOutput {
+                status_code: 2,
+                stdout: String::new(),
+                stderr: "Operation not permitted".into(),
+            }),
+            _ => Ok(CmdOutput {
+                status_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+        });
+        let mut state4 = AppliedRoutes::default();
+        let err4 = block_full_tunnel_defaults(
+            intent_v4_only_flag,
+            ContainerMode::Client,
+            true,
+            proc6,
+            &mut runner4,
+            &sysfs,
+            &mut state4,
+        )
+        .unwrap_err();
+        assert!(!state4.guard_v4_armed);
+        assert!(state4.guard_v6_armed);
+        assert!(err4.to_string().contains("IPv4"));
     }
 }
