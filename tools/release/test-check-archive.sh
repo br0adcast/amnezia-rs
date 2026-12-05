@@ -22,7 +22,7 @@ printf 'different-binary\n' > "$work/other-bin"
 
 # archive NAME ARCH VARIANT CMD [FLAG]: a docker save archive with runtime layer(s).
 archive() {
-    python3 - "$work/$1.tar" "$2" "$3" "$4" "${5:-}" "$work/fake-bin" <<'EOF'
+    if ! python3 - "$work/$1.tar" "$2" "$3" "$4" "${5:-}" "$work/fake-bin" <<'EOF'
 import hashlib, io, json, sys, tarfile
 
 path, arch, variant, cmd, flag, bin_path = sys.argv[1:7]
@@ -122,6 +122,10 @@ elif flag == "trailing-slash-file":
 elif flag == "trailing-slash-dir":
     base_entries.insert(0, ("./", "dir", b"", 0o755))
     base_entries.insert(1, ("etc/", "dir", b"", 0o755))
+elif flag == "baked-config":
+    base_entries.append(("etc/amneziawg/awg0.conf", "file", b"private_key=test\n", 0o600))
+elif flag == "file-ancestor-before-child":
+    base_entries.insert(0, ("usr/local", "file", b"not-a-dir\n", 0o644))
 
 oci_layers = []
 docker_layers = []
@@ -179,6 +183,12 @@ else:
         files[f"blobs/sha256/{l2_digest}"] = l2
         oci_layers.append({"digest": f"sha256:{l2_digest}", "size": len(l2)})
         docker_layers.append(f"blobs/sha256/{l2_digest}")
+    elif flag == "replace-usr-local-file":
+        l2 = make_layer([("usr/local", "file", b"not-a-dir\n", 0o644)])
+        l2_digest = hashlib.sha256(l2).hexdigest()
+        files[f"blobs/sha256/{l2_digest}"] = l2
+        oci_layers.append({"digest": f"sha256:{l2_digest}", "size": len(l2)})
+        docker_layers.append(f"blobs/sha256/{l2_digest}")
     elif flag == "corrupt-layer-blob":
         # Tamper with layer bytes while keeping the digest path unchanged (same length).
         files[f"blobs/sha256/{l1_digest}"] = b"\x00" + l1[1:]
@@ -203,7 +213,7 @@ if flag == "nested-index":
         "schemaVersion": 2,
         "manifests": [{"digest": f"sha256:{nd}", "size": len(nested)}],
     }).encode()
-elif flag != "no-manifest":
+elif flag not in ("no-manifest", "no-index"):
     m = json.dumps({
         "schemaVersion": 2,
         "config": {"digest": f"sha256:{oci_cfg_digest}", "size": len(files[f"blobs/sha256/{oci_cfg_digest}"])},
@@ -245,13 +255,39 @@ with tarfile.open(path, "w") as tar:
         info.size = len(data)
         tar.addfile(info, io.BytesIO(data))
 EOF
+    then
+        echo "FAIL archive generator for $1 failed" >&2
+        exit 1
+    fi
 }
 
 expect() { # label, want (pass|fail), archive, arch, [extra args...]
     label=$1 want=$2 arc=$3 arch=$4
     shift 4
-    if python3 "$here/check-archive.py" "$work/$arc.tar" "$arch" "$@" >/dev/null 2>&1; then got=pass; else got=fail; fi
-    if [ "$got" = "$want" ]; then echo "ok   $label"; else echo "FAIL $label: expected $want, got $got"; failed=1; fi
+    tar="$work/$arc.tar"
+    if [ ! -f "$tar" ]; then
+        echo "FAIL $label: missing archive $tar"
+        failed=1
+        return
+    fi
+    out=""
+    if out=$(python3 "$here/check-archive.py" "$tar" "$arch" "$@" 2>&1); then got=pass; else got=fail; fi
+    if [ "$want" = fail ]; then
+        case "$out" in
+            *FileNotFoundError*|*Traceback*|*"usage:"*)
+                echo "FAIL $label: unexpected crash/usage error: $out"
+                failed=1
+                return
+                ;;
+            *"$tar:"*) ;;
+            *)
+                echo "FAIL $label: failure message did not identify archive '$tar': $out"
+                failed=1
+                return
+                ;;
+        esac
+    fi
+    if [ "$got" = "$want" ]; then echo "ok   $label"; else echo "FAIL $label: expected $want, got $got ($out)"; failed=1; fi
 }
 
 archive armv7 arm v7 /entrypoint.sh
@@ -295,6 +331,10 @@ archive whregbefore amd64 "" /entrypoint.sh whiteout-reg-before
 archive whregafter amd64 "" /entrypoint.sh whiteout-reg-after
 archive whopqbefore amd64 "" /entrypoint.sh whiteout-opq-before
 archive whopqafter amd64 "" /entrypoint.sh whiteout-opq-after
+archive replaceusrlocal amd64 "" /entrypoint.sh replace-usr-local-file
+archive noindex amd64 "" /entrypoint.sh no-index
+archive bakedconf amd64 "" /entrypoint.sh baked-config
+archive fileancestor amd64 "" /entrypoint.sh file-ancestor-before-child
 
 expect "armv7 passes" pass armv7 armv7
 expect "arm64 passes" pass arm64 arm64
@@ -342,4 +382,9 @@ expect "regular whiteout before same-layer replacement passes" pass whregbefore 
 expect "regular whiteout after same-layer replacement passes" pass whregafter amd64 --binary "$work/fake-bin"
 expect "opaque whiteout before same-layer replacement passes" pass whopqbefore amd64 --binary "$work/fake-bin"
 expect "opaque whiteout after same-layer replacement passes" pass whopqafter amd64 --binary "$work/fake-bin"
+expect "upper-layer file replacing /usr/local fails" fail replaceusrlocal amd64
+expect "missing index.json fails" fail noindex amd64
+expect "baked /etc/amneziawg/awg0.conf fails" fail bakedconf amd64
+expect "baked /etc/amneziawg/awg0.conf passes with --allow-baked-config" pass bakedconf amd64 --allow-baked-config
+expect "non-directory ancestor /usr/local before child fails" fail fileancestor amd64
 exit "$failed"

@@ -8,9 +8,82 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  secret-scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Install verified Betterleaks v1.10.1
+        run: |
+          version="1.10.1"
+          url="https://github.com/betterleaks/betterleaks/releases/download/v${version}/betterleaks_${version}_linux_x64.tar.gz"
+          sha256="c174b42d7aa60caf58c0c3e555c0e4bed01fe6b0d99a412bce777b5af4ce913e"
+          curl -fsSL "$url" -o "$RUNNER_TEMP/betterleaks.tar.gz"
+          echo "$sha256  $RUNNER_TEMP/betterleaks.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/betterleaks-bin"
+          tar -xzf "$RUNNER_TEMP/betterleaks.tar.gz" -C "$RUNNER_TEMP/betterleaks-bin"
+          chmod +x "$RUNNER_TEMP/betterleaks-bin/betterleaks"
+          echo "$RUNNER_TEMP/betterleaks-bin" >> "$GITHUB_PATH"
+
+      - name: Scan snapshot and commit range (offline, redacted)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          scan_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/betterleaks-scan.XXXXXX")"
+          chmod 700 "$scan_dir"
+          trap 'rm -rf "$scan_dir"' EXIT
+
+          mkdir -p "$scan_dir/tree"
+          git archive HEAD | tar -x -C "$scan_dir/tree"
+          betterleaks dir \
+            -c .betterleaks.toml \
+            --no-banner --no-color --redact=100 \
+            -f json -r "$scan_dir/dir-report.json" \
+            "$scan_dir/tree"
+
+          range=""
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+            range="${PR_BASE_SHA}..HEAD"
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+            range="${PUSH_BEFORE}..${HEAD_SHA}"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            range="HEAD~1..HEAD"
+          fi
+
+          if [ -n "$range" ]; then
+            echo "Scanning git commit range: $range"
+            betterleaks git \
+              -c .betterleaks.toml \
+              --no-banner --no-color --redact=100 \
+              --log-opts="$range" \
+              -f json -r "$scan_dir/git-report.json" \
+              .
+          else
+            echo "Scanning single root commit HEAD"
+            betterleaks git \
+              -c .betterleaks.toml \
+              --no-banner --no-color --redact=100 \
+              --log-opts="-n 1 HEAD" \
+              -f json -r "$scan_dir/git-report.json" \
+              .
+          fi
+
   test:
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -30,6 +103,26 @@ jobs:
       - name: Unit, binary, CLI, and golden tests
         run: cargo test --locked
 
+      - name: Unprivileged subprocess tests
+        run: cargo test --locked --bin amnezia-rs -- --ignored
+
+      - name: Privileged network namespace tests
+        run: |
+          bin="$(cargo test --locked --lib --no-run --message-format=json | python3 -c '
+          import json, sys
+          bins = [
+              msg["executable"]
+              for msg in map(json.loads, sys.stdin)
+              if msg.get("reason") == "compiler-artifact"
+              and msg.get("profile", {}).get("test")
+              and msg.get("executable")
+              and "lib" in msg.get("target", {}).get("kind", [])
+          ]
+          assert len(bins) == 1, f"expected 1 lib test binary, got {bins}"
+          print(bins[0])
+          ')"
+          sudo -n unshare -n sh -eu -c 'ip link set lo mtu 1280 up && "$1" --ignored --test-threads=1' _ "$bin"
+
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
@@ -42,11 +135,19 @@ jobs:
       - name: Container entrypoint tests
         env:
           AWG_REQUIRE_NETNS: "1"
+          AWG_REQUIRE_NONROOT: "1"
         run: |
           for t in tests/container/*.sh; do
             echo "==> $t"
-            sh "$t"
+            out="$(sh "$t" 2>&1)" || { printf '%s\n' "$out"; exit 1; }
+            printf '%s\n' "$out"
+            case "$out" in
+              *skip:*) echo "ERROR: unexpected skip in $t" >&2; exit 1 ;;
+            esac
           done
+
+      - name: Import fixtures are current
+        run: python3 tools/import-fixtures/gen.py --check
 
       - name: Release archive, notices, and notes check tests
         run: |
@@ -57,9 +158,16 @@ jobs:
       - name: Third-party notices are current
         run: bash tools/release/notices.sh --check
 
+      - name: Execute aarch64 NEON stitched assembly tests (QEMU)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER=qemu-aarch64 \
+            cargo test --locked --target aarch64-unknown-linux-musl --lib crypto::
+
       - name: Cross-arch static musl binaries
         run: |
-          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          version="$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["package"]["version"])' Cargo.toml)"
           bash tools/release/build-binaries.sh "$version"
           for arch in amd64 arm64 armv7; do
             bin="dist/amnezia-rs-$version-$arch"
@@ -81,11 +189,14 @@ jobs:
 
   docker-source-build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Build default source-build Docker stage
         run: |
+          version="$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["package"]["version"])' Cargo.toml)"
+          revision="$(git rev-parse --short HEAD)"
           extra_flags=()
           build_help="$(docker build --help 2>&1 || true)"
           case "$build_help" in
@@ -94,7 +205,10 @@ jobs:
           case "$build_help" in
             *--sbom*) extra_flags+=(--sbom=false) ;;
           esac
-          docker build "${extra_flags[@]}" -t amnezia-rs:ci-source .
+          docker build "${extra_flags[@]}" \
+            --build-arg "VERSION=$version" \
+            --build-arg "REVISION=$revision" \
+            -t amnezia-rs:ci-source .
 
       - name: Smoke-test source-built container image
         run: |

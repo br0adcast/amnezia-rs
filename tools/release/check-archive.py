@@ -9,7 +9,7 @@ in the merged layer filesystem (handling hardlinks and symlink resolution), and
 optional SHA-256 parity between /usr/local/bin/amnezia-rs and a standalone
 release binary.
 
-    python3 tools/release/check-archive.py ARCHIVE amd64|arm64|armv7 [--binary PATH]
+    python3 tools/release/check-archive.py ARCHIVE amd64|arm64|armv7 [--binary PATH] [--allow-baked-config]
 """
 import argparse
 import hashlib
@@ -202,6 +202,13 @@ def verify_layer_blob(
     return want_hex
 
 
+def drop_descendants(fs: dict, rel: str) -> None:
+    prefix = f"{rel}/"
+    for existing in list(fs.keys()):
+        if existing.startswith(prefix):
+            del fs[existing]
+
+
 def apply_layer(layer_fh, fs: dict, layer_label: str) -> None:
     with tarfile.open(fileobj=layer_fh, mode="r:*") as layer:
         whiteouts: list[tuple[str, str]] = []
@@ -243,6 +250,8 @@ def apply_layer(layer_fh, fs: dict, layer_label: str) -> None:
                         del fs[existing]
 
         for rel, member in entries:
+            if not member.isdir():
+                drop_descendants(fs, rel)
             if member.issym():
                 fs[rel] = ("symlink", member.mode, 0, member.linkname)
             elif member.islnk():
@@ -269,41 +278,68 @@ def apply_layer(layer_fh, fs: dict, layer_label: str) -> None:
                 fs[rel] = ("other", member.mode, 0, None)
 
 
-def resolve_in_fs(fs: dict, rel_path: str):
-    """Resolve symlinks inside the merged container root filesystem without
-    escaping root or looping. Returns the final fs entry tuple or None."""
-    cur = rel_path
-    seen: set[str] = set()
-    for _ in range(16):
-        if cur in seen:
-            return None
-        seen.add(cur)
-        entry = fs.get(cur)
-        if entry is None:
-            return None
-        if entry[0] != "symlink":
-            return entry
-        linkname = entry[3]
-        if not isinstance(linkname, str) or not linkname or "\x00" in linkname:
-            return None
-        if linkname.startswith("/"):
-            raw = linkname.lstrip("/")
+def _apply_symlink_target(cur_dir_parts: list[str], linkname: str) -> list[str] | None:
+    if not isinstance(linkname, str) or not linkname or "\x00" in linkname:
+        return None
+    stack: list[str] = [] if linkname.startswith("/") else list(cur_dir_parts)
+    for part in linkname.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not stack:
+                return None
+            stack.pop()
         else:
-            parent = posixpath.dirname(cur)
-            raw = posixpath.join(parent, linkname) if parent else linkname
-        stack: list[str] = []
-        for part in raw.split("/"):
-            if part in ("", "."):
-                continue
-            if part == "..":
-                if not stack:
+            stack.append(part)
+    return stack
+
+
+def resolve_in_fs(fs: dict, rel_path: str, follow_last: bool = True):
+    """Resolve `rel_path` inside the merged container root filesystem, walking
+    every ancestor component (following intermediate directory symlinks,
+    rejecting non-directory ancestors, loops, and root escapes). Returns the
+    final fs entry tuple or None."""
+    parts = [p for p in rel_path.split("/") if p not in ("", ".")]
+    if not parts or ".." in parts:
+        return None
+    hops = 0
+    idx = 0
+    resolved_parts: list[str] = []
+    while idx < len(parts):
+        part = parts[idx]
+        is_last = idx == len(parts) - 1
+        cand = "/".join(resolved_parts + [part])
+        entry = fs.get(cand)
+        if is_last:
+            if entry is None:
+                return None
+            if entry[0] == "symlink" and follow_last:
+                hops += 1
+                if hops > 32:
                     return None
-                stack.pop()
-            else:
-                stack.append(part)
-        if not stack:
+                target_parts = _apply_symlink_target(resolved_parts, entry[3])
+                if not target_parts:
+                    return None
+                parts = target_parts
+                idx = 0
+                resolved_parts = []
+                continue
+            return entry
+        if entry is None or entry[0] == "dir":
+            resolved_parts.append(part)
+            idx += 1
+        elif entry[0] == "symlink":
+            hops += 1
+            if hops > 32:
+                return None
+            target_parts = _apply_symlink_target(resolved_parts, entry[3])
+            if target_parts is None:
+                return None
+            parts = target_parts + parts[idx + 1 :]
+            idx = 0
+            resolved_parts = []
+        else:
             return None
-        cur = "/".join(stack)
     return None
 
 
@@ -312,6 +348,7 @@ def main() -> None:
     parser.add_argument("archive")
     parser.add_argument("arch", choices=sorted(EXPECTED.keys()))
     parser.add_argument("--binary", dest="binary", default=None)
+    parser.add_argument("--allow-baked-config", action="store_true", default=False)
     args = parser.parse_args()
 
     path, arch = args.archive, args.arch
@@ -345,36 +382,35 @@ def main() -> None:
         if not isinstance(manifest, list) or len(manifest) != 1 or not isinstance(manifest[0], dict):
             sys.exit(f"{path}: manifest.json must contain exactly 1 image object")
 
-        oci_cfg_hex: str | None = None
-        oci_layer_hexes: list[str] | None = None
-        if "index.json" in members:
-            try:
-                index = json.loads(
-                    read_regular_bytes(tar, members, "index.json", "index.json", path).decode("utf-8")
-                )
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                sys.exit(f"{path}: invalid index.json: {exc}")
-            if not isinstance(index, dict):
-                sys.exit(f"{path}: index.json must be a JSON object")
-            idx_manifests = index.get("manifests", [])
-            if not isinstance(idx_manifests, list) or len(idx_manifests) != 1:
-                sys.exit(f"{path}: index.json has {len(idx_manifests) if isinstance(idx_manifests, list) else 'invalid'} manifests, expected 1")
-            _, oci_manifest = verify_json_blob(tar, members, idx_manifests[0], "OCI manifest", path)
-            if "config" not in oci_manifest:
-                sys.exit(
-                    f"{path}: index.json points to nested index without 'config' "
-                    "(build with --provenance=false --sbom=false for RouterOS)"
-                )
-            oci_cfg_hex, _ = verify_json_blob(
-                tar, members, oci_manifest["config"], "OCI config", path
+        if "index.json" not in members:
+            sys.exit(f"{path}: missing index.json, OCI layout parity cannot be verified")
+        try:
+            index = json.loads(
+                read_regular_bytes(tar, members, "index.json", "index.json", path).decode("utf-8")
             )
-            oci_layers = oci_manifest.get("layers") or []
-            if not isinstance(oci_layers, list) or not oci_layers:
-                sys.exit(f"{path}: OCI manifest has no layers")
-            oci_layer_hexes = [
-                verify_layer_blob(tar, members, layer_desc, "OCI layer", path)
-                for layer_desc in oci_layers
-            ]
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            sys.exit(f"{path}: invalid index.json: {exc}")
+        if not isinstance(index, dict):
+            sys.exit(f"{path}: index.json must be a JSON object")
+        idx_manifests = index.get("manifests", [])
+        if not isinstance(idx_manifests, list) or len(idx_manifests) != 1:
+            sys.exit(f"{path}: index.json has {len(idx_manifests) if isinstance(idx_manifests, list) else 'invalid'} manifests, expected 1")
+        _, oci_manifest = verify_json_blob(tar, members, idx_manifests[0], "OCI manifest", path)
+        if "config" not in oci_manifest:
+            sys.exit(
+                f"{path}: index.json points to nested index without 'config' "
+                "(build with --provenance=false --sbom=false for RouterOS)"
+            )
+        oci_cfg_hex, _ = verify_json_blob(
+            tar, members, oci_manifest["config"], "OCI config", path
+        )
+        oci_layers = oci_manifest.get("layers") or []
+        if not isinstance(oci_layers, list) or not oci_layers:
+            sys.exit(f"{path}: OCI manifest has no layers")
+        oci_layer_hexes = [
+            verify_layer_blob(tar, members, layer_desc, "OCI layer", path)
+            for layer_desc in oci_layers
+        ]
 
         cfg_ref = manifest[0].get("Config")
         if not isinstance(cfg_ref, str) or not cfg_ref:
@@ -382,7 +418,7 @@ def main() -> None:
         cfg_key = validate_rel_path(cfg_ref, f"{path}: manifest.json Config", allow_root=False)
         cfg_bytes = read_regular_bytes(tar, members, cfg_key, "image config", path)
         docker_cfg_sha = hashlib.sha256(cfg_bytes).hexdigest()
-        if oci_cfg_hex is not None and docker_cfg_sha != oci_cfg_hex:
+        if docker_cfg_sha != oci_cfg_hex:
             sys.exit(
                 f"{path}: manifest.json Config sha256 ({docker_cfg_sha}) "
                 f"does not match OCI manifest config ({oci_cfg_hex})"
@@ -424,34 +460,50 @@ def main() -> None:
             with layer_fh:
                 apply_layer(layer_fh, fs, f"{path}: layer {layer_ref}")
 
-        if oci_layer_hexes is not None and docker_layer_shas != oci_layer_hexes:
+        if docker_layer_shas != oci_layer_hexes:
             sys.exit(
                 f"{path}: manifest.json Layers digests ({docker_layer_shas}) "
                 f"do not match OCI manifest layers ({oci_layer_hexes})"
             )
 
-    for req in sorted(REQUIRED_FILES):
-        if req not in fs:
-            sys.exit(f"{path}: missing required runtime path /{req} in archive layers")
+    if not args.allow_baked_config:
+        baked = sorted(
+            rel
+            for rel in fs
+            if rel.startswith("etc/amneziawg/") and (rel.endswith(".conf") or rel.endswith(".addr"))
+        )
+        if baked:
+            sys.exit(
+                f"{path}: archive must not contain baked config/address files: "
+                f"{', '.join('/' + b for b in baked)}"
+            )
 
-    ep_kind, ep_mode, ep_size, _ = fs["entrypoint.sh"]
+    for req in sorted(REQUIRED_FILES):
+        resolved_req = resolve_in_fs(fs, req, follow_last=(req != "amnezia-rs"))
+        if resolved_req is None:
+            sys.exit(f"{path}: missing or invalid required runtime path /{req} in archive layers")
+
+    ep_kind, ep_mode, ep_size, _ = resolve_in_fs(fs, "entrypoint.sh")
     if ep_kind != "file" or ep_size == 0 or (ep_mode & 0o111) == 0:
         sys.exit(f"{path}: /entrypoint.sh must be a non-empty executable file")
 
-    bin_kind, bin_mode, bin_size, bin_sha = fs["usr/local/bin/amnezia-rs"]
+    bin_kind, bin_mode, bin_size, bin_sha = resolve_in_fs(fs, "usr/local/bin/amnezia-rs")
     if bin_kind != "file" or bin_size == 0 or (bin_mode & 0o111) == 0:
         sys.exit(f"{path}: /usr/local/bin/amnezia-rs must be a non-empty executable file")
 
-    link_kind, _, _, link_target = fs["amnezia-rs"]
+    link_kind, _, _, link_target = resolve_in_fs(fs, "amnezia-rs", follow_last=False)
     if link_kind != "symlink" or link_target not in ("/usr/local/bin/amnezia-rs", "usr/local/bin/amnezia-rs"):
         sys.exit(f"{path}: /amnezia-rs must symlink to /usr/local/bin/amnezia-rs (got {link_kind} -> {link_target})")
+    link_resolved = resolve_in_fs(fs, "amnezia-rs")
+    if link_resolved is None or link_resolved[0] != "file" or link_resolved[2] == 0 or (link_resolved[1] & 0o111) == 0:
+        sys.exit(f"{path}: /amnezia-rs must resolve to a non-empty executable file")
 
     for doc in (
         "usr/share/doc/amnezia-rs/LICENSE",
         "usr/share/doc/amnezia-rs/THIRD-PARTY-NOTICES",
         "config/README.txt",
     ):
-        dkind, _, dsize, _ = fs[doc]
+        dkind, _, dsize, _ = resolve_in_fs(fs, doc)
         if dkind != "file" or dsize == 0:
             sys.exit(f"{path}: /{doc} must be a non-empty regular file")
 
@@ -462,11 +514,10 @@ def main() -> None:
 
     has_iptables = False
     for cand in IPTABLES_CANDIDATES:
-        if cand in fs:
-            resolved = resolve_in_fs(fs, cand)
-            if resolved is not None and resolved[0] == "file" and resolved[2] > 0 and (resolved[1] & 0o111) != 0:
-                has_iptables = True
-                break
+        resolved = resolve_in_fs(fs, cand)
+        if resolved is not None and resolved[0] == "file" and resolved[2] > 0 and (resolved[1] & 0o111) != 0:
+            has_iptables = True
+            break
     if not has_iptables:
         sys.exit(
             f"{path}: archive must provide at least one executable iptables binary "

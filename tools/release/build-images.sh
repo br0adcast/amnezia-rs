@@ -52,6 +52,8 @@ for pair in $release_targets; do
         AWG_IMAGE_TAR="$tar" \
         AWG_IMAGE_META="$dist/amnezia-rs-$version-$arch.meta" \
         AWG_IMAGE_SOURCE="${AWG_IMAGE_SOURCE:-https://github.com/br0adcast/amnezia-rs}" \
+        AWG_CONF="" \
+        AWG_ADDR_FILE="" \
         bash "$repo/docker/build-image.sh"
     binary_ref="$dist/amnezia-rs-$version-$arch"
     if [ ! -f "$binary_ref" ]; then

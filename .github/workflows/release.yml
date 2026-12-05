@@ -11,9 +11,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-and-validate:
     runs-on: ubuntu-24.04
+    timeout-minutes: 35
     permissions:
       contents: read
     steps:
@@ -48,14 +53,20 @@ jobs:
       - name: Container entrypoint tests
         env:
           AWG_REQUIRE_NETNS: "1"
+          AWG_REQUIRE_NONROOT: "1"
         run: |
           for t in tests/container/*.sh; do
             echo "==> $t"
-            sh "$t"
+            out="$(sh "$t" 2>&1)" || { printf '%s\n' "$out"; exit 1; }
+            printf '%s\n' "$out"
+            case "$out" in
+              *skip:*) echo "ERROR: unexpected skip in $t" >&2; exit 1 ;;
+            esac
           done
 
       - name: Release archive, notices, and notes check tests
         run: |
+          python3 tools/import-fixtures/gen.py --check
           bash tools/release/test-check-archive.sh
           python3 tools/release/notices.py --self-test
           python3 tools/release/release-notes.py --self-test
@@ -147,6 +158,7 @@ jobs:
   publish-images:
     needs: build-and-validate
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
       packages: write
@@ -220,6 +232,7 @@ jobs:
   publish-release:
     needs: [build-and-validate, publish-images]
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
