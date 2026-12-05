@@ -107,6 +107,53 @@ late_mtu_line() {
     sed -n '2,${/^mtu=/p;}' "$1" | head -n 1
 }
 
+# Prints lines of `$1` up to (not including) the first blank line, matching
+# Device::ipc_set_operation's UAPI blank-line terminator.
+uapi_active_lines() {
+    awk '/^$/ { exit } { print }' "$1"
+}
+
+# Prints the first non-empty line after a blank line in `$1`, if any.
+uapi_trailing_content() {
+    awk 'seen && length($0) > 0 { print; exit } /^$/ { seen = 1 }' "$1"
+}
+
+# Prints effective allowed_ip values from the active UAPI block (before the
+# first blank line), skipping peers marked remove=true and honoring
+# replace_allowed_ips=true within a peer block.
+uapi_active_allowed_ips() {
+    awk '
+        function flush_peer() {
+            if (!removed) {
+                for (i = 1; i <= n; i++) print ips[i]
+            }
+            n = 0
+            removed = 0
+        }
+        /^$/ { exit }
+        /^public_key=/ {
+            flush_peer()
+            next
+        }
+        /^remove=true$/ {
+            removed = 1
+            next
+        }
+        /^replace_allowed_ips=true$/ {
+            n = 0
+            next
+        }
+        /^allowed_ip=/ {
+            val = substr($0, 12)
+            if (val != "") {
+                n++
+                ips[n] = val
+            }
+        }
+        END { flush_peer() }
+    ' "$1"
+}
+
 # Precedence: WG_MTU -> first-line mtu= -> derive_mtu.
 select_mtu() {
     profile=""
@@ -375,7 +422,13 @@ for a in $addrs; do
     if is_ipv6 "$a"; then tunnel_v6=1; fi
 done
 
-endpoint_ip=$(endpoint_host "$(sed -n 's/^endpoint=//p' "$CONF" | head -n1)")
+trailing_line=$(uapi_trailing_content "$CONF")
+if [ -n "$trailing_line" ]; then
+    log "FATAL: $CONF has non-empty content after a blank line ($trailing_line); UAPI stops at the first blank line, so trailing settings/peers would be ignored by the daemon"
+    exit 1
+fi
+
+endpoint_ip=$(endpoint_host "$(uapi_active_lines "$CONF" | sed -n 's/^endpoint=//p' | head -n1)")
 
 # Read the underlay interfaces before the daemon or routes modify the routing table.
 underlay_if=$(ip route show default | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
@@ -383,9 +436,9 @@ underlay6_if=$(ip -6 route show default 2>/dev/null | awk '{for (i = 1; i < NF; 
 [ -n "$underlay6_if" ] || underlay6_if="$underlay_if"
 underlay=$(cat "/sys/class/net/${underlay_if:-none}/mtu" 2>/dev/null)
 case "$underlay" in ''|*[!0-9]*) underlay=1500 ;; esac
-s4=$(sed -n 's/^s4=//p' "$CONF" | head -n1)
+s4=$(uapi_active_lines "$CONF" | sed -n 's/^s4=//p' | head -n1)
 case "$s4" in ''|*[!0-9]*) s4=0 ;; esac
-pad=$(sed -n 's/^content_padding_addition=//p' "$CONF" | head -n1)
+pad=$(uapi_active_lines "$CONF" | sed -n 's/^content_padding_addition=//p' | head -n1)
 pad=${pad##*-}
 case "$pad" in ''|*[!0-9]*) pad=0 ;; esac
 outer=$(outer_headers "$endpoint_ip")
@@ -644,7 +697,7 @@ pin_default() {
     esac
 }
 
-allowed_ips=$(grep '^allowed_ip=' "$CONF" | sed 's/^allowed_ip=//')
+allowed_ips=$(uapi_active_allowed_ips "$CONF")
 for prefix in $allowed_ips; do
     [ -n "$prefix" ] || continue
     case "$prefix" in
