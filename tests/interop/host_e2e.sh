@@ -20,6 +20,7 @@
 # Env:    AWG_E2E_BIN / AWG_E2E_REF / AWG_E2E_WG  override artifact paths.
 #
 set -uo pipefail
+export LC_ALL=C
 
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 ROOT="$(cd "$(dirname "$SELF")/../.." && pwd)"

@@ -28,8 +28,8 @@
 # Each cell gets a fresh pair of network namespaces joined by a veth pair (MTU
 # raised to 1700 so the AWG outer overhead -- S4 pad + 16-byte transport header
 # + 16-byte tag -- fits under the underlay MTU). The two daemons (one per
-# namespace, each auto-creating its TUN at MTU 1420) speak WireGuard/AWG over
-# the veth. Assertions read the real UAPI `get` output (handshake timestamp,
+# namespace, each auto-creating its TUN at its default MTU: 1280 for Rust, 1420
+# for Go, unless WG_MTU is set) speak WireGuard/AWG over the veth. Assertions read the real UAPI `get` output (handshake timestamp,
 # byte counters) and real `ping`/`iperf3` output; the running binary of each
 # side is verified via /proc/<pid>/exe so a Rust<->Go cell genuinely uses one of
 # each.
@@ -48,6 +48,7 @@
 #         AWG_E2E_FORCE_FALLBACK=1                    force the Python TCP fallback
 #
 set -uo pipefail
+export LC_ALL=C
 
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 ROOT="$(cd "$(dirname "$SELF")/../.." && pwd)"
@@ -469,8 +470,7 @@ run_awg_cell() { # name impl_a impl_b cfg_a cfg_b
     local exe_a exe_b dc_a dc_b
     local a b a_hs=0 b_hs=0 i t0 t1 hs_elapsed
 
-    CELLS_RUN=$((CELLS_RUN + 1))
-    info "CELL $CELLS_RUN: $name"
+    info "CELL $((CELLS_RUN + 1)): $name"
     bin_a="$(impl_bin "$impl_a")"; bin_b="$(impl_bin "$impl_b")"
     tag="$(printf '%s' "$name" | tr -c 'A-Za-z0-9' '_')"
     log_a="$RUNDIR/$tag-a.log"; log_b="$RUNDIR/$tag-b.log"
@@ -576,6 +576,7 @@ run_awg_cell() { # name impl_a impl_b cfg_a cfg_b
     fi
 
     teardown_cell
+    CELLS_RUN=$((CELLS_RUN + 1))
 }
 
 # --- matrix ----------------------------------------------------------------
@@ -585,17 +586,18 @@ info "Rust binary : $BIN"
 info "Go  binary  : $REF"
 info "awg keytool : $WG"
 info "throughput  : $TPUT_DESC; floor ${TPUT_MBIT} Mbit/s"
-info "underlay    : veth MTU $VETH_MTU; tunnel TUN MTU 1420 (daemon default)"
+info "underlay    : veth MTU $VETH_MTU; tunnel TUN MTU ${WG_MTU:-daemon default (Rust 1280, Go 1420)}"
 
 write_fallback_helpers   # always available, so AWG_E2E_FORCE_FALLBACK can use it
 
-# Cookie caveat: the cookies-on/off cells only verify that `disable_cookies`
-# config round-trips and that both modes complete a handshake. They do NOT
-# exercise the cookie challenge/reply crypto: the Rust responder's under-load
-# signal (`Device::update_under_load`) is never driven from production code
-# (Phase-4 rate-limiter deferral), and Go's `IsUnderLoad` is computed inline
-# from the handshake queue depth, so neither side can be cheaply forced to emit
-# a cookie reply from this harness. This limitation is stated in the report.
+# Cookie caveat: the cookies-on/off cells verify that `disable_cookies` config
+# round-trips via UAPI and that both modes complete a handshake and exchange
+# traffic. They do NOT saturate the handshake queue to force under-load cookie
+# challenges in this interop harness (`handshake_backlog` drives `is_under_load`
+# live once >= 128 handshakes are queued in a drain); deterministic under-load
+# cookie reply + MAC2 retry verification is covered in
+# `tests/golden.rs::cookie_reply_decrypts_and_retry_adds_valid_mac2` and
+# `tests/golden.rs::non_default_awg_full_roundtrip_with_hp_trailers_and_multitag_i1`.
 EXPECTED_CELLS=8
 run_awg_cell "rust-client <-> go-server / cookies-on"  go   rust "$CFG_ON_A"  "$CFG_ON_B"
 run_awg_cell "rust-client <-> go-server / cookies-off" go   rust "$CFG_OFF_A" "$CFG_OFF_B"

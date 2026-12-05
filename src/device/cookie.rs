@@ -231,6 +231,11 @@ impl CookieGenerator {
         }
     }
 
+    /// Whether a decrypted cookie has been stored from a cookie reply.
+    pub fn has_cookie(&self) -> bool {
+        self.cookie_set.is_some()
+    }
+
     /// Decrypts a cookie reply (`ConsumeReply`), storing the cookie for
     /// [`add_macs`](Self::add_macs). Returns `false` if no MAC1 has been
     /// recorded yet or the reply fails authentication.

@@ -8,6 +8,7 @@
 #
 # Usage: bash tests/interop/server_mode_e2e.sh
 set -euo pipefail
+export LC_ALL=C
 
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 ROOT="$(cd "$(dirname "$SELF")/../.." && pwd)"

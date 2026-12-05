@@ -7,6 +7,7 @@
 #
 #   sh tests/container/entrypoint_sidecar_netns.sh
 set -eu
+export LC_ALL=C
 
 here=$(cd "$(dirname "$0")" && pwd)
 entry="$here/../../docker/entrypoint.sh"
@@ -67,7 +68,10 @@ assert_route_blocked() { # label, ip_args, dst
             *) fail "$1" "expected blocked/unreachable route, got: $out" ;;
         esac
     else
-        ok "$1"
+        case "$out" in
+            *"Network is unreachable"*|*"Network unreachable"*|*"No route to host"*|*"Host is unreachable"*) ok "$1" ;;
+            *) fail "$1" "route lookup errored unexpectedly: $out" ;;
+        esac
     fi
 }
 
@@ -236,6 +240,18 @@ check_rejects_invalid_cidr() { # name, ep_pid, logf
         ok "$1: daemon did not start"
     fi
 }
+
+# 0. Negative self-test: assert_route_blocked must fail on invalid destinations
+#    rather than treating arbitrary `ip` errors as blocked routes.
+if (
+    failed=0
+    assert_route_blocked "self_test_invalid_dst" "" "not-an-ip" > "$WORK/self_test_blocked.out" 2>&1
+    [ "$failed" -eq 1 ]
+) && grep -q "^FAIL self_test_invalid_dst: route lookup errored unexpectedly:" "$WORK/self_test_blocked.out"; then
+    ok "assert_route_blocked: negative self-test rejects invalid destination"
+else
+    fail "assert_route_blocked: negative self-test" "unexpectedly accepted invalid destination (out: $(cat "$WORK/self_test_blocked.out" 2>/dev/null || true))"
+fi
 
 run_case dual_v4ep \
     "private_key=x
