@@ -853,4 +853,124 @@ assert_route_dev "tun_wait_timeout: endpoint pinned via eth0" "" 198.51.100.7 et
 assert_route_blocked "tun_wait_timeout: IPv4 blocked (no underlay fallback)" "" 203.0.113.10
 assert_route_blocked "tun_wait_timeout: IPv6 blocked (no underlay fallback)" "-6" 2001:db8:2::10
 
+# 18. Issue #72: Invalid WG_MTU after full-tunnel intent is known must preserve
+#     the original FATAL error and leave the surviving namespace fail-closed.
+reset_netns
+ip link add eth0 type dummy
+ip link set eth0 up
+ip addr add 192.0.2.2/24 dev eth0
+ip -6 addr add 2001:db8:1::2/64 dev eth0
+ip route add default via 192.0.2.1 dev eth0 metric 100
+ip -6 route add default via 2001:db8:1::1 dev eth0 metric 100
+cat > "$WORK/invalid_mtu_v4.conf" <<'EOF'
+private_key=x
+public_key=y
+endpoint=198.51.100.7:51820
+allowed_ip=0.0.0.0/0
+EOF
+inv_mtu_rc=0
+AWG_BIN="$WORK/fake-daemon" AWG_IFACE=awgsc0 AWG_CONF="$WORK/invalid_mtu_v4.conf" \
+    AWG_ADDR="10.8.1.2/32" AWG_NAT=off WG_MTU=abc \
+    sh "$entry" > "$WORK/invalid_wg_mtu.log" 2>&1 || inv_mtu_rc=$?
+if [ "$inv_mtu_rc" -eq 1 ]; then
+    ok "invalid_wg_mtu: exited with status 1"
+else
+    fail "invalid_wg_mtu: exit status" "expected 1, got $inv_mtu_rc (log: $(cat "$WORK/invalid_wg_mtu.log"))"
+fi
+if grep -q "FATAL: WG_MTU=abc is not an MTU" "$WORK/invalid_wg_mtu.log"; then
+    ok "invalid_wg_mtu: preserved original FATAL error"
+else
+    fail "invalid_wg_mtu: FATAL log" "unexpected log: $(cat "$WORK/invalid_wg_mtu.log")"
+fi
+assert_route_blocked "invalid_wg_mtu: IPv4 blocked (no underlay fallback)" "" 203.0.113.10
+assert_route_blocked "invalid_wg_mtu: unrouted IPv6 blocked (no underlay fallback)" "-6" 2001:db8:2::10
+
+# 19. Issue #72: Invalid profile mtu= and late mtu= lines after full-tunnel intent
+#     is known must also leave the surviving namespace blocked.
+reset_netns
+ip link add eth0 type dummy
+ip link set eth0 up
+ip addr add 192.0.2.2/24 dev eth0
+ip -6 addr add 2001:db8:1::2/64 dev eth0
+ip route add default via 192.0.2.1 dev eth0 metric 100
+ip -6 route add default via 2001:db8:1::1 dev eth0 metric 100
+cat > "$WORK/bad_prof_mtu.conf" <<'EOF'
+mtu=bogus
+private_key=x
+public_key=y
+endpoint=198.51.100.7:51820
+allowed_ip=0.0.0.0/0
+EOF
+bad_prof_rc=0
+AWG_BIN="$WORK/fake-daemon" AWG_IFACE=awgsc0 AWG_CONF="$WORK/bad_prof_mtu.conf" \
+    AWG_ADDR="10.8.1.2/32" AWG_NAT=off \
+    sh "$entry" > "$WORK/bad_prof_mtu.log" 2>&1 || bad_prof_rc=$?
+if [ "$bad_prof_rc" -eq 1 ] && grep -q "starts with mtu=bogus, which is not an MTU" "$WORK/bad_prof_mtu.log"; then
+    ok "invalid_profile_mtu: exited 1 with original FATAL error"
+else
+    fail "invalid_profile_mtu" "rc=$bad_prof_rc log=$(cat "$WORK/bad_prof_mtu.log")"
+fi
+assert_route_blocked "invalid_profile_mtu: IPv4 blocked (no underlay fallback)" "" 203.0.113.10
+assert_route_blocked "invalid_profile_mtu: unrouted IPv6 blocked (no underlay fallback)" "-6" 2001:db8:2::10
+
+reset_netns
+ip link add eth0 type dummy
+ip link set eth0 up
+ip addr add 192.0.2.2/24 dev eth0
+ip -6 addr add 2001:db8:1::2/64 dev eth0
+ip route add default via 192.0.2.1 dev eth0 metric 100
+ip -6 route add default via 2001:db8:1::1 dev eth0 metric 100
+cat > "$WORK/late_mtu.conf" <<'EOF'
+private_key=x
+mtu=1400
+public_key=y
+endpoint=198.51.100.7:51820
+allowed_ip=0.0.0.0/0
+EOF
+late_mtu_rc=0
+AWG_BIN="$WORK/fake-daemon" AWG_IFACE=awgsc0 AWG_CONF="$WORK/late_mtu.conf" \
+    AWG_ADDR="10.8.1.2/32" AWG_NAT=off \
+    sh "$entry" > "$WORK/late_mtu.log" 2>&1 || late_mtu_rc=$?
+if [ "$late_mtu_rc" -eq 1 ] && grep -q "FATAL: mtu=1400 is not the first line" "$WORK/late_mtu.log"; then
+    ok "late_profile_mtu: exited 1 with original FATAL error"
+else
+    fail "late_profile_mtu" "rc=$late_mtu_rc log=$(cat "$WORK/late_mtu.log")"
+fi
+assert_route_blocked "late_profile_mtu: IPv4 blocked (no underlay fallback)" "" 203.0.113.10
+assert_route_blocked "late_profile_mtu: unrouted IPv6 blocked (no underlay fallback)" "-6" 2001:db8:2::10
+
+# 20. Issue #72: Existing live $IFACE tunnel must NOT be disrupted by duplicate
+#     startup attempts (neither with valid MTU nor with invalid WG_MTU).
+reset_netns
+ip link add eth0 type dummy
+ip link set eth0 up
+ip addr add 192.0.2.2/24 dev eth0
+ip route add 198.51.100.7/32 via 192.0.2.1 dev eth0
+ip link add awgsc0 type dummy
+ip link set awgsc0 up
+ip addr add 10.8.1.2/32 dev awgsc0
+ip route replace 0.0.0.0/0 dev awgsc0
+preexist_rc=0
+AWG_BIN="$WORK/fake-daemon" AWG_IFACE=awgsc0 AWG_CONF="$WORK/invalid_mtu_v4.conf" \
+    AWG_ADDR="10.8.1.2/32" AWG_NAT=off \
+    sh "$entry" > "$WORK/preexist_live.log" 2>&1 || preexist_rc=$?
+if [ "$preexist_rc" -eq 1 ] && grep -q "FATAL: awgsc0 already exists before daemon start" "$WORK/preexist_live.log"; then
+    ok "preexist_live_tunnel: duplicate start exits 1 with expected FATAL"
+else
+    fail "preexist_live_tunnel: duplicate start" "rc=$preexist_rc log=$(cat "$WORK/preexist_live.log")"
+fi
+assert_route_dev "preexist_live_tunnel: live tunnel route preserved on duplicate start" "" 203.0.113.10 awgsc0
+
+preexist_mtu_rc=0
+AWG_BIN="$WORK/fake-daemon" AWG_IFACE=awgsc0 AWG_CONF="$WORK/invalid_mtu_v4.conf" \
+    AWG_ADDR="10.8.1.2/32" AWG_NAT=off WG_MTU=abc \
+    sh "$entry" > "$WORK/preexist_live_mtu.log" 2>&1 || preexist_mtu_rc=$?
+if [ "$preexist_mtu_rc" -eq 1 ] && grep -q "FATAL: WG_MTU=abc is not an MTU" "$WORK/preexist_live_mtu.log"; then
+    ok "preexist_live_tunnel: invalid WG_MTU preserves original FATAL error"
+else
+    fail "preexist_live_tunnel: invalid WG_MTU" "rc=$preexist_mtu_rc log=$(cat "$WORK/preexist_live_mtu.log")"
+fi
+assert_route_dev "preexist_live_tunnel: live tunnel route preserved on invalid WG_MTU" "" 203.0.113.10 awgsc0
+ip link del awgsc0 2>/dev/null || true
+
 exit "$failed"

@@ -1008,5 +1008,104 @@ check_has "TUN timeout full-tunnel: blocks IPv4 default" "route replace unreacha
 check_has "TUN timeout full-tunnel: flushes IPv6 default" "-6 route del default" "$FLOW_DIR/routes.tun_timeout_full"
 check_has "TUN timeout full-tunnel: blocks IPv6 default" "-6 route replace unreachable ::/0" "$FLOW_DIR/routes.tun_timeout_full"
 
+# 7. Issue #72: Validation failures after client full-tunnel intent is known
+#    (invalid WG_MTU, invalid/late profile mtu=, non-numeric endpoint, exact
+#    endpoint conflict) must fail closed while preserving the original FATAL
+#    error, without disrupting an already-existing $IFACE tunnel or split-tunnel
+#    profiles.
+cat > "$FLOW_DIR/full_v4_only.conf" <<'EOF'
+private_key=x
+public_key=y
+endpoint=198.51.100.7:51820
+allowed_ip=0.0.0.0/0
+EOF
+cat > "$FLOW_DIR/full_bad_prof_mtu.conf" <<'EOF'
+mtu=bogus
+private_key=x
+public_key=y
+endpoint=198.51.100.7:51820
+allowed_ip=0.0.0.0/0
+EOF
+cat > "$FLOW_DIR/full_late_mtu.conf" <<'EOF'
+private_key=x
+mtu=1400
+public_key=y
+endpoint=198.51.100.7:51820
+allowed_ip=0.0.0.0/0
+EOF
+cat > "$FLOW_DIR/full_non_num_ep.conf" <<'EOF'
+private_key=x
+public_key=y
+endpoint=vpn.example.com:51820
+allowed_ip=0.0.0.0/0
+EOF
+cat > "$FLOW_DIR/full_exact_conflict.conf" <<'EOF'
+private_key=x
+public_key=y
+endpoint=198.51.100.7:51820
+allowed_ip=0.0.0.0/0
+allowed_ip=198.51.100.7/32
+EOF
+
+before_val=$(grep -c '' "$FLOW_DIR/daemon")
+: > "$FLOW_DIR/routes.bad_wg_mtu_full"
+start bad_wg_mtu_full AWG_CONF="$FLOW_DIR/full_v4_only.conf" WG_MTU=abc \
+    FLOW_ROUTES="$FLOW_DIR/routes.bad_wg_mtu_full"
+check_has "bad WG_MTU full-tunnel: FATAL" "FATAL: WG_MTU=abc is not an MTU" "$FLOW_DIR/bad_wg_mtu_full"
+check_has "bad WG_MTU full-tunnel: exit code" "rc=1" "$FLOW_DIR/bad_wg_mtu_full"
+check_has "bad WG_MTU full-tunnel: flushes IPv4 default" "route del default" "$FLOW_DIR/routes.bad_wg_mtu_full"
+check_has "bad WG_MTU full-tunnel: blocks IPv4 default" "route replace unreachable 0.0.0.0/0" "$FLOW_DIR/routes.bad_wg_mtu_full"
+check_has "bad WG_MTU full-tunnel: flushes IPv6 default" "-6 route del default" "$FLOW_DIR/routes.bad_wg_mtu_full"
+check_has "bad WG_MTU full-tunnel: blocks IPv6 default" "-6 route replace unreachable ::/0" "$FLOW_DIR/routes.bad_wg_mtu_full"
+
+: > "$FLOW_DIR/routes.bad_prof_mtu_full"
+start bad_prof_mtu_full AWG_CONF="$FLOW_DIR/full_bad_prof_mtu.conf" \
+    FLOW_ROUTES="$FLOW_DIR/routes.bad_prof_mtu_full"
+check_has "bad profile mtu= full-tunnel: FATAL" "starts with mtu=bogus, which is not an MTU" "$FLOW_DIR/bad_prof_mtu_full"
+check_has "bad profile mtu= full-tunnel: exit code" "rc=1" "$FLOW_DIR/bad_prof_mtu_full"
+check_has "bad profile mtu= full-tunnel: blocks IPv4 default" "route replace unreachable 0.0.0.0/0" "$FLOW_DIR/routes.bad_prof_mtu_full"
+
+: > "$FLOW_DIR/routes.late_mtu_full"
+start late_mtu_full AWG_CONF="$FLOW_DIR/full_late_mtu.conf" \
+    FLOW_ROUTES="$FLOW_DIR/routes.late_mtu_full"
+check_has "late mtu= full-tunnel: FATAL" "FATAL: mtu=1400 is not the first line" "$FLOW_DIR/late_mtu_full"
+check_has "late mtu= full-tunnel: exit code" "rc=1" "$FLOW_DIR/late_mtu_full"
+check_has "late mtu= full-tunnel: blocks IPv4 default" "route replace unreachable 0.0.0.0/0" "$FLOW_DIR/routes.late_mtu_full"
+
+: > "$FLOW_DIR/routes.non_num_ep_full"
+start non_num_ep_full AWG_CONF="$FLOW_DIR/full_non_num_ep.conf" \
+    FLOW_ROUTES="$FLOW_DIR/routes.non_num_ep_full"
+check_has "non-numeric ep full-tunnel: FATAL" "FATAL: full-tunnel routing requires numeric peer endpoints (got vpn.example.com)" "$FLOW_DIR/non_num_ep_full"
+check_has "non-numeric ep full-tunnel: exit code" "rc=1" "$FLOW_DIR/non_num_ep_full"
+check_has "non-numeric ep full-tunnel: blocks IPv4 default" "route replace unreachable 0.0.0.0/0" "$FLOW_DIR/routes.non_num_ep_full"
+
+: > "$FLOW_DIR/routes.exact_conflict_full"
+start exact_conflict_full AWG_CONF="$FLOW_DIR/full_exact_conflict.conf" \
+    FLOW_ROUTES="$FLOW_DIR/routes.exact_conflict_full"
+check_has "exact conflict full-tunnel: FATAL" "FATAL: allowed_ip 198.51.100.7/32 matches active peer endpoint 198.51.100.7" "$FLOW_DIR/exact_conflict_full"
+check_has "exact conflict full-tunnel: exit code" "rc=1" "$FLOW_DIR/exact_conflict_full"
+check_has "exact conflict full-tunnel: blocks IPv4 default" "route replace unreachable 0.0.0.0/0" "$FLOW_DIR/routes.exact_conflict_full"
+
+# Existing live $IFACE must NOT have its routes flushed on duplicate start or invalid WG_MTU.
+: > "$FLOW_DIR/link.awgflow0"
+: > "$FLOW_DIR/routes.preexist_bad_mtu"
+FLOW_KEEP_LINK=1 start preexist_bad_mtu AWG_CONF="$FLOW_DIR/full_v4_only.conf" WG_MTU=abc \
+    FLOW_ROUTES="$FLOW_DIR/routes.preexist_bad_mtu"
+check_has "pre-existing IFACE + bad WG_MTU: preserves FATAL" "FATAL: WG_MTU=abc is not an MTU" "$FLOW_DIR/preexist_bad_mtu"
+check_has "pre-existing IFACE + bad WG_MTU: exit code" "rc=1" "$FLOW_DIR/preexist_bad_mtu"
+check_lacks "pre-existing IFACE + bad WG_MTU: no route del" "route del" "$FLOW_DIR/routes.preexist_bad_mtu"
+check_lacks "pre-existing IFACE + bad WG_MTU: no unreachable" "unreachable" "$FLOW_DIR/routes.preexist_bad_mtu"
+rm -f "$FLOW_DIR/link.awgflow0"
+
+# Split-tunnel profile with invalid WG_MTU must NOT flush underlay defaults.
+: > "$FLOW_DIR/routes.split_bad_mtu"
+start split_bad_mtu AWG_CONF="$FLOW_DIR/plain.conf" WG_MTU=abc \
+    FLOW_ROUTES="$FLOW_DIR/routes.split_bad_mtu"
+check_has "split-tunnel bad WG_MTU: FATAL" "FATAL: WG_MTU=abc is not an MTU" "$FLOW_DIR/split_bad_mtu"
+check_has "split-tunnel bad WG_MTU: exit code" "rc=1" "$FLOW_DIR/split_bad_mtu"
+check_lacks "split-tunnel bad WG_MTU: no route del" "route del" "$FLOW_DIR/routes.split_bad_mtu"
+check_lacks "split-tunnel bad WG_MTU: no unreachable" "unreachable" "$FLOW_DIR/routes.split_bad_mtu"
+check "early validation failures never started daemon" "$before_val" "$(grep -c '' "$FLOW_DIR/daemon")"
+
 rm -rf "$FLOW_DIR"
 exit "$failed"
