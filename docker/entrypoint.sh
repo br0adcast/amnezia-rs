@@ -1279,10 +1279,22 @@ convert_profile() {
     fi
     _cp_kind=$(sed -n 's/^note: input: //p' "$_cp_notes")
     _cp_left_out=$(sed -n 's/^note: mtu \([0-9]*\) from the profile left out$/\1/p' "$_cp_notes")
-    rm -f "$_cp_notes"
-    created_runtime_notes=""
     log "profile: from $2 (${_cp_kind:-unknown input})"
     [ -z "$_cp_left_out" ] || log "mtu: $_cp_left_out from the profile ignored; set WG_MTU to override"
+    while IFS= read -r _cp_line || [ -n "$_cp_line" ]; do
+        case "$_cp_line" in
+            "note: endpoint "*)
+                _cp_ep=${_cp_line#"note: endpoint "}
+                log "endpoint: $_cp_ep"
+                ;;
+            "warning: "*)
+                _cp_warn=${_cp_line#"warning: "}
+                log "WARN: $_cp_warn"
+                ;;
+        esac
+    done < "$_cp_notes"
+    rm -f "$_cp_notes"
+    created_runtime_notes=""
     CONF=$_cp_out
     ADDR_FILE=$_cp_addr_out
 }

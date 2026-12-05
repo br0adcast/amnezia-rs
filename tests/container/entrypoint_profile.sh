@@ -71,6 +71,15 @@ if [ "$1" = convert ]; then
     case $data in
         *MTU*) echo "note: mtu 1376 from the profile left out" >&2 ;;
     esac
+    case $data in
+        *"Endpoint = localhost"*) echo "note: endpoint localhost:51820 -> 127.0.0.1:51820" >&2 ;;
+    esac
+    case $data in
+        *DNS*) echo "warning: ignored wg-quick key DNS in [Interface] (not executed by amnezia-rs)" >&2 ;;
+    esac
+    case $data in
+        *PostUp*) echo "warning: ignored wg-quick key PostUp in [Interface] (not executed by amnezia-rs)" >&2 ;;
+    esac
     exit 0
 fi
 # Record env visibility of AWG_KEY, config mode, and invocation BEFORE creating
@@ -291,6 +300,17 @@ check_has "bad IFACE traversal: FATAL" "FATAL: invalid interface name" "$T/bad_i
 check_has "bad IFACE traversal: exit code" "rc=1" "$T/bad_iface"
 check "bad IFACE traversal: no escaped file" no "$([ -e "$T/escape.conf" ] && echo yes || echo no)"
 check "bad IFACE traversal: daemon not started" "$before_iface" "$(starts)"
+
+# Issue #83: wg-quick keys (DNS, PostUp) and DNS endpoint notes are logged
+# cleanly while the profile still starts.
+wgquick_dir="$T/config_wgquick"
+mkdir "$wgquick_dir"
+printf '[Interface]\nPrivateKey = x\nDNS = 1.1.1.1\nPostUp = echo test\n[Peer]\nPublicKey = y\nEndpoint = localhost:51820\nAllowedIPs = 0.0.0.0/0\n' > "$wgquick_dir/profile.conf"
+start wgquick "AWG_CONFIG_DIR=$wgquick_dir"
+check_has "wg-quick keys: exit code" "rc=0" "$T/wgquick"
+check_has "wg-quick keys: endpoint note" "endpoint: localhost:51820 -> 127.0.0.1:51820" "$T/wgquick"
+check_has "wg-quick keys: WARN DNS" "WARN: ignored wg-quick key DNS" "$T/wgquick"
+check_has "wg-quick keys: WARN PostUp" "WARN: ignored wg-quick key PostUp" "$T/wgquick"
 
 rm -rf "$T"
 exit "$failed"

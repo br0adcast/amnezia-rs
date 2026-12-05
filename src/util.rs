@@ -141,6 +141,14 @@ impl<T: Zeroize> ZeroizeGuard<T> {
     pub(crate) fn new(val: T) -> Self {
         Self(val)
     }
+
+    /// Consumes the guard and returns the inner secret without running [`Drop`].
+    pub(crate) fn into_inner(self) -> T {
+        let guard = core::mem::ManuallyDrop::new(self);
+        // SAFETY: `ManuallyDrop` prevents `ZeroizeGuard::drop` from running, so
+        // `guard.0` is moved out once without zeroization or double-drop.
+        unsafe { core::ptr::read(&guard.0) }
+    }
 }
 
 impl<T: Zeroize> Deref for ZeroizeGuard<T> {

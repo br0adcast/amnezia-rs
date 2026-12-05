@@ -7,6 +7,7 @@ use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use crate::config::{parse_mtu, ConfigFile, MTU_PREFIX};
 use crate::device::device::{Device, Logger};
 use crate::ipc::IpcError;
+use crate::util::ZeroizeGuard;
 
 mod json;
 mod keys;
@@ -160,7 +161,25 @@ impl InputKind {
     }
 }
 
-/// The result of [`convert`].
+/// Options controlling [`convert_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConvertOptions {
+    /// Write the profile's MTU as a leading `mtu=N` line when present.
+    pub keep_mtu: bool,
+    /// Allow DNS resolution of non-numeric peer endpoints during conversion.
+    pub allow_dns: bool,
+}
+
+impl Default for ConvertOptions {
+    fn default() -> Self {
+        Self {
+            keep_mtu: true,
+            allow_dns: true,
+        }
+    }
+}
+
+/// The result of [`convert`] or [`convert_with_options`].
 ///
 /// Redacts `config` in [`fmt::Debug`] and volatile-zeros its backing bytes on
 /// [`Drop`] so converted private keys and preshared keys do not linger in
@@ -177,6 +196,10 @@ pub struct Conversion {
     /// The tunnel addresses as CIDRs, in the profile's order; empty when the
     /// profile names none.
     pub addresses: Vec<String>,
+    /// Non-fatal warnings (e.g. ignored `wg-quick`-only `[Interface]` keys).
+    pub warnings: Vec<String>,
+    /// Informational notes (e.g. DNS endpoint resolution results).
+    pub notes: Vec<String>,
 }
 
 impl fmt::Debug for Conversion {
@@ -186,6 +209,8 @@ impl fmt::Debug for Conversion {
             .field("config", &"<redacted>")
             .field("mtu", &self.mtu)
             .field("addresses", &self.addresses)
+            .field("warnings", &self.warnings)
+            .field("notes", &self.notes)
             .finish()
     }
 }
@@ -200,6 +225,21 @@ impl Drop for Conversion {
 /// through the daemon's own parser. `keep_mtu` writes the profile's MTU as
 /// the first line; without it the MTU is only reported.
 pub fn convert(input: &str, keep_mtu: bool) -> Result<Conversion, ConvertError> {
+    convert_with_options(
+        input,
+        ConvertOptions {
+            keep_mtu,
+            allow_dns: true,
+        },
+    )
+}
+
+/// Converts what the AmneziaVPN app issues into a `--config` file using the
+/// supplied [`ConvertOptions`], validated through the daemon's own parser.
+pub fn convert_with_options(
+    input: &str,
+    options: ConvertOptions,
+) -> Result<Conversion, ConvertError> {
     if input.len() > MAX_INPUT_BYTES {
         return Err(ConvertError::Invalid(format!(
             "input is {} bytes, exceeding the {MAX_INPUT_BYTES}-byte limit",
@@ -207,9 +247,9 @@ pub fn convert(input: &str, keep_mtu: bool) -> Result<Conversion, ConvertError> 
         )));
     }
     let text = input.strip_prefix('\u{feff}').unwrap_or(input).trim();
-    let unpacked: crate::util::ZeroizeGuard<String>;
+    let unpacked: ZeroizeGuard<String>;
     let (from_key, text) = if text.starts_with(vpn_key::PREFIX) {
-        unpacked = crate::util::ZeroizeGuard::new(vpn_key::unpack(text)?);
+        unpacked = ZeroizeGuard::new(vpn_key::unpack(text)?);
         let stripped = unpacked.strip_prefix('\u{feff}').unwrap_or(&unpacked);
         (true, stripped.trim())
     } else {
@@ -221,11 +261,16 @@ pub fn convert(input: &str, keep_mtu: bool) -> Result<Conversion, ConvertError> 
         if is_subscription(&root) {
             return Err(ConvertError::Invalid(SUBSCRIPTION.to_string()));
         }
-        return convert_json(&root, kind(InputKind::AmneziaJson), keep_mtu);
+        return convert_json(&root, kind(InputKind::AmneziaJson), options);
     }
     if native_conf::is_native_conf(text) {
         let conf = native_conf::read(text)?;
-        return convert_native_conf(kind(InputKind::NativeConf), &conf, keep_mtu);
+        return convert_native_conf(kind(InputKind::NativeConf), &conf, options);
+    }
+    if native_conf::looks_like_conf_without_interface(text) {
+        return Err(ConvertError::Invalid(
+            "malformed .conf file: missing [Interface] section".to_string(),
+        ));
     }
     Err(ConvertError::Invalid(UNRECOGNISED.to_string()))
 }
@@ -235,14 +280,28 @@ pub fn convert(input: &str, keep_mtu: bool) -> Result<Conversion, ConvertError> 
 fn convert_json(
     root: &json::Json,
     input: InputKind,
-    keep_mtu: bool,
+    options: ConvertOptions,
 ) -> Result<Conversion, ConvertError> {
     let protocol = locate_protocol_config(root)?;
     let client = locate_client_config(protocol)?;
     let mtu = export_mtu(&client, protocol)?;
-    let uapi = crate::util::ZeroizeGuard::new(build_uapi(&client, protocol)?);
+    let mut notes = Vec::new();
+    let uapi = ZeroizeGuard::new(build_uapi(
+        &client,
+        protocol,
+        options.allow_dns,
+        &mut notes,
+    )?);
     let addresses = tunnel_addresses(&client, protocol)?;
-    emit_and_validate(input, mtu, &uapi, addresses, keep_mtu)
+    emit_and_validate(
+        input,
+        mtu,
+        &uapi,
+        addresses,
+        Vec::new(),
+        notes,
+        options.keep_mtu,
+    )
 }
 
 /// The native `.conf` path (client or server): emits UAPI for `[Interface]`
@@ -250,7 +309,7 @@ fn convert_json(
 fn convert_native_conf(
     input: InputKind,
     conf: &native_conf::NativeConf,
-    keep_mtu: bool,
+    options: ConvertOptions,
 ) -> Result<Conversion, ConvertError> {
     let mtu = match conf.interface.mtu.as_deref() {
         Some(value) => parse_mtu(value.trim_matches([' ', '\t']))
@@ -260,14 +319,31 @@ fn convert_native_conf(
             })?,
         None => None,
     };
-    let uapi = crate::util::ZeroizeGuard::new(build_native_conf_uapi(conf)?);
+    let mut notes = Vec::new();
+    let uapi = ZeroizeGuard::new(build_native_conf_uapi(conf, options.allow_dns, &mut notes)?);
     let addresses = conf
         .interface
         .addresses
         .iter()
         .map(|entry| cidr(entry))
         .collect::<Result<Vec<_>, _>>()?;
-    emit_and_validate(input, mtu, &uapi, addresses, keep_mtu)
+    let warnings = conf
+        .interface
+        .ignored_keys
+        .iter()
+        .map(|key| {
+            format!("ignored wg-quick key {key} in [Interface] (not executed by amnezia-rs)")
+        })
+        .collect();
+    emit_and_validate(
+        input,
+        mtu,
+        &uapi,
+        addresses,
+        warnings,
+        notes,
+        options.keep_mtu,
+    )
 }
 
 /// Prepends `mtu=` when requested, validates the generated UAPI body through
@@ -277,19 +353,23 @@ fn emit_and_validate(
     mtu: Option<u32>,
     uapi: &str,
     addresses: Vec<String>,
+    warnings: Vec<String>,
+    notes: Vec<String>,
     keep_mtu: bool,
 ) -> Result<Conversion, ConvertError> {
-    let mut config = match mtu {
+    let mut config = ZeroizeGuard::new(match mtu {
         Some(mtu) if keep_mtu => format!("{MTU_PREFIX}{mtu}\n"),
         _ => String::new(),
-    };
+    });
     config.push_str(uapi);
     validate_config(&config)?;
     Ok(Conversion {
         input,
-        config,
+        config: config.into_inner(),
         mtu,
         addresses,
+        warnings,
+        notes,
     })
 }
 
@@ -370,7 +450,7 @@ pub fn convert_amnezia_json(json_text: &str) -> Result<String, ConvertError> {
     if is_subscription(&root) {
         return Err(ConvertError::Invalid(SUBSCRIPTION.to_string()));
     }
-    let mut conversion = convert_json(&root, InputKind::AmneziaJson, true)?;
+    let mut conversion = convert_json(&root, InputKind::AmneziaJson, ConvertOptions::default())?;
     Ok(std::mem::take(&mut conversion.config))
 }
 
@@ -433,30 +513,36 @@ fn locate_client_config(protocol: &json::Json) -> Result<json::Json, ConvertErro
 }
 
 /// Builds the UAPI `set` body from the client/server JSON objects.
-fn build_uapi(client: &json::Json, server: &json::Json) -> Result<String, ConvertError> {
-    let private_key = required_string(
+fn build_uapi(
+    client: &json::Json,
+    server: &json::Json,
+    allow_dns: bool,
+    notes: &mut Vec<String>,
+) -> Result<String, ConvertError> {
+    let private_key = ZeroizeGuard::new(required_string(
         client,
         server,
         &["client_priv_key", "private_key"],
         "client_priv_key",
-    )?;
+    )?);
     let server_public_key = required_string(
         client,
         server,
         &["server_pub_key", "server_public_key"],
         "server_pub_key",
     )?;
-    let endpoint = endpoint_string(client, server)?;
+    let endpoint = endpoint_string(client, server, allow_dns, notes)?;
 
-    let mut out = String::new();
+    let mut out = ZeroizeGuard::new(String::new());
     push_line(
         &mut out,
         "private_key",
         &key_to_hex(&private_key, "the private key")?,
     )?;
     for (amnezia_key, uapi_key) in AMNEZIA_AWG_KEYS {
-        if let Some(value) = awg_value(client, server, amnezia_key)? {
-            let value = format_awg_value(amnezia_key, &value)?;
+        if let Some(raw) = awg_value(client, server, amnezia_key)? {
+            let raw = ZeroizeGuard::new(raw);
+            let value = format_awg_value(amnezia_key, &raw)?;
             push_line(&mut out, uapi_key, &value)?;
         }
     }
@@ -467,6 +553,7 @@ fn build_uapi(client: &json::Json, server: &json::Json) -> Result<String, Conver
         &key_to_hex(&server_public_key, "the server's public key")?,
     )?;
     if let Some(psk) = optional_string(client, server, &["psk_key", "preshared_key"])? {
+        let psk = ZeroizeGuard::new(psk);
         push_line(
             &mut out,
             "preshared_key",
@@ -484,18 +571,22 @@ fn build_uapi(client: &json::Json, server: &json::Json) -> Result<String, Conver
     for prefix in allowed_ips(client, server)? {
         push_line(&mut out, "allowed_ip", &prefix)?;
     }
-    Ok(out)
+    Ok(out.into_inner())
 }
 
 /// Builds the UAPI `set` body from a parsed native `.conf` (`[Interface]` and
 /// `0..N` `[Peer]` blocks).
-fn build_native_conf_uapi(conf: &native_conf::NativeConf) -> Result<String, ConvertError> {
+fn build_native_conf_uapi(
+    conf: &native_conf::NativeConf,
+    allow_dns: bool,
+    notes: &mut Vec<String>,
+) -> Result<String, ConvertError> {
     let private_key = conf
         .interface
         .private_key
         .as_deref()
         .ok_or(ConvertError::MissingField("PrivateKey"))?;
-    let mut out = String::new();
+    let mut out = ZeroizeGuard::new(String::new());
     push_line(
         &mut out,
         "private_key",
@@ -533,7 +624,7 @@ fn build_native_conf_uapi(conf: &native_conf::NativeConf) -> Result<String, Conv
             )?;
         }
         if let Some(endpoint) = &peer.endpoint {
-            let resolved = resolve_endpoint(&native_conf::with_port(endpoint))?;
+            let resolved = resolve_endpoint(&native_conf::with_port(endpoint), allow_dns, notes)?;
             push_line(&mut out, "endpoint", &resolved)?;
         }
         if let Some(keepalive) = &peer.persistent_keepalive {
@@ -544,7 +635,7 @@ fn build_native_conf_uapi(conf: &native_conf::NativeConf) -> Result<String, Conv
             push_line(&mut out, "allowed_ip", &normalized)?;
         }
     }
-    Ok(out)
+    Ok(out.into_inner())
 }
 
 /// Formats a `.conf` `FwMark` value (`off`, `0x...` hex, or unsigned decimal
@@ -622,11 +713,13 @@ fn normalize_allowed_ip(raw: &str) -> Result<String, ConvertError> {
 }
 
 /// Formats an AmneziaWG device field value for UAPI emission.
-fn format_awg_value(amnezia_key: &str, raw: &str) -> Result<String, ConvertError> {
+fn format_awg_value(amnezia_key: &str, raw: &str) -> Result<ZeroizeGuard<String>, ConvertError> {
     match amnezia_key {
         "HeaderProtectionKey" => key_to_hex(raw, "the header protection key"),
-        "RandomTrailers" | "DisableCookies" => Ok(parse_toggle(amnezia_key, raw)?.to_string()),
-        _ => Ok(raw.to_string()),
+        "RandomTrailers" | "DisableCookies" => Ok(ZeroizeGuard::new(
+            parse_toggle(amnezia_key, raw)?.to_string(),
+        )),
+        _ => Ok(ZeroizeGuard::new(raw.to_string())),
     }
 }
 
@@ -765,7 +858,12 @@ fn parse_port(text: &str) -> Result<u16, ConvertError> {
 /// no DNS on the single-threaded loop). The Amnezia `hostName` may be a DNS
 /// name, so it is resolved here, at convert time, via `getaddrinfo`
 /// ([`ToSocketAddrs`]). The emitted UAPI text stays numeric and Go-compatible.
-fn endpoint_string(client: &json::Json, server: &json::Json) -> Result<String, ConvertError> {
+fn endpoint_string(
+    client: &json::Json,
+    server: &json::Json,
+    allow_dns: bool,
+    notes: &mut Vec<String>,
+) -> Result<String, ConvertError> {
     const HOST_ALIASES: &[&str] = &["hostName", "host_name", "hostname"];
     let build_host_port = |host: String| -> Result<String, ConvertError> {
         if host.contains(['\n', '\r', '\0']) {
@@ -789,7 +887,7 @@ fn endpoint_string(client: &json::Json, server: &json::Json) -> Result<String, C
             .ok_or(ConvertError::MissingField("hostName"))?;
         build_host_port(host)?
     };
-    resolve_endpoint(&candidate)
+    resolve_endpoint(&candidate, allow_dns, notes)
 }
 
 /// Splits `host:port` or `[host]:port` without invoking DNS.
@@ -827,9 +925,14 @@ fn validate_resolved_addr(addr: SocketAddr) -> Result<String, ConvertError> {
 /// Resolves `candidate` (`host:port`) to a numeric `SocketAddr`.
 ///
 /// A numeric literal is returned as-is; a DNS name is resolved with the first
-/// `getaddrinfo` result. Rejects control characters, port `0`, signed ports,
-/// and scoped IPv6 `%zone` endpoints.
-fn resolve_endpoint(candidate: &str) -> Result<String, ConvertError> {
+/// `getaddrinfo` result when `allow_dns` is `true` (recording the mapping in
+/// `notes`), or rejected when `allow_dns` is `false`. Rejects control
+/// characters, port `0`, signed ports, and scoped IPv6 `%zone` endpoints.
+fn resolve_endpoint(
+    candidate: &str,
+    allow_dns: bool,
+    notes: &mut Vec<String>,
+) -> Result<String, ConvertError> {
     let candidate = candidate.trim_matches([' ', '\t']);
     if candidate.contains(['\n', '\r', '\0']) {
         return Err(ConvertError::Invalid(
@@ -851,6 +954,11 @@ fn resolve_endpoint(candidate: &str) -> Result<String, ConvertError> {
     if let Ok(addr) = canonical.parse::<SocketAddr>() {
         return validate_resolved_addr(addr);
     }
+    if !allow_dns {
+        return Err(ConvertError::Invalid(format!(
+            "endpoint {candidate:?} requires DNS resolution, which is disabled (--no-dns)"
+        )));
+    }
     match (host, port).to_socket_addrs() {
         Ok(mut addrs) => {
             let addr = addrs.next().ok_or_else(|| {
@@ -858,7 +966,9 @@ fn resolve_endpoint(candidate: &str) -> Result<String, ConvertError> {
                     "endpoint {candidate:?} did not resolve to any address"
                 ))
             })?;
-            validate_resolved_addr(addr)
+            let resolved = validate_resolved_addr(addr)?;
+            notes.push(format!("endpoint {canonical} -> {resolved}"));
+            Ok(resolved)
         }
         Err(err) => Err(ConvertError::Invalid(format!(
             "failed to resolve endpoint {candidate:?}: {err}"
@@ -2532,15 +2642,15 @@ allowed_ip=::/0\n"
         let psk_hex = key_to_hex(&psk_b64, "preshared key").unwrap();
         let hp_hex = key_to_hex(&hp_b64, "header protection key").unwrap();
         assert!(
-            !conv_dbg.contains(&priv_hex),
+            !conv_dbg.contains(priv_hex.as_str()),
             "leaked private_key: {conv_dbg}"
         );
         assert!(
-            !conv_dbg.contains(&psk_hex),
+            !conv_dbg.contains(psk_hex.as_str()),
             "leaked preshared_key: {conv_dbg}"
         );
         assert!(
-            !conv_dbg.contains(&hp_hex),
+            !conv_dbg.contains(hp_hex.as_str()),
             "leaked header_protection_key: {conv_dbg}"
         );
         assert!(conv_dbg.contains("<redacted>"));
@@ -2665,9 +2775,9 @@ allowed_ip=::/0\n"
         );
         let conv = convert(&export, true).unwrap();
         for expected in [
-            format!("private_key={client_priv_hex}\n"),
-            format!("public_key={client_pub_hex}\n"),
-            format!("preshared_key={client_psk_hex}\n"),
+            format!("private_key={}\n", client_priv_hex.as_str()),
+            format!("public_key={}\n", client_pub_hex.as_str()),
+            format!("preshared_key={}\n", client_psk_hex.as_str()),
             "persistent_keepalive_interval=30\n".to_string(),
             "endpoint=198.51.100.42:51900\n".to_string(),
         ] {
@@ -2742,5 +2852,87 @@ allowed_ip=::/0\n"
                 "client {field}={value:?} must fail closed instead of falling back to server: {err}"
             );
         }
+    }
+
+    #[test]
+    fn conf_with_wg_quick_keys_warns_and_omits_them_from_output() {
+        let conf = import_fixture("profile.conf").replace(
+            "[Interface]\n",
+            "[Interface]\nDNS = 1.1.1.1, 8.8.8.8\nTable = off\nPostUp = echo up\nPreDown = echo down\nSaveConfig = true\n",
+        );
+        let conv = convert(&conf, true).unwrap();
+        assert_eq!(conv.config, expected_profile());
+        assert_eq!(
+            conv.warnings,
+            vec![
+                "ignored wg-quick key DNS in [Interface] (not executed by amnezia-rs)",
+                "ignored wg-quick key Table in [Interface] (not executed by amnezia-rs)",
+                "ignored wg-quick key PostUp in [Interface] (not executed by amnezia-rs)",
+                "ignored wg-quick key PreDown in [Interface] (not executed by amnezia-rs)",
+                "ignored wg-quick key SaveConfig in [Interface] (not executed by amnezia-rs)",
+            ]
+        );
+        for forbidden in ["DNS", "Table", "PostUp", "PreDown", "SaveConfig", "echo up"] {
+            assert!(!conv.config.contains(forbidden), "unexpected {forbidden:?}");
+        }
+    }
+
+    #[test]
+    fn conf_missing_interface_section_reports_specific_error() {
+        let priv_b64 = seq_b64(0x00);
+        let pub_b64 = seq_b64(0x20);
+        for text in [
+            format!("[Peer]\nPublicKey = {pub_b64}\nAllowedIPs = 0.0.0.0/0\n"),
+            format!("PrivateKey = {priv_b64}\nAddress = 10.8.0.2/32\n"),
+        ] {
+            let err = convert(&text, true).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "malformed .conf file: missing [Interface] section"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_endpoint_and_convert_with_options_handle_no_dns_and_notes() {
+        // Numeric private and loopback IPs pass with --no-dns and emit no DNS note.
+        for addr in ["10.0.0.1:51820", "127.0.0.1:51820", "[::1]:51820"] {
+            let mut notes = Vec::new();
+            let out = resolve_endpoint(addr, false, &mut notes).unwrap();
+            assert_eq!(out, addr);
+            assert!(notes.is_empty(), "{addr}: {notes:?}");
+        }
+
+        // Hostname succeeds when allow_dns=true and records a resolution note.
+        let conf_host = import_fixture("profile.conf")
+            .replace("Endpoint = 192.0.2.1:51820", "Endpoint = localhost:51820");
+        let conv = convert_with_options(
+            &conf_host,
+            ConvertOptions {
+                keep_mtu: true,
+                allow_dns: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(conv.notes.len(), 1, "{:?}", conv.notes);
+        assert!(
+            conv.notes[0].starts_with("endpoint localhost:51820 -> "),
+            "{:?}",
+            conv.notes
+        );
+
+        // Hostname fails when allow_dns=false.
+        let err = convert_with_options(
+            &conf_host,
+            ConvertOptions {
+                keep_mtu: true,
+                allow_dns: false,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("--no-dns"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -10,9 +10,10 @@
 //! applies a UAPI `set` body from `FILE` at startup (`config.rs`); a first line
 //! `mtu=N` of `FILE` sets the TUN MTU when `WG_MTU` does not.
 //!
-//! Also supports a Rust-only `convert` subcommand (T2.7). `convert` is matched
-//! before the interface name, so it is a reserved interface name: an interface
-//! literally named `convert` cannot be started through this binary.
+//! Also supports a Rust-only `convert` subcommand (T2.7). Only bare
+//! `amnezia-rs convert ...` (where `argv[1]` is literally `"convert"`) invokes
+//! the subcommand; `amnezia-rs -- convert` or `amnezia-rs -f convert` starts
+//! an interface named `convert`.
 
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -24,7 +25,7 @@ use std::process::{Command, Stdio};
 
 use amnezia_rs::config::{parse_mtu, ConfigFile};
 use amnezia_rs::conn::{IpFamily, UdpBind};
-use amnezia_rs::convert::{convert, MAX_INPUT_BYTES};
+use amnezia_rs::convert::{convert_with_options, ConvertOptions, MAX_INPUT_BYTES};
 use amnezia_rs::device::device::{Device, LogLevel, Logger, DEFAULT_MTU};
 use amnezia_rs::ipc::UapiListener;
 use amnezia_rs::tun::Tun;
@@ -88,6 +89,8 @@ struct ConvertCli {
     address_out: Option<PathBuf>,
     /// `--no-mtu`: leave the profile's MTU out of the `--config` text.
     no_mtu: bool,
+    /// `--no-dns`: refuse peer endpoints that require DNS resolution.
+    no_dns: bool,
 }
 
 /// The outcome of parsing `argv`.
@@ -186,8 +189,8 @@ fn parse_args(argv: &[OsString]) -> Parsed {
 }
 
 /// Parses the arguments after `convert`:
-/// `[--] <INPUT|-> [--out FILE] [--address-out FILE] [--no-mtu]`, the options
-/// in any order, each at most once.
+/// `[--] <INPUT|-> [--out FILE] [--address-out FILE] [--no-mtu] [--no-dns]`,
+/// the options in any order, each at most once.
 ///
 /// `-h`/`--help` alone prints the subcommand usage and exits 0. Anything else
 /// malformed yields [`Parsed::ConvertError`] (stderr + exit 1).
@@ -223,6 +226,7 @@ fn parse_convert(args: &[OsString]) -> Parsed {
         out: None,
         address_out: None,
         no_mtu: false,
+        no_dns: false,
     };
     index += 1;
     while index < args.len() {
@@ -234,6 +238,13 @@ fn parse_convert(args: &[OsString]) -> Parsed {
                 return Parsed::ConvertError("convert: --no-mtu given twice".to_string());
             }
             cli.no_mtu = true;
+            continue;
+        }
+        if arg == "--no-dns" {
+            if cli.no_dns {
+                return Parsed::ConvertError("convert: --no-dns given twice".to_string());
+            }
+            cli.no_dns = true;
             continue;
         }
         let slot = if arg == "--out" {
@@ -352,7 +363,7 @@ fn format_usage(program: &OsStr) -> String {
     let prog = program.to_string_lossy();
     format!(
         "Usage: {prog} [-f/--foreground] INTERFACE-NAME [--config FILE]\n\
-         \x20      {prog} convert <INPUT|-> [--out FILE] [--address-out FILE] [--no-mtu]\n\
+         \x20      {prog} convert <INPUT|-> [--out FILE] [--address-out FILE] [--no-mtu] [--no-dns]\n\
          \x20      {prog} --version | -h | --help\n"
     )
 }
@@ -364,15 +375,42 @@ fn print_usage(program: &OsStr) {
 /// Usage text for the `convert` subcommand.
 fn convert_usage(program: &OsStr) -> String {
     format!(
-        "Usage: {0} convert <INPUT|-> [--out FILE] [--address-out FILE] [--no-mtu]\n\n\
+        "Usage: {0} convert <INPUT|-> [--out FILE] [--address-out FILE] [--no-mtu] [--no-dns]\n\n\
          Converts a vpn:// key, an Amnezia JSON export, or a client/server .conf\n\
          file into a --config file: a first line mtu=N when the profile names an\n\
          MTU, then a UAPI `set` body. INPUT - reads standard input. Without --out\n\
          the text goes to stdout; --address-out writes the tunnel addresses as one\n\
-         line of CIDRs; --no-mtu leaves the MTU line out. Files are written with\n\
-         mode 0600.",
+         line of CIDRs; --no-mtu leaves the MTU line out; --no-dns refuses\n\
+         endpoints that require DNS resolution. Files are written with mode 0600.",
         program.to_string_lossy()
     )
+}
+
+/// RAII wrapper that volatile-zeros a raw input string buffer on drop so
+/// private keys read by `convert` do not linger in process memory.
+struct SecretString(String);
+
+impl std::ops::Deref for SecretString {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        // SAFETY: writing `0` bytes keeps valid UTF-8 before `clear()`.
+        unsafe {
+            let bytes = self.0.as_bytes_mut();
+            let ptr = bytes.as_mut_ptr();
+            for i in 0..bytes.len() {
+                core::ptr::write_volatile(ptr.add(i), 0);
+            }
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        self.0.clear();
+    }
 }
 
 /// Runs `amnezia-rs convert`: reads the input, converts and validates it
@@ -384,10 +422,16 @@ fn run_convert(cli: &ConvertCli) -> i32 {
         EXIT_SETUP_FAILED
     };
     let text = match read_convert_input(&cli.input) {
-        Ok(text) => text,
+        Ok(text) => SecretString(text),
         Err(message) => return fail(message),
     };
-    let conversion = match convert(&text, !cli.no_mtu) {
+    let conversion = match convert_with_options(
+        &text,
+        ConvertOptions {
+            keep_mtu: !cli.no_mtu,
+            allow_dns: !cli.no_dns,
+        },
+    ) {
         Ok(conversion) => conversion,
         Err(err) => return fail(err.to_string()),
     };
@@ -451,6 +495,12 @@ fn run_convert(cli: &ConvertCli) -> i32 {
     eprintln!("note: input: {}", conversion.input.describe());
     if let (true, Some(mtu)) = (cli.no_mtu, conversion.mtu) {
         eprintln!("note: mtu {mtu} from the profile left out");
+    }
+    for note in &conversion.notes {
+        eprintln!("note: {note}");
+    }
+    for warning in &conversion.warnings {
+        eprintln!("warning: {warning}");
     }
     EXIT_SETUP_SUCCESS
 }
@@ -520,12 +570,17 @@ impl StagedPrivateFile {
 ///
 /// The resulting filename stays well below Linux's 255-byte `NAME_MAX` even
 /// when the destination filename itself is 255 bytes.
-fn next_sibling_path(parent: &Path, file_name: &std::ffi::OsStr, tag: &str) -> PathBuf {
+fn next_sibling_path(
+    parent: &Path,
+    file_name: &std::ffi::OsStr,
+    tag: &str,
+) -> Result<PathBuf, String> {
     const MAX_PREFIX_BYTES: usize = 64;
     const MAX_TOTAL_BYTES: usize = 200;
 
     let mut rand_bytes = [0u8; 16];
-    getrandom::fill(&mut rand_bytes).expect("OS random source unavailable");
+    getrandom::fill(&mut rand_bytes)
+        .map_err(|err| format!("OS random source unavailable: {err}"))?;
     let rand = u128::from_ne_bytes(rand_bytes);
     let pid = std::process::id();
     let suffix = format!(".amnezia-rs-{tag}.{pid}.{rand:032x}");
@@ -537,7 +592,7 @@ fn next_sibling_path(parent: &Path, file_name: &std::ffi::OsStr, tag: &str) -> P
         end -= 1;
     }
     let prefix = &lossy[..end];
-    parent.join(format!(".{prefix}{suffix}"))
+    Ok(parent.join(format!(".{prefix}{suffix}")))
 }
 
 /// Commits two staged files, rolling back `first` (restoring its prior inode
@@ -585,7 +640,7 @@ where
         Ok(_) => {
             let mut last_err = None;
             for _ in 0..64 {
-                let candidate = next_sibling_path(first_parent, first_name, "bak");
+                let candidate = next_sibling_path(first_parent, first_name, "bak")?;
                 match make_backup(&first.dest_path, &candidate) {
                     Ok(()) => {
                         backup_path = Some(candidate);
@@ -704,7 +759,7 @@ fn stage_private(path: &Path, text: &str) -> Result<StagedPrivateFile, String> {
     let (parent, file_name) = validate_output_path(path)?;
 
     for _ in 0..64 {
-        let temp_path = next_sibling_path(parent, file_name, "tmp");
+        let temp_path = next_sibling_path(parent, file_name, "tmp")?;
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1275,7 +1330,14 @@ fn daemonize(
         Some((path, cfg)) => match stage_config_memfd(cfg) {
             Ok(fd) => Some(fd),
             Err(err) => {
+                // Fallback for kernels or seccomp sandboxes that disallow `memfd_create`.
+                // Note: omitting `WG_CONFIG_FD` makes the re-exec'd child re-read
+                // `--config` from disk, which reintroduces a parent/child TOCTOU window.
                 if std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+                    eprintln!(
+                        "warning: memfd_create failed ({err}); daemon child will re-read --config {} from path",
+                        path.display()
+                    );
                     None
                 } else {
                     return Err(io::Error::new(
@@ -1702,6 +1764,7 @@ mod tests {
                 out: None,
                 address_out: None,
                 no_mtu: false,
+                no_dns: false,
             })
         );
         assert_eq!(
@@ -1710,6 +1773,7 @@ mod tests {
                 "convert",
                 "-",
                 "--no-mtu",
+                "--no-dns",
                 "--address-out",
                 "a",
                 "--out",
@@ -1720,6 +1784,7 @@ mod tests {
                 out: Some(PathBuf::from("o")),
                 address_out: Some(PathBuf::from("a")),
                 no_mtu: true,
+                no_dns: true,
             })
         );
     }
@@ -1784,6 +1849,7 @@ mod tests {
                 out: None,
                 address_out: None,
                 no_mtu: false,
+                no_dns: false,
             })
         );
 
@@ -1794,6 +1860,7 @@ mod tests {
                 out: None,
                 address_out: None,
                 no_mtu: false,
+                no_dns: false,
             })
         );
     }
@@ -1841,6 +1908,8 @@ mod tests {
                 "y",
             ],
             vec!["amnezia-rs", "convert", "a.json", "--no-mtu", "--no-mtu"],
+            vec!["amnezia-rs", "convert", "a.json", "--no-dns", "--no-dns"],
+            vec!["amnezia-rs", "convert", "a.json", "--out", "--no-dns"],
         ] {
             assert!(
                 matches!(parse_args(&argv(&bad)), Parsed::ConvertError(_)),
@@ -2452,8 +2521,8 @@ mod tests {
     #[test]
     fn next_sibling_path_uses_random_hex_and_bounds_long_filenames() {
         let parent = Path::new("/tmp");
-        let p1 = next_sibling_path(parent, OsStr::new("awg0.conf"), "tmp");
-        let p2 = next_sibling_path(parent, OsStr::new("awg0.conf"), "tmp");
+        let p1 = next_sibling_path(parent, OsStr::new("awg0.conf"), "tmp").unwrap();
+        let p2 = next_sibling_path(parent, OsStr::new("awg0.conf"), "tmp").unwrap();
         assert_ne!(p1, p2, "sibling paths must be randomized");
         let n1 = p1.file_name().unwrap().to_str().unwrap();
         let hex = n1.rsplit('.').next().unwrap();
@@ -2468,7 +2537,7 @@ mod tests {
         let long_ascii = "a".repeat(255);
         let long_utf8 = format!("a{}", "é".repeat(120));
         for long_name in [long_ascii.as_str(), long_utf8.as_str()] {
-            let sibling = next_sibling_path(parent, OsStr::new(long_name), "tmp");
+            let sibling = next_sibling_path(parent, OsStr::new(long_name), "tmp").unwrap();
             let name_bytes = sibling.file_name().unwrap().as_bytes();
             assert!(
                 name_bytes.len() <= 200,
