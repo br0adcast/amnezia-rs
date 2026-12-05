@@ -7,7 +7,7 @@
 //! module uses `std::sync::mpsc` and [`VecDeque`] only.
 
 use std::collections::VecDeque;
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use crate::conn::{Endpoint, IpFamily};
@@ -125,18 +125,26 @@ pub enum DataEvent {
     Fatal,
 }
 
+/// Capacity of the bounded device event channel (`sync_channel`).
+pub const EVENT_CHANNEL_CAPACITY: usize = 4096;
+
 /// Reply channel for [`Event::IpcGet`]: the UAPI server waits for this.
 pub type EventReply = Sender<Vec<u8>>;
 
-/// The sending half of the device event channel.
-pub type EventSender = Sender<Event>;
+/// The sending half of the bounded device event channel.
+pub type EventSender = SyncSender<Event>;
 
 /// The receiving half of the device event channel.
 pub type EventReceiver = Receiver<Event>;
 
-/// Create a fresh unbounded event channel.
+/// Create a fresh bounded event channel with capacity [`EVENT_CHANNEL_CAPACITY`].
 pub fn event_channel() -> (EventSender, EventReceiver) {
-    mpsc::channel()
+    mpsc::sync_channel(EVENT_CHANNEL_CAPACITY)
+}
+
+#[cfg(test)]
+pub(crate) fn event_channel_with_capacity(cap: usize) -> (EventSender, EventReceiver) {
+    mpsc::sync_channel(cap)
 }
 
 /// Receiver-side batched drain of the event channel.
@@ -263,5 +271,16 @@ mod tests {
         assert_eq!(queue.drain_batch(), 1);
         assert_eq!(queue.drain_batch(), 0);
         assert!(matches!(queue.pop(), Some(Event::Close)));
+    }
+
+    #[test]
+    fn event_channel_is_bounded_and_try_send_reports_full() {
+        let (tx, _rx) = event_channel_with_capacity(2);
+        assert!(tx.try_send(Event::Close).is_ok());
+        assert!(tx.try_send(Event::Close).is_ok());
+        assert!(matches!(
+            tx.try_send(Event::Close),
+            Err(mpsc::TrySendError::Full(Event::Close))
+        ));
     }
 }

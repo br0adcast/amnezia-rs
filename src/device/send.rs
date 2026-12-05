@@ -511,7 +511,7 @@ fn encrypt_and_send<S: Sink>(
             plan.max_wire
         ));
     }
-    finish_send(
+    let _ = finish_send(
         sink,
         io,
         peer_key,
@@ -530,9 +530,10 @@ fn encrypt_and_send<S: Sink>(
 /// says when each was handed over and whether it carried data.
 ///
 /// `wait_on_wouldblock` is `true` only on the dedicated `awg-tun` TX thread
-/// (`Pipeline`); control-thread `Inline` sends pass `false` so underlay
-/// congestion never stalls UAPI, timers, signals, or other peers in
-/// `poll(POLLOUT)`.
+/// (`Pipeline`) while not shutting down; control-thread `Inline` sends and
+/// shutdown drains pass `false` so underlay congestion never stalls UAPI,
+/// timers, signals, `down()`, or live `listen_port` rebind in `poll(POLLOUT)`.
+/// Returns `true` if the send stopped on `WouldBlock`.
 #[allow(clippy::too_many_arguments)]
 fn finish_send<S: Sink>(
     sink: &mut S,
@@ -543,15 +544,16 @@ fn finish_send<S: Sink>(
     group_starts: &[usize],
     containers: &[(Instant, bool)],
     wait_on_wouldblock: bool,
-) {
+) -> bool {
     let Some(endpoint) = peer.endpoint() else {
-        return;
+        return false;
     };
     // The timers hear about the batch after it left rather than before: the
     // send touches no timer and draws no random number, so the timer state and
     // the random sequence come out exactly as if they had run first.
     // Only a closed device stops sending: when the data threads stop for a
     // `down` or a new listen port, what is sealed already still leaves.
+    let mut wouldblock = false;
     let sent = match send_buffers(
         io.bind,
         sink.closed(),
@@ -564,6 +566,7 @@ fn finish_send<S: Sink>(
     ) {
         Ok(whole) => whole,
         Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+            wouldblock = true;
             // The socket stayed full through the waits: a burst the path
             // cannot take, not a fault.
             io.logger.verbosef(format_args!(
@@ -583,6 +586,7 @@ fn finish_send<S: Sink>(
     for &(now, data_sent) in containers {
         sink.transport_sent(peer_key, now, data_sent, sent);
     }
+    wouldblock
 }
 
 /// Sends `buffers` to `endpoint` and accounts the bytes to `peer`
@@ -1158,7 +1162,7 @@ impl Pipeline {
     /// all through.
     pub(super) fn send_ready<S: Sink>(&mut self, sink: &mut S, io: TxIo<'_>) {
         while self.head_batch_ready() {
-            self.send_next(sink, io);
+            let _ = self.send_next(sink, io);
         }
     }
 
@@ -1178,7 +1182,11 @@ impl Pipeline {
     /// Sends everything in flight, in order.
     pub(super) fn send_all<S: Sink>(&mut self, sink: &mut S, io: TxIo<'_>) {
         while !self.in_flight.is_empty() {
-            self.send_next(sink, io);
+            let wouldblock = self.send_next(sink, io);
+            if sink.closing() && wouldblock {
+                self.in_flight.clear();
+                break;
+            }
         }
     }
 
@@ -1203,9 +1211,9 @@ impl Pipeline {
         }
     }
 
-    fn send_next<S: Sink>(&mut self, sink: &mut S, io: TxIo<'_>) {
+    fn send_next<S: Sink>(&mut self, sink: &mut S, io: TxIo<'_>) -> bool {
         let Some(first) = self.in_flight.pop_front() else {
-            return;
+            return false;
         };
         Self::wait_for_job(&self.pool, &first.job);
         self.gather(&first, io);
@@ -1243,7 +1251,7 @@ impl Pipeline {
             self.last_group_starts.clone_from(&self.group_starts);
         }
         let mut outbox = std::mem::take(&mut self.outbox);
-        finish_send(
+        let wouldblock = finish_send(
             sink,
             io,
             &first.peer_key,
@@ -1251,7 +1259,7 @@ impl Pipeline {
             &outbox,
             &self.group_starts,
             &self.leaving,
-            true,
+            !sink.closing(),
         );
         self.group_starts.clear();
         self.leaving.clear();
@@ -1259,6 +1267,7 @@ impl Pipeline {
             self.recycle(buffer);
         }
         self.outbox = outbox;
+        wouldblock
     }
 
     /// The datagrams of the batch at the head of the line when it is closed,
@@ -1391,7 +1400,7 @@ impl Transmit for Pipeline {
         self.send_ready(sink, io);
         if self.in_flight.len() >= TX_IN_FLIGHT {
             // Bound what is in flight: the oldest leaves before more comes in.
-            self.send_next(sink, io);
+            let _ = self.send_next(sink, io);
         }
         complete
     }
@@ -1486,6 +1495,7 @@ impl Device {
                 return;
             };
             peer.set_last_sent_handshake(now);
+            peer.ensure_static_static(&self.private_key);
             match peer
                 .handshake_mut()
                 .create_initiation(&self.private_key, msg_type, index)

@@ -16,6 +16,8 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs};
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::{AtomicI32, AtomicUsize};
 use std::sync::OnceLock;
 
 mod cmsg;
@@ -586,6 +588,12 @@ pub struct UdpBind {
     /// Whether each socket delivers coalesced receives (`UDP_GRO`).
     rx_offload4: bool,
     rx_offload6: bool,
+    #[cfg(test)]
+    injected_recv_errno: AtomicI32,
+    #[cfg(test)]
+    injected_recv_remaining: AtomicUsize,
+    #[cfg(test)]
+    recv_batch_calls: AtomicUsize,
 }
 
 impl UdpBind {
@@ -632,6 +640,12 @@ impl UdpBind {
                 tx_offload6: AtomicBool::new(tx6),
                 rx_offload4: rx4,
                 rx_offload6: rx6,
+                #[cfg(test)]
+                injected_recv_errno: AtomicI32::new(0),
+                #[cfg(test)]
+                injected_recv_remaining: AtomicUsize::new(0),
+                #[cfg(test)]
+                recv_batch_calls: AtomicUsize::new(0),
             },
             actual,
         ))
@@ -777,6 +791,22 @@ impl UdpBind {
         };
         if fd < 0 {
             return Err(family_unavailable(family));
+        }
+        #[cfg(test)]
+        {
+            self.recv_batch_calls.fetch_add(1, Ordering::AcqRel);
+            if self
+                .injected_recv_remaining
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                    (n > 0).then(|| n - 1)
+                })
+                .is_ok()
+            {
+                let errno = self.injected_recv_errno.load(Ordering::Acquire);
+                if errno != 0 {
+                    return Err(io::Error::from_raw_os_error(errno));
+                }
+            }
         }
         batch.reset();
         loop {
@@ -956,7 +986,24 @@ impl UdpBind {
             tx_offload6: AtomicBool::new(false),
             rx_offload4: false,
             rx_offload6: false,
+            #[cfg(test)]
+            injected_recv_errno: AtomicI32::new(0),
+            #[cfg(test)]
+            injected_recv_remaining: AtomicUsize::new(0),
+            #[cfg(test)]
+            recv_batch_calls: AtomicUsize::new(0),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_recv_error_for_calls(&self, errno: i32, calls: usize) {
+        self.injected_recv_errno.store(errno, Ordering::Release);
+        self.injected_recv_remaining.store(calls, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recv_batch_call_count(&self) -> usize {
+        self.recv_batch_calls.load(Ordering::Acquire)
     }
 
     /// Close both sockets, returning the first `close(2)` error. Consuming

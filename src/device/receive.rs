@@ -13,7 +13,7 @@
 //! handed to the Phase-1 WireGuard handlers below.
 
 use super::device::Logger;
-use super::sink::Sink;
+use super::sink::{classify_recv_error, Sink};
 use super::snapshot::Snapshot;
 use crate::conn::UdpBind;
 use crate::tun::Tun;
@@ -21,6 +21,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::Range;
+use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::Thread;
@@ -220,6 +221,7 @@ pub(super) struct RxScratch {
 pub(super) struct RxIo<'a> {
     pub(super) tun: Option<&'a Tun>,
     pub(super) logger: Logger,
+    pub(super) wait_on_tun_wouldblock: bool,
 }
 
 /// Drains up to [`UDP_RECV_BATCH`] datagrams from `bind` for `family`
@@ -238,6 +240,7 @@ pub(super) fn recv_batched<S: Sink>(
     for _ in 0..rounds {
         match bind.recv_batch(family, batch) {
             Ok(count) => {
+                sink.receive_ok(family);
                 let now = Instant::now();
                 for index in 0..count {
                     let segment = batch.segment_size(index);
@@ -295,9 +298,7 @@ pub(super) fn recv_batched<S: Sink>(
                         "v6"
                     }
                 ));
-                let fd_gone =
-                    matches!(err.raw_os_error(), Some(libc::EBADF) | Some(libc::ENOTSOCK));
-                sink.receive_failed(family, fd_gone);
+                sink.receive_failed(family, classify_recv_error(&err));
                 return;
             }
         }
@@ -1046,13 +1047,99 @@ fn write_to_tun<S: Sink>(sink: &mut S, io: RxIo<'_>, data: &[u8], gso: &mut Coal
     }
 }
 
+const TUN_WRITE_POLL_ATTEMPTS: usize = 5;
+const TUN_WRITE_POLL_MS: libc::c_int = 2;
+
+enum PollWritable {
+    Ready,
+    Timeout,
+    ClosedOrError,
+}
+
+fn poll_writable(fd: RawFd, timeout_ms: libc::c_int) -> PollWritable {
+    if fd < 0 {
+        return PollWritable::ClosedOrError;
+    }
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: `pfd` points to one valid `pollfd` struct.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc > 0 {
+            if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                return PollWritable::ClosedOrError;
+            }
+            return if (pfd.revents & libc::POLLOUT) != 0 {
+                PollWritable::Ready
+            } else {
+                PollWritable::Timeout
+            };
+        }
+        if rc == 0 {
+            return PollWritable::Timeout;
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return PollWritable::ClosedOrError;
+        }
+    }
+}
+
+fn write_tun_with_retry<S: Sink>(
+    sink: &S,
+    tun: &Tun,
+    wait_on_wouldblock: bool,
+    write_once: impl FnMut() -> io::Result<usize>,
+) -> io::Result<usize> {
+    write_fd_with_retry(sink, tun.fd(), wait_on_wouldblock, write_once)
+}
+
+fn write_fd_with_retry<S: Sink>(
+    sink: &S,
+    fd: RawFd,
+    wait_on_wouldblock: bool,
+    mut write_once: impl FnMut() -> io::Result<usize>,
+) -> io::Result<usize> {
+    let mut waits = 0usize;
+    loop {
+        match write_once() {
+            Err(err)
+                if err.kind() == io::ErrorKind::WouldBlock
+                    && wait_on_wouldblock
+                    && !sink.closing()
+                    && waits < TUN_WRITE_POLL_ATTEMPTS =>
+            {
+                waits += 1;
+                match poll_writable(fd, TUN_WRITE_POLL_MS) {
+                    PollWritable::Ready => {
+                        if sink.closing() {
+                            return Err(err);
+                        }
+                    }
+                    PollWritable::Timeout => {
+                        if sink.closing() || waits >= TUN_WRITE_POLL_ATTEMPTS {
+                            return Err(err);
+                        }
+                    }
+                    PollWritable::ClosedOrError => return Err(err),
+                }
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Write whatever the coalescer holds, then drop the run.
 pub(super) fn flush_gso<S: Sink>(sink: &mut S, io: RxIo<'_>, gso: &mut Coalescer) {
     if let Some((hdr, packet)) = gso.finish() {
         #[cfg(test)]
         sink.record_tun_write(packet);
         if let Some(tun) = io.tun {
-            if let Err(err) = tun.write_vnet(hdr, packet) {
+            if let Err(err) = write_tun_with_retry(sink, tun, io.wait_on_tun_wouldblock, || {
+                tun.write_vnet(hdr, packet)
+            }) {
                 if !sink.closing() {
                     io.logger
                         .errorf(format_args!("Failed to write packets to TUN device: {err}"));
@@ -1075,7 +1162,9 @@ fn write_to_tun_plain<S: Sink>(sink: &mut S, io: RxIo<'_>, data: &[u8]) {
     #[cfg(test)]
     sink.record_tun_write(data);
     if let Some(tun) = io.tun {
-        if let Err(err) = tun.write(data) {
+        if let Err(err) =
+            write_tun_with_retry(sink, tun, io.wait_on_tun_wouldblock, || tun.write(data))
+        {
             if !sink.closing() {
                 io.logger
                     .errorf(format_args!("Failed to write packets to TUN device: {err}"));
@@ -1884,10 +1973,14 @@ pub(super) fn recv_pipelined<S: Sink>(
         };
         let slots = batch.len();
         let count = match bind.recv_batch(family, &mut batch) {
-            Ok(count) if count > 0 => count,
-            Ok(_) => {
-                reader.spare = Some(batch);
-                break;
+            Ok(count) => {
+                sink.receive_ok(family);
+                if count > 0 {
+                    count
+                } else {
+                    reader.spare = Some(batch);
+                    break;
+                }
             }
             Err(err) => {
                 reader.spare = Some(batch);
@@ -1903,9 +1996,7 @@ pub(super) fn recv_pipelined<S: Sink>(
                             "v6"
                         }
                     ));
-                    let fd_gone =
-                        matches!(err.raw_os_error(), Some(libc::EBADF) | Some(libc::ENOTSOCK));
-                    sink.receive_failed(family, fd_gone);
+                    sink.receive_failed(family, classify_recv_error(&err));
                 }
                 break;
             }
@@ -1991,6 +2082,27 @@ pub(super) fn recv_pipelined<S: Sink>(
 }
 
 impl Device {
+    /// Runs `f` with `self.udp_batch` and `self.rx_scratch`, restoring both
+    /// unconditionally even if `f` unwinds.
+    fn with_recv_batch<F>(&mut self, f: F)
+    where
+        F: FnOnce(&mut Self, &mut RecvBatch, &mut RxScratch),
+    {
+        let Some(mut batch) = self.udp_batch.take() else {
+            return;
+        };
+        let mut scratch = std::mem::take(&mut self.rx_scratch);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            f(self, &mut batch, &mut scratch);
+        }));
+        scratch.gso.clear();
+        self.rx_scratch = scratch;
+        self.udp_batch = Some(batch);
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
     /// Drains one UDP fd (`RoutineReceiveIncoming`, `receive.go:75`).
     pub fn recv_from_bind(&mut self, family: IpFamily) {
         // The per-packet path holds its own handles, so the device stays free to
@@ -1998,24 +2110,21 @@ impl Device {
         let Some(bind) = self.bind.clone() else {
             return;
         };
-        let Some(mut batch) = self.udp_batch.take() else {
-            return;
-        };
         let tun = self.tun.clone();
         let io = RxIo {
             tun: tun.as_deref(),
             logger: self.logger,
+            wait_on_tun_wouldblock: false,
         };
-        let mut scratch = std::mem::take(&mut self.rx_scratch);
         // The handshake messages of one drain are the inline path's backlog
         // (see `Sink::handshake_message` for `Device`).
         self.handshake_backlog = 0;
-        recv_batched(self, &bind, io, family, &mut batch, &mut scratch);
-        // One coalescer for the whole drain: a run may span several `recvmmsg`
-        // rounds, and it is flushed once the socket runs dry.
-        flush_gso(self, io, &mut scratch.gso);
-        self.rx_scratch = scratch;
-        self.udp_batch = Some(batch);
+        self.with_recv_batch(|dev, batch, scratch| {
+            recv_batched(dev, &bind, io, family, batch, scratch);
+            // One coalescer for the whole drain: a run may span several `recvmmsg`
+            // rounds, and it is flushed once the socket runs dry.
+            flush_gso(dev, io, &mut scratch.gso);
+        });
     }
 
     /// Dispatches one received datagram (`receive.go:136-263`).
@@ -2039,6 +2148,7 @@ impl Device {
         let io = RxIo {
             tun: tun.as_deref(),
             logger: self.logger,
+            wait_on_tun_wouldblock: false,
         };
         let mut scratch = std::mem::take(&mut self.rx_scratch);
         let mut snapshot = self.snapshot();
@@ -2109,6 +2219,7 @@ impl Device {
                 invalid();
                 return;
             };
+            peer.ensure_static_static(&self.private_key);
             peer.handshake_mut()
                 .consume_initiation_prepared(&prepared, &msg, now)
         };
@@ -2844,21 +2955,33 @@ mod tests {
         cookie_gen: &mut crate::device::cookie::CookieGenerator,
         now: Instant,
     ) -> Vec<u8> {
+        build_signed_initiation_at(
+            peer_priv,
+            server_pub,
+            sender_index,
+            cookie_gen,
+            now,
+            crate::util::tai64n::stamp(1_700_000_000, 0),
+        )
+    }
+
+    fn build_signed_initiation_at(
+        peer_priv: &crate::crypto::PrivateKey,
+        server_pub: &PublicKey,
+        sender_index: u32,
+        cookie_gen: &mut crate::device::cookie::CookieGenerator,
+        now: Instant,
+        timestamp: crate::util::tai64n::Timestamp,
+    ) -> Vec<u8> {
         use crate::crypto::PresharedKey;
         use crate::device::noise::Handshake;
-        use crate::util::tai64n;
 
         let ss = peer_priv
             .shared_secret(server_pub)
             .expect("valid test keys");
         let mut hs = Handshake::new(PresharedKey::from_bytes([0u8; 32]), *server_pub, ss);
         let msg = hs
-            .create_initiation_at(
-                peer_priv,
-                MESSAGE_INITIATION_TYPE,
-                sender_index,
-                tai64n::stamp(1_700_000_000, 0),
-            )
+            .create_initiation_at(peer_priv, MESSAGE_INITIATION_TYPE, sender_index, timestamp)
             .expect("initiation creation");
         let mut packet = msg.to_bytes().to_vec();
         cookie_gen.add_macs(&mut packet, now).expect("add_macs");
@@ -3287,6 +3410,7 @@ mod tests {
         let io = RxIo {
             tun: None,
             logger: Logger::new(),
+            wait_on_tun_wouldblock: false,
         };
         let drain_start = Instant::now();
         while submitted.load(Ordering::Acquire) < TOTAL_BATCHES
@@ -3414,11 +3538,13 @@ mod tests {
         let unknown_pkt =
             build_signed_initiation(&unknown_priv, &server_pub, 78, &mut unknown_gen, now);
 
-        // `handle_initiation` executes 1 X25519 op (local_static · ephemeral):
-        //   - unknown peer initiation (no response) = 1 (previously 2)
-        //   - valid initiation (1) + response creation (3) = 4 (previously 7)
-        //   - replayed initiation (rejected in consume_initiation_prepared,
-        //     no response) = 1 (previously 4)
+        // `handle_initiation` executes 1 X25519 op (`local_static · ephemeral`)
+        // plus 1 lazy `static_static` computation the very first time a peer
+        // handshakes (0 at `new_peer` time):
+        //   - unknown peer initiation (no response) = 1
+        //   - first valid initiation (1 prepare + 1 lazy static_static + 3 response) = 5
+        //   - replayed initiation (rejected in consume_initiation_prepared, no response) = 1
+        //   - subsequent valid initiation with cached static_static (1 + 3) = 4
         crate::crypto::reset_x25519_op_count();
         device.handle_udp_packet(&unknown_pkt, ep.clone(), now);
         assert_eq!(
@@ -3437,18 +3563,37 @@ mod tests {
             .is_some());
         assert_eq!(
             crate::crypto::x25519_op_count(),
-            4,
-            "valid initiation (1) + response creation (3) must execute 4 total X25519 ops (not 7)"
+            5,
+            "first valid initiation (1 prepare + 1 lazy static_static + 3 response) must execute 5 X25519 ops"
         );
 
         // Replaying the exact same initiation fails inside `consume_initiation_prepared`
-        // (no response created) and must execute exactly 1 X25519 op (not 4).
+        // (no response created) and must execute exactly 1 X25519 op.
         crate::crypto::reset_x25519_op_count();
-        device.handle_udp_packet(&valid_pkt, ep, now);
+        device.handle_udp_packet(&valid_pkt, ep.clone(), now);
         assert_eq!(
             crate::crypto::x25519_op_count(),
             1,
             "replayed initiation must execute exactly 1 X25519 op"
+        );
+
+        // A subsequent valid initiation after the rate limit finds `static_static_ready`
+        // cached and executes exactly 4 X25519 ops (1 prepare + 3 response).
+        let later = now + Duration::from_millis(50);
+        let valid_pkt2 = build_signed_initiation_at(
+            &peer_priv,
+            &server_pub,
+            79,
+            &mut gen,
+            later,
+            crate::util::tai64n::stamp(1_700_000_001, 0),
+        );
+        crate::crypto::reset_x25519_op_count();
+        device.handle_udp_packet(&valid_pkt2, ep, later);
+        assert_eq!(
+            crate::crypto::x25519_op_count(),
+            4,
+            "cached valid initiation (1 prepare + 3 response) must execute 4 X25519 ops"
         );
     }
 
@@ -3983,6 +4128,7 @@ mod tests {
         let io = RxIo {
             tun: None,
             logger: Logger::new(),
+            wait_on_tun_wouldblock: false,
         };
         let start = Instant::now();
         writer.finish_all(&mut device, io, start + Duration::from_secs(2));
@@ -4133,6 +4279,106 @@ mod tests {
                 .cookie_generator()
                 .has_cookie(),
             "cookie reply targeting IndexKind::Handshake must be consumed"
+        );
+    }
+
+    #[test]
+    fn write_fd_with_retry_polls_on_wouldblock_and_respects_flag_and_closing() {
+        let mut fds = [-1 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-int array for `pipe2`.
+        assert_eq!(
+            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) },
+            0
+        );
+        let read_fd = fds[0];
+        let write_fd = fds[1];
+
+        let fill_pipe = |fd: RawFd| {
+            let chunk = [0x55u8; 4096];
+            loop {
+                // SAFETY: `fd` is an open non-blocking pipe write end.
+                let n = unsafe { libc::write(fd, chunk.as_ptr().cast(), chunk.len()) };
+                if n < 0 {
+                    assert_eq!(io::Error::last_os_error().kind(), io::ErrorKind::WouldBlock);
+                    break;
+                }
+            }
+        };
+
+        let write_payload = |fd: RawFd, payload: &[u8]| -> io::Result<usize> {
+            // SAFETY: `fd` is an open non-blocking pipe write end.
+            let n = unsafe { libc::write(fd, payload.as_ptr().cast(), payload.len()) };
+            if n >= 0 {
+                Ok(n as usize)
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        };
+
+        fill_pipe(write_fd);
+        let mut device = Device::new(None, None, Logger::new());
+
+        // 1. `wait_on_wouldblock == false` returns WouldBlock immediately without polling.
+        let mut attempts = 0usize;
+        let err = write_fd_with_retry(&device, write_fd, false, || {
+            attempts += 1;
+            write_payload(write_fd, b"pkt")
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(attempts, 1);
+
+        // 2. `wait_on_wouldblock == true` succeeds once background drainer frees pipe space.
+        let drainer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2));
+            let mut buf = [0u8; 65536];
+            // SAFETY: `read_fd` is an open pipe read end.
+            unsafe { libc::read(read_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            read_fd
+        });
+        let mut attempts = 0usize;
+        let n = write_fd_with_retry(&device, write_fd, true, || {
+            attempts += 1;
+            write_payload(write_fd, b"pkt")
+        })
+        .expect("retry should succeed once pipe drains");
+        assert_eq!(n, 3);
+        assert!(attempts >= 2);
+        let read_fd = drainer.join().unwrap();
+
+        // 3. `sink.closing() == true` aborts immediately even when `wait_on_wouldblock == true`.
+        fill_pipe(write_fd);
+        device.close();
+        let mut attempts = 0usize;
+        let err = write_fd_with_retry(&device, write_fd, true, || {
+            attempts += 1;
+            write_payload(write_fd, b"pkt")
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(attempts, 1);
+
+        // SAFETY: `read_fd` and `write_fd` are owned by this test and closed once.
+        unsafe {
+            libc::close(read_fd);
+            libc::close(write_fd);
+        }
+    }
+
+    #[test]
+    fn recv_from_bind_unwind_restores_udp_batch_and_rx_scratch() {
+        let mut device = Device::new(None, None, Logger::new());
+        assert!(device.udp_batch.is_some());
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            device.with_recv_batch(|_, _, _| {
+                panic!("simulated unwind inside recv_batched");
+            });
+        }));
+        assert!(panicked.is_err());
+        assert!(
+            device.udp_batch.is_some(),
+            "udp_batch must be restored after panic unwind"
         );
     }
 }
