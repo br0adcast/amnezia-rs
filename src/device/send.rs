@@ -38,7 +38,9 @@ use crate::device::peer::DEFAULT_UDP_WINDOW;
 use crate::tun::{Tun, VNET_HDR_LEN};
 use crate::util::fill_crypto_random;
 
-use super::device::{Device, DeviceState, IndexEntry, IndexKind, Logger};
+use super::device::{
+    Device, DeviceState, IndexEntry, IndexKind, Logger, MAX_UDP_PAYLOAD_V4, MAX_UDP_PAYLOAD_V6,
+};
 use super::noise::{
     MESSAGE_COOKIE_REPLY_SIZE, MESSAGE_INITIATION_SIZE, MESSAGE_RESPONSE_SIZE,
     MESSAGE_TRANSPORT_HEADER_SIZE, MESSAGE_TRANSPORT_SIZE,
@@ -125,7 +127,8 @@ fn build_handshake_datagram(
 ) -> Vec<u8> {
     let cfg = HeaderConfig::with_udp_window(params, udp_window);
     let pad = cfg.padding_len(kind);
-    let trailer_len = cfg.trailer_len_random(kind, message.len());
+    let max_trailer = MAX_UDP_PAYLOAD_V4.saturating_sub(pad + message.len());
+    let trailer_len = cfg.trailer_len_random(kind, message.len()).min(max_trailer);
 
     let mut buf = vec![0u8; pad + message.len() + trailer_len];
     fill_crypto_random(&mut buf[..pad]);
@@ -618,14 +621,22 @@ fn log_cleared_sticky_source(logger: Logger, peer: &Peer, source: Source, reason
 }
 
 /// What sealing one container needs, fixed in order on the sending thread: the
-/// pair, the nonces claimed for the container, and the UDP window each packet
-/// sees.
+/// pair, the nonces claimed for the container, the UDP window each packet
+/// sees, and the per-family maximum UDP payload size for the peer's endpoint.
 struct SealPlan {
     keypair: Option<Arc<Keypair>>,
     first_nonce: u64,
     /// Packets that got a nonce; any ungranted tail is re-staged before sealing.
     granted: usize,
     windows: Vec<u32>,
+    max_wire: usize,
+}
+
+fn max_wire_for_peer(peer: &Peer) -> usize {
+    match peer.endpoint().map(|ep| ep.family()) {
+        Some(crate::conn::IpFamily::V6) => MAX_UDP_PAYLOAD_V6,
+        _ => MAX_UDP_PAYLOAD_V4,
+    }
 }
 
 /// The in-order half of `RoutineEncryption` (`send.go:582-641`): claim the
@@ -638,17 +649,18 @@ fn plan_seal(params: &AwgParams, peer: &Peer, container: &[Vec<u8>]) -> SealPlan
     let (first_nonce, granted) = keypair
         .as_ref()
         .map_or((0, 0), |keypair| keypair.allocate_nonces(container.len()));
+    let max_wire = max_wire_for_peer(peer);
 
     // `send.go:584-587`: Go grows the peer's UDP window per element
     // (`S4 + MessageTransportSize + len(packet)`) *before* choosing that
     // element's padding. Replaying the running max lets each element see
-    // exactly the window Go would, skipping elements that exceed
-    // `MAX_MESSAGE_SIZE` (e.g. after a live `s4` increase).
+    // exactly the window Go would, skipping elements that exceed `max_wire`
+    // (e.g. after a live `s4` increase).
     let mut running = peer.udp_window();
     let mut windows: Vec<u32> = Vec::with_capacity(granted);
     for packet in &container[..granted] {
         let packet_size = params.s4 as usize + MESSAGE_TRANSPORT_SIZE + packet.len();
-        if packet_size <= MAX_MESSAGE_SIZE {
+        if packet_size <= max_wire {
             running = running.max(packet_size as u32);
         }
         windows.push(running);
@@ -662,6 +674,7 @@ fn plan_seal(params: &AwgParams, peer: &Peer, container: &[Vec<u8>]) -> SealPlan
         first_nonce,
         granted,
         windows,
+        max_wire,
     }
 }
 
@@ -675,7 +688,19 @@ fn plan_seal(params: &AwgParams, peer: &Peer, container: &[Vec<u8>]) -> SealPlan
 /// match drops the packet. Adding 16 bytes of WireGuard zero content padding
 /// before sealing preserves full wire compatibility with unpatched peers and
 /// kernel modules.
+#[cfg(test)]
 pub(crate) fn handshake_sized_padding(params: &AwgParams, datagram_size: usize) -> usize {
+    handshake_sized_padding_bounded(params, datagram_size, MAX_MESSAGE_SIZE)
+}
+
+/// Bounded variant of [`handshake_sized_padding`] that never exceeds
+/// `max_wire` and falls back to the smallest valid positive padding `1..=room`
+/// instead of clamping back onto an exact handshake size near `max_wire`.
+pub(crate) fn handshake_sized_padding_bounded(
+    params: &AwgParams,
+    datagram_size: usize,
+    max_wire: usize,
+) -> usize {
     if params.random_trailers {
         return 0;
     }
@@ -688,7 +713,19 @@ pub(crate) fn handshake_sized_padding(params: &AwgParams, datagram_size: usize) 
     while sizes.contains(&(datagram_size + extra)) {
         extra += PADDING_MULTIPLE;
     }
-    extra
+    if extra == 0 {
+        return 0;
+    }
+    let room = max_wire.saturating_sub(datagram_size);
+    if extra <= room {
+        return extra;
+    }
+    for delta in 1..=room {
+        if !sizes.contains(&(datagram_size + delta)) {
+            return delta;
+        }
+    }
+    0
 }
 
 /// The per-packet half of `RoutineEncryption` (`send.go:582-641`): builds
@@ -719,12 +756,14 @@ fn seal_packets(
     let packets = container.iter().zip(plan.windows.iter().copied());
     for (nonce, (packet, udp_window)) in (plan.first_nonce..).zip(packets.take(plan.granted)) {
         // `packetSize = len(packet) + MinMessageSize + S4`
-        // (`send.go:604`). Drop queued packets that exceed `MAX_MESSAGE_SIZE`
-        // (e.g. after a live `s4` increase, matching Go `7a9b2d26`).
+        // (`send.go:604`). Drop queued packets that exceed the endpoint
+        // family's maximum UDP payload size (e.g. after a live `s4` increase,
+        // matching Go `7a9b2d26`).
         let packet_size = packet.len() + MESSAGE_TRANSPORT_SIZE + s4;
-        if packet_size > MAX_MESSAGE_SIZE {
+        if packet_size > plan.max_wire {
             continue;
         }
+        let max_pad = plan.max_wire - packet_size;
         let mut padding = {
             let add = random_padding_addition(params, udp_window, packet_size);
             if add >= 0 {
@@ -741,10 +780,13 @@ fn seal_packets(
                     calculate_padding_size(packet.len(), mtu)
                 }
             }
-        };
-        padding = padding
-            .saturating_add(handshake_sized_padding(params, packet_size + padding))
-            .min(MAX_MESSAGE_SIZE - packet_size);
+        }
+        .min(max_pad);
+        padding = padding.saturating_add(handshake_sized_padding_bounded(
+            params,
+            packet_size + padding,
+            plan.max_wire,
+        ));
 
         let content_len = packet.len() + padding;
         let body = s4 + MESSAGE_TRANSPORT_HEADER_SIZE;
@@ -2544,6 +2586,139 @@ mod tests {
 
         params.random_trailers = true;
         assert_eq!(handshake_sized_padding(&params, 116), 0);
+    }
+
+    #[test]
+    fn awg_params_validate_rejects_oversized_s1_through_s4() {
+        for (field, bad) in [
+            ("s1", 65507 - MESSAGE_INITIATION_SIZE as u32 + 1),
+            ("s2", 65507 - MESSAGE_RESPONSE_SIZE as u32 + 1),
+            ("s3", 65507 - MESSAGE_COOKIE_REPLY_SIZE as u32 + 1),
+            ("s4", 65507 - MESSAGE_TRANSPORT_SIZE as u32 + 1),
+        ] {
+            let mut params = AwgParams::default();
+            match field {
+                "s1" => params.s1 = bad,
+                "s2" => params.s2 = bad,
+                "s3" => params.s3 = bad,
+                "s4" => params.s4 = bad,
+                _ => unreachable!(),
+            }
+            assert!(
+                params.validate().is_err(),
+                "{field}={bad} must be rejected as exceeding max IPv4 UDP payload"
+            );
+        }
+    }
+
+    #[test]
+    fn seal_packets_respects_ipv4_and_ipv6_udp_payload_limits() {
+        let params = AwgParams {
+            s4: 64500,
+            ..AwgParams::default()
+        };
+        params.validate().unwrap();
+
+        for (endpoint_str, payload_len, expect_sent, max_len) in [
+            // 64500 + 32 + 975 = 65507 (exact IPv4 UDP max) -> fits IPv4
+            ("192.0.2.1:51820", 975, true, 65507usize),
+            // 64500 + 32 + 976 = 65508 (> 65507) -> dropped on IPv4
+            ("192.0.2.1:51820", 976, false, 65507usize),
+            // 64500 + 32 + 995 = 65527 (exact IPv6 UDP max) -> fits IPv6
+            ("[2001:db8::1]:51820", 995, true, 65527usize),
+            // 64500 + 32 + 996 = 65528 (> 65527) -> dropped on IPv6
+            ("[2001:db8::1]:51820", 996, false, 65527usize),
+        ] {
+            let mut device = Device::new(None, None, Logger::new());
+            *device.params_mut() = params.clone();
+            let peer_key = PublicKey::from_bytes([0x66u8; 32]);
+            device.new_peer(peer_key).unwrap();
+            let peer = device.peers.get_mut(&peer_key).unwrap();
+            peer.set_endpoint(Endpoint::parse(endpoint_str).unwrap());
+            peer.keypairs_mut().rotate(
+                Keypair::from_derived(
+                    &DerivedKeypair {
+                        send_key: [0x33u8; 32],
+                        recv_key: [0x44u8; 32],
+                        is_initiator: true,
+                    },
+                    Instant::now(),
+                    1,
+                    2,
+                ),
+                true,
+            );
+
+            let pkt = vec![0x45u8; payload_len];
+            let container = vec![pkt];
+            let plan = plan_seal(&params, peer, &container);
+            let mut spare = Vec::new();
+            let mut datagrams = Vec::new();
+            seal_packets(&params, &plan, &container, 1420, &mut spare, &mut datagrams);
+            if expect_sent {
+                assert_eq!(datagrams.len(), 1, "{endpoint_str} len {payload_len}");
+                assert!(
+                    datagrams[0].len() <= max_len,
+                    "wire len {} exceeded {} for {endpoint_str}",
+                    datagrams[0].len(),
+                    max_len
+                );
+            } else {
+                assert!(
+                    datagrams.is_empty(),
+                    "oversized datagram for {endpoint_str} len {payload_len} should be dropped, got len {}",
+                    datagrams.first().map_or(0, Vec::len)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn handshake_collision_padding_near_udp_limit_never_clamps_back_onto_handshake_size() {
+        // S1 = 65355 -> S1 + 148 = 65503 (4 bytes below IPv4 UDP max 65507).
+        // Adding 16 would exceed 65507, so bounded padding must add 1..=4 bytes
+        // instead of clamping back to 0 (which would stay at 65503).
+        let params = AwgParams {
+            s1: 65355,
+            s4: 64500,
+            random_trailers: false,
+            ..AwgParams::default()
+        };
+        params.validate().unwrap();
+        let mut device = Device::new(None, None, Logger::new());
+        *device.params_mut() = params.clone();
+        let peer_key = PublicKey::from_bytes([0x77u8; 32]);
+        device.new_peer(peer_key).unwrap();
+        let peer = device.peers.get_mut(&peer_key).unwrap();
+        peer.set_endpoint(Endpoint::parse("192.0.2.1:51820").unwrap());
+        peer.keypairs_mut().rotate(
+            Keypair::from_derived(
+                &DerivedKeypair {
+                    send_key: [0x33u8; 32],
+                    recv_key: [0x44u8; 32],
+                    is_initiator: true,
+                },
+                Instant::now(),
+                1,
+                2,
+            ),
+            true,
+        );
+
+        // 64500 + 32 + 971 = 65503 == S1 + 148 (with mtu=971 so RFC pad=0).
+        let container = vec![vec![0x45u8; 971]];
+        let plan = plan_seal(&params, peer, &container);
+        let mut spare = Vec::new();
+        let mut datagrams = Vec::new();
+        seal_packets(&params, &plan, &container, 971, &mut spare, &mut datagrams);
+        assert_eq!(datagrams.len(), 1);
+        let wire_len = datagrams[0].len();
+        assert!(wire_len <= 65507, "exceeded IPv4 UDP max: {wire_len}");
+        assert_ne!(
+            wire_len,
+            params.s1 as usize + MESSAGE_INITIATION_SIZE,
+            "clamping must not leave datagram on exact S1+148 size"
+        );
     }
 
     #[test]

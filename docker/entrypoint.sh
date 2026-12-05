@@ -75,11 +75,44 @@ outer_headers() {
     esac
 }
 
+# Extra zero content padding (16..48 B) added by handshake_sized_padding when
+# random_trailers is off and a transport wire size matches S1+148, S2+92, or S3+64.
+handshake_collision_extra() {
+    sz=$1 h1=$2 h2=$3 h3=$4
+    extra=0
+    while [ $((sz + extra)) -eq "$h1" ] || [ $((sz + extra)) -eq "$h2" ] || [ $((sz + extra)) -eq "$h3" ]; do
+        extra=$((extra + 16))
+    done
+    echo "$extra"
+}
+
 # The tunnel MTU for an underlay MTU `$1`, outer headers `$2`, an S4 prefix
 # `$3` and a largest content padding `$4`, for a tunnel that carries IPv6
-# (`$5` = 1) or not.
+# (`$5` = 1) or not. Optional `$6`..`$9` carry s1, s2, s3, and random_trailers
+# so handshake collision-avoidance padding near `underlay - outer` is reflected
+# in the advertised fit.
 derive_mtu() {
-    fit=$(($1 - $2 - 16 - 16 - $3 - $4))
+    max_udp=$(($1 - $2))
+    fit_wire=$max_udp
+    if [ "${9:-false}" != true ]; then
+        h1=$((${6:-0} + 148))
+        h2=$((${7:-0} + 92))
+        h3=$((${8:-0} + 64))
+        changed=1
+        while [ "$changed" = 1 ]; do
+            changed=0
+            for h in "$h1" "$h2" "$h3"; do
+                if [ "$h" -le "$fit_wire" ]; then
+                    extra=$(handshake_collision_extra "$h" "$h1" "$h2" "$h3")
+                    if [ $((h + extra)) -gt "$max_udp" ]; then
+                        fit_wire=$((h - 1))
+                        changed=1
+                    fi
+                fi
+            done
+        done
+    fi
+    fit=$((fit_wire - 16 - 16 - $3 - $4))
     if [ "$fit" -ge 1280 ]; then
         echo "1280 fits $fit"
     elif [ "$5" = 1 ]; then
@@ -160,7 +193,7 @@ select_mtu() {
     case "$2" in
         mtu=*) profile=$(parse_mtu "${2#mtu=}") || { echo "- bad-profile"; return 0; } ;;
     esac
-    formula=$(derive_mtu "$3" "$4" "$5" "$6" "$7")
+    formula=$(derive_mtu "$3" "$4" "$5" "$6" "$7" "${8:-0}" "${9:-0}" "${10:-0}" "${11:-false}")
     if [ -n "$1" ]; then
         chosen=$(parse_mtu "$1") || { echo "- bad-environment"; return 0; }
         echo "$chosen environment ${formula##* }"
@@ -436,8 +469,16 @@ underlay6_if=$(ip -6 route show default 2>/dev/null | awk '{for (i = 1; i < NF; 
 [ -n "$underlay6_if" ] || underlay6_if="$underlay_if"
 underlay=$(cat "/sys/class/net/${underlay_if:-none}/mtu" 2>/dev/null)
 case "$underlay" in ''|*[!0-9]*) underlay=1500 ;; esac
+s1=$(uapi_active_lines "$CONF" | sed -n 's/^s1=//p' | head -n1)
+case "$s1" in ''|*[!0-9]*) s1=0 ;; esac
+s2=$(uapi_active_lines "$CONF" | sed -n 's/^s2=//p' | head -n1)
+case "$s2" in ''|*[!0-9]*) s2=0 ;; esac
+s3=$(uapi_active_lines "$CONF" | sed -n 's/^s3=//p' | head -n1)
+case "$s3" in ''|*[!0-9]*) s3=0 ;; esac
 s4=$(uapi_active_lines "$CONF" | sed -n 's/^s4=//p' | head -n1)
 case "$s4" in ''|*[!0-9]*) s4=0 ;; esac
+rand_trailers=$(uapi_active_lines "$CONF" | sed -n 's/^random_trailers=//p' | head -n1)
+case "$rand_trailers" in true) ;; *) rand_trailers=false ;; esac
 pad=$(uapi_active_lines "$CONF" | sed -n 's/^content_padding_addition=//p' | head -n1)
 pad=${pad##*-}
 case "$pad" in ''|*[!0-9]*) pad=0 ;; esac
@@ -451,7 +492,7 @@ if [ -n "$late_line" ]; then
     exit 1
 fi
 read -r WG_MTU verdict fit <<EOF
-$(select_mtu "$env_mtu" "$profile_line" "$underlay" "$outer" "$s4" "$pad" "$tunnel_v6")
+$(select_mtu "$env_mtu" "$profile_line" "$underlay" "$outer" "$s4" "$pad" "$tunnel_v6" "$s1" "$s2" "$s3" "$rand_trailers")
 EOF
 case "$verdict" in
     bad-environment)

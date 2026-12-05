@@ -112,6 +112,11 @@ impl Default for AwgParams {
 /// header-protection key is configured.
 pub const HEADER_CIPHER_NONCE_SIZE: u32 = 12;
 
+/// Maximum UDP payload size over IPv4 (`65535 - 20 IPv4 - 8 UDP`).
+pub const MAX_UDP_PAYLOAD_V4: usize = 65507;
+/// Maximum UDP payload size over IPv6 (`65535 - 8 UDP`).
+pub const MAX_UDP_PAYLOAD_V6: usize = 65527;
+
 impl AwgParams {
     /// Validates the cross-field constraints enforced by
     /// `ipcSetDevice.mergeWithDevice` (`uapi.go:824-859`):
@@ -168,6 +173,36 @@ impl AwgParams {
         // The upper bound matters only while junk is drawn.
         if self.jc > 0 && self.jmax > MAX_JUNK_SIZE {
             return Err(format!("jmax must not exceed {MAX_JUNK_SIZE}"));
+        }
+
+        // Bound S1-S4 so every message kind fits inside the maximum IPv4 UDP
+        // payload (`MAX_UDP_PAYLOAD_V4` = 65507 bytes).
+        let s_limits = [
+            (
+                "s1",
+                self.s1,
+                MAX_UDP_PAYLOAD_V4 - crate::device::noise::MESSAGE_INITIATION_SIZE,
+            ),
+            (
+                "s2",
+                self.s2,
+                MAX_UDP_PAYLOAD_V4 - crate::device::noise::MESSAGE_RESPONSE_SIZE,
+            ),
+            (
+                "s3",
+                self.s3,
+                MAX_UDP_PAYLOAD_V4 - crate::device::noise::MESSAGE_COOKIE_REPLY_SIZE,
+            ),
+            (
+                "s4",
+                self.s4,
+                MAX_UDP_PAYLOAD_V4 - crate::device::noise::MESSAGE_TRANSPORT_SIZE,
+            ),
+        ];
+        for (name, value, limit) in s_limits {
+            if value as usize > limit {
+                return Err(format!("{name} ({value}) must not exceed {limit}"));
+            }
         }
 
         Ok(())

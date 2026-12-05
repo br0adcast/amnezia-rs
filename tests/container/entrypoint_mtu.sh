@@ -58,6 +58,12 @@ check "heavy, IPv4-only tunnel" "1112 ipv4-only 1112" "$(derive_mtu 1500 28 128 
 check "heavy, IPv6 in the tunnel" "1280 too-big 1112" "$(derive_mtu 1500 28 128 200 1)"
 # A small underlay under heavy padding: the IPv4 minimum, warned about.
 check "tiny underlay" "576 floor 492" "$(derive_mtu 900 48 128 200 0)"
+# Issue #8: When S1+148, S2+92, or S3+64 sits near underlay - outer and
+# random_trailers is off, handshake_sized_padding adds +16..+48 bytes; fit
+# must tighten so advertised fitting packets never fragment.
+check "boundary S1 collision tightens fit" "1280 fits 1439" "$(derive_mtu 1500 28 0 0 0 1324 0 0 false)"
+check "stacked S1+S2 boundary collision tightens fit" "1280 fits 1423" "$(derive_mtu 1500 28 0 0 0 1308 1380 0 false)"
+check "normal small S1/S2/S3 does not reduce fit" "1280 fits 1440" "$(derive_mtu 1500 28 0 0 0 15 25 18 false)"
 
 # --- precedence: WG_MTU, then the profile's mtu= line, then the formula ---
 
