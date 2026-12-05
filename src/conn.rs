@@ -818,6 +818,7 @@ impl UdpBind {
         ep: &mut Endpoint,
     ) -> io::Result<usize> {
         self.send_grouped_inner(buffers, group_starts, ep, true)
+            .result
     }
 
     /// Non-blocking counterpart of [`UdpBind::send_grouped`] for control-plane
@@ -831,6 +832,21 @@ impl UdpBind {
         ep: &mut Endpoint,
     ) -> io::Result<usize> {
         self.send_grouped_inner(buffers, group_starts, ep, false)
+            .result
+    }
+
+    /// Crate-internal variant of [`UdpBind::send_grouped`] /
+    /// [`UdpBind::send_grouped_nonblocking`] that also reports whether any send
+    /// step hit `EMSGSIZE` (including on a partial batch where earlier
+    /// datagrams left and `result` is `Ok(sent)`).
+    pub(crate) fn send_grouped_with_status(
+        &self,
+        buffers: &[Vec<u8>],
+        group_starts: &[usize],
+        ep: &mut Endpoint,
+        wait_on_wouldblock: bool,
+    ) -> SendGroupedOutcome {
+        self.send_grouped_inner(buffers, group_starts, ep, wait_on_wouldblock)
     }
 
     fn send_grouped_inner(
@@ -839,13 +855,16 @@ impl UdpBind {
         group_starts: &[usize],
         ep: &mut Endpoint,
         wait_on_wouldblock: bool,
-    ) -> io::Result<usize> {
+    ) -> SendGroupedOutcome {
         debug_assert!(
             group_starts.windows(2).all(|pair| pair[0] <= pair[1]),
             "group starts must ascend"
         );
         if buffers.is_empty() {
-            return Ok(0);
+            return SendGroupedOutcome {
+                result: Ok(0),
+                emsgsize: false,
+            };
         }
         let addr = ep.to_socket_addr();
         let (fd, offload, max_payload) = match addr {
@@ -853,10 +872,13 @@ impl UdpBind {
             SocketAddr::V6(_) => (self.fd6, &self.tx_offload6, MAX_IPV6_PAYLOAD),
         };
         if fd < 0 {
-            return Err(family_unavailable(ep.family()));
+            return SendGroupedOutcome {
+                result: Err(family_unavailable(ep.family())),
+                emsgsize: false,
+            };
         }
         let (ss, len) = sockaddr_from(&addr);
-        let (result, dropped) = send_with_fallbacks(
+        let outcome = send_with_fallbacks(
             offload,
             ep.src(),
             |index| buffers.get(index).is_some_and(|b| b.len() > max_payload),
@@ -887,10 +909,13 @@ impl UdpBind {
                 )
             },
         );
-        if dropped {
+        if outcome.dropped_source {
             ep.clear_src();
         }
-        result
+        SendGroupedOutcome {
+            result: outcome.result,
+            emsgsize: outcome.emsgsize,
+        }
     }
 
     /// Test seam: returns a `UdpBind` holding a non-socket eventfd so
@@ -955,15 +980,31 @@ fn enable_offload(fd: RawFd, gro: bool) -> (bool, bool) {
     (tx, rx)
 }
 
+/// Outcome of a grouped UDP send, including whether any send step encountered
+/// `EMSGSIZE` (even when earlier datagrams in the batch were accepted and
+/// `result` is `Ok(sent)`).
+pub(crate) struct SendGroupedOutcome {
+    pub(crate) result: io::Result<usize>,
+    pub(crate) emsgsize: bool,
+}
+
 /// What one send step did: how many datagrams the kernel took, and the error
 /// that stopped it, if one did.
 type Sent = (usize, Option<io::Error>);
 
+/// Internal outcome of [`send_with_fallbacks`].
+struct FallbackOutcome {
+    result: io::Result<usize>,
+    dropped_source: bool,
+    emsgsize: bool,
+}
+
 /// How [`UdpBind::send_grouped`] sends a batch, apart from the socket:
 /// `segmented(source)` sends the whole batch in offloaded runs and
 /// `plain(from, source)` the datagrams from `from` on, one per message, each
-/// with `source` when given. Returns what `send_grouped` reports and whether
-/// the kernel refused the source, which is then to be dropped.
+/// with `source` when given. Returns what `send_grouped` reports, whether
+/// the kernel refused the source (which is then to be dropped), and whether
+/// any send step encountered `EMSGSIZE` (even on a partial batch).
 ///
 /// A step that stopped before anything of the batch left, with an errno a
 /// refused source gets, goes again without the source. Only if the kernel
@@ -983,15 +1024,16 @@ fn send_with_fallbacks(
     exceeds_max_payload: impl Fn(usize) -> bool,
     mut segmented: impl FnMut(Option<&Source>) -> Sent,
     mut plain: impl FnMut(usize, Option<&Source>) -> Sent,
-) -> (io::Result<usize>, bool) {
-    let mut dropped = false;
+) -> FallbackOutcome {
+    let mut dropped_source = false;
+    let mut emsgsize = false;
     let mut sent = 0usize;
     if offload.load(Ordering::Relaxed) {
         let mut result = segmented(source.as_ref());
         if refused(&result, source.as_ref()) {
             let bare = segmented(None);
             match (took_any(&bare), &bare) {
-                (true, _) => (source, dropped, result) = (None, true, bare),
+                (true, _) => (source, dropped_source, result) = (None, true, bare),
                 // Neither attempt took anything: the source is not to blame
                 // (the retry, without it, took nothing either), so it stays.
                 // But if the retry's errno alone disables offload, take that
@@ -1002,7 +1044,13 @@ fn send_with_fallbacks(
             }
         }
         match result {
-            (done, None) => return (Ok(done), dropped),
+            (done, None) => {
+                return FallbackOutcome {
+                    result: Ok(done),
+                    dropped_source,
+                    emsgsize,
+                };
+            }
             (done, Some(err)) if disables_offload(&err) && !exceeds_max_payload(done) => {
                 // The device cannot segment (EIO) or a segment exceeds the
                 // path MTU (EINVAL, EMSGSIZE): from now on this socket sends
@@ -1010,29 +1058,51 @@ fn send_with_fallbacks(
                 // batch. A datagram exceeding the family's absolute UDP
                 // payload limit (e.g. 65508-65527 B after V6->V4 roaming)
                 // cannot leave plain either and must not disable offload.
+                if err.raw_os_error() == Some(libc::EMSGSIZE) {
+                    emsgsize = true;
+                }
                 offload.store(false, Ordering::Relaxed);
                 sent = done;
             }
-            (done, Some(err)) => return (if done > 0 { Ok(done) } else { Err(err) }, dropped),
+            (done, Some(err)) => {
+                if err.raw_os_error() == Some(libc::EMSGSIZE) {
+                    emsgsize = true;
+                }
+                return FallbackOutcome {
+                    result: if done > 0 { Ok(done) } else { Err(err) },
+                    dropped_source,
+                    emsgsize,
+                };
+            }
         }
     }
     let mut result = plain(sent, source.as_ref());
     if sent == 0 && refused(&result, source.as_ref()) {
         let bare = plain(0, None);
         if took_any(&bare) {
-            (dropped, result) = (true, bare);
+            (dropped_source, result) = (true, bare);
         }
     }
     match result {
-        (done, None) => (Ok(sent + done), dropped),
-        (done, Some(err)) => (
-            if sent + done > 0 {
-                Ok(sent + done)
-            } else {
-                Err(err)
-            },
-            dropped,
-        ),
+        (done, None) => FallbackOutcome {
+            result: Ok(sent + done),
+            dropped_source,
+            emsgsize,
+        },
+        (done, Some(err)) => {
+            if err.raw_os_error() == Some(libc::EMSGSIZE) {
+                emsgsize = true;
+            }
+            FallbackOutcome {
+                result: if sent + done > 0 {
+                    Ok(sent + done)
+                } else {
+                    Err(err)
+                },
+                dropped_source,
+                emsgsize,
+            }
+        }
     }
 }
 
@@ -2956,7 +3026,7 @@ mod tests {
             (done, errno.map(io::Error::from_raw_os_error))
         };
         let (mut segmented, mut plain) = (segmented.iter(), plain.iter());
-        let (result, dropped) = send_with_fallbacks(
+        let outcome = send_with_fallbacks(
             &offload,
             Some(Source::new("10.0.0.2".parse().unwrap(), 3)),
             |_| false,
@@ -2970,8 +3040,8 @@ mod tests {
             },
         );
         (
-            result,
-            dropped,
+            outcome.result,
+            outcome.dropped_source,
             offload.load(Ordering::Relaxed),
             calls.into_inner(),
         )
@@ -3190,16 +3260,44 @@ mod tests {
     #[test]
     fn oversize_v4_datagram_from_v6_roaming_does_not_disable_tx_offload4() {
         let offload = AtomicBool::new(true);
-        let (result, dropped) = send_with_fallbacks(
+        let outcome = send_with_fallbacks(
             &offload,
             None,
             |index| index == 0,
             |_| (0, Some(io::Error::from_raw_os_error(libc::EMSGSIZE))),
             |_, _| panic!("plain fallback must not run for datagram > MAX_IPV4_PAYLOAD"),
         );
-        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EMSGSIZE));
-        assert!(!dropped);
+        assert_eq!(
+            outcome.result.unwrap_err().raw_os_error(),
+            Some(libc::EMSGSIZE)
+        );
+        assert!(!outcome.dropped_source);
+        assert!(outcome.emsgsize);
         assert!(offload.load(Ordering::Relaxed), "offload must stay enabled");
+
+        // Partial batch `[small, oversized]` where packet 0 succeeds and packet 1
+        // hits EMSGSIZE must still surface `emsgsize == true` alongside `Ok(1)`.
+        let partial_seg = send_with_fallbacks(
+            &offload,
+            None,
+            |index| index == 1,
+            |_| (1, Some(io::Error::from_raw_os_error(libc::EMSGSIZE))),
+            |_, _| panic!("plain fallback must not run for oversized index 1"),
+        );
+        assert_eq!(partial_seg.result.unwrap(), 1);
+        assert!(partial_seg.emsgsize);
+        assert!(offload.load(Ordering::Relaxed));
+
+        let plain_only = AtomicBool::new(false);
+        let partial_plain = send_with_fallbacks(
+            &plain_only,
+            None,
+            |_| false,
+            |_| unreachable!(),
+            |_, _| (1, Some(io::Error::from_raw_os_error(libc::EMSGSIZE))),
+        );
+        assert_eq!(partial_plain.result.unwrap(), 1);
+        assert!(partial_plain.emsgsize);
 
         // Real IPv4 socket with a 65510 B packet (valid for IPv6 <= 65527,
         // oversized for IPv4 > 65507) must return EMSGSIZE without turning off
@@ -3216,6 +3314,14 @@ mod tests {
             offload4_before,
             "tx_offload4 must stay intact after V6->V4 oversized packet"
         );
+
+        // Real IPv4 partial batch `[small, oversized]` sends packet 0 and still
+        // surfaces `emsgsize == true` through `send_grouped_with_status`.
+        let partial = vec![vec![0x11; 64], vec![0xab; MAX_IPV4_PAYLOAD + 3]];
+        let status = a.send_grouped_with_status(&partial, &[], &mut to_b, false);
+        assert_eq!(status.result.unwrap(), 1);
+        assert!(status.emsgsize);
+        assert_eq!(a.tx_offload(IpFamily::V4), offload4_before);
     }
 
     #[test]

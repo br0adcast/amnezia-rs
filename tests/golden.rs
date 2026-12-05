@@ -619,42 +619,152 @@ fn non_default_awg_full_roundtrip_with_hp_trailers_and_multitag_i1() {
     let mut buf = [0u8; 2048];
     while let Ok(n) = spy.recv(&mut buf) {
         captured.push(buf[..n].to_vec());
+        if captured.len() == 4 {
+            spy.set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+        }
     }
+    spy.set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
     // Expect 1 (I1) + 2 (Jc) + 1 (Initiation) = 4 datagrams.
     assert_eq!(captured.len(), 4, "expected I1 + 2 junk + initiation");
     assert_eq!(&captured[0][..4], &[0xde, 0xad, 0xbe, 0xef]);
     assert!(captured[3].len() >= 16 + 148);
-
-    // Also verify a protected, trailed cookie reply (S3=32, H3=3000..=3999)
-    // round-trips from B to A without amplifying beyond the initiation length.
-    let mut unmasked_init = captured[3][16..16 + 148].to_vec();
+    // First initiation must carry an all-zero MAC2 before the cookie challenge.
+    let mut unmasked_init1 = captured[3][16..16 + 148].to_vec();
     HeaderProtectionCipher::from_pad(&params.header_protection_key, &captured[3][..16])
         .unwrap()
-        .apply(&mut unmasked_init);
+        .apply(&mut unmasked_init1);
+    assert_eq!(
+        MessageInitiation::from_bytes(&unmasked_init1).unwrap().mac2,
+        [0u8; 16],
+        "first initiation must not carry MAC2"
+    );
+
+    // Put dev_b genuinely under load via a burst of QUEUE_HANDSHAKE_SIZE / 8
+    // AWG-protected initiations (127 invalid-MAC1 + 1 valid-MAC1 so we only
+    // spend 1 cookie_ratelimiter token and 0 valid-MAC2 ratelimiter tokens).
+    let load_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut invalid_mac1_init = vec![0xAAu8; 16 + 148];
+    invalid_mac1_init[16..20].copy_from_slice(&1500u32.to_le_bytes());
+    HeaderProtectionCipher::from_pad(&params.header_protection_key, &invalid_mac1_init[..16])
+        .unwrap()
+        .apply(&mut invalid_mac1_init[16..16 + 148]);
+    let mut valid_mac1_init = vec![0xBBu8; 16 + 148];
+    valid_mac1_init[16..20].copy_from_slice(&1500u32.to_le_bytes());
+    let mac1 = recompute_mac1(&b_pub, &valid_mac1_init[16..16 + 148]);
+    valid_mac1_init[16 + 148 - 32..16 + 148 - 16].copy_from_slice(&mac1);
+    HeaderProtectionCipher::from_pad(&params.header_protection_key, &valid_mac1_init[..16])
+        .unwrap()
+        .apply(&mut valid_mac1_init[16..16 + 148]);
+    for _ in 0..(amnezia_rs::device::device::QUEUE_HANDSHAKE_SIZE / 8 - 1) {
+        load_sock
+            .send_to(&invalid_mac1_init, ("127.0.0.1", port_b))
+            .unwrap();
+    }
+    load_sock
+        .send_to(&valid_mac1_init, ("127.0.0.1", port_b))
+        .unwrap();
+    dev_b.recv_from_bind(IpFamily::V4);
+    assert!(
+        dev_b.is_under_load_at(Instant::now()),
+        "dev_b must be under load after QUEUE_HANDSHAKE_SIZE/8 handshake drain"
+    );
+
+    // Exercise the under-load cookie challenge through `handle_udp_packet`:
+    // 1. Feed captured[3] (no MAC2) from spy_ep so we can inspect the bounded
+    //    AWG-protected cookie reply on the wire.
     let spy_ep = Endpoint::parse(&format!("127.0.0.1:{spy_port}")).unwrap();
-    dev_b.send_handshake_cookie(&unmasked_init, &spy_ep, Instant::now());
+    dev_b.handle_udp_packet(&captured[3], spy_ep, Instant::now());
+    assert!(
+        dev_b
+            .lookup_peer(&a_pub)
+            .unwrap()
+            .keypairs()
+            .incoming()
+            .is_none(),
+        "under-load dev_b must reject initiation without MAC2"
+    );
     let n = spy
         .recv(&mut buf)
-        .expect("B must send an AWG-protected cookie reply");
+        .expect("under-load B must automatically send an AWG-protected cookie reply");
     let cookie_wire = buf[..n].to_vec();
     assert!(
-        cookie_wire.len() >= 32 + 64 && cookie_wire.len() <= unmasked_init.len(),
+        cookie_wire.len() >= 32 + 64 && cookie_wire.len() <= captured[3].len(),
         "cookie reply len {} out of bounds [96..={}]",
         cookie_wire.len(),
-        unmasked_init.len()
+        captured[3].len()
     );
-    // Feed the protected, trailed cookie reply into A to verify S3/H3/HP unmasking
-    // and XChaCha20-Poly1305 decryption end-to-end.
-    let from_b = Endpoint::parse(&format!("127.0.0.1:{port_b}")).unwrap();
-    dev_a.handle_udp_packet(&cookie_wire, from_b, Instant::now());
 
-    // Point A back at B and feed the captured initiation + complete the handshake!
+    // 2. Feed captured[3] from A's real endpoint `from_a` so B issues a cookie
+    //    bound to `from_a` directly to A's bind, and A consumes it via
+    //    `recv_from_bind`.
+    let from_a = Endpoint::parse(&format!("127.0.0.1:{port_a}")).unwrap();
+    dev_b.handle_udp_packet(&captured[3], from_a.clone(), Instant::now());
+    assert!(
+        dev_b
+            .lookup_peer(&a_pub)
+            .unwrap()
+            .keypairs()
+            .incoming()
+            .is_none(),
+        "under-load dev_b must still reject MAC2-less initiation from A"
+    );
+    std::thread::sleep(Duration::from_millis(2));
+    dev_a.recv_from_bind(IpFamily::V4);
+
+    // 3. Rewind A's rekey-min-timeout stamp and retry initiation to spy so we
+    //    verify the retry carries a non-zero MAC2 derived from the cookie reply.
+    if let Some(past) = Instant::now().checked_sub(Duration::from_secs(10)) {
+        dev_a
+            .lookup_peer(&b_pub)
+            .unwrap()
+            .set_last_sent_handshake(past);
+    }
+    dev_a.send_handshake_initiation(&b_pub, true);
+    let mut retry_captured = Vec::new();
+    while let Ok(n) = spy.recv(&mut buf) {
+        retry_captured.push(buf[..n].to_vec());
+        if retry_captured.len() == 4 {
+            spy.set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        retry_captured.len(),
+        4,
+        "expected I1 + 2 junk + retry initiation"
+    );
+    let mut unmasked_init2 = retry_captured[3][16..16 + 148].to_vec();
+    HeaderProtectionCipher::from_pad(&params.header_protection_key, &retry_captured[3][..16])
+        .unwrap()
+        .apply(&mut unmasked_init2);
+    assert_ne!(
+        MessageInitiation::from_bytes(&unmasked_init2).unwrap().mac2,
+        [0u8; 16],
+        "retry initiation must carry non-zero MAC2 after consuming cookie reply"
+    );
+
+    // 4. Point A back at B and feed the MAC2-authenticated retry while B is
+    //    STILL under load: B must accept it and send a protected Response!
     dev_a
         .lookup_peer(&b_pub)
         .unwrap()
         .set_endpoint(Endpoint::parse(&format!("127.0.0.1:{port_b}")).unwrap());
-    let from_a = Endpoint::parse(&format!("127.0.0.1:{port_a}")).unwrap();
-    dev_b.handle_udp_packet(&captured[3], from_a, Instant::now());
+    assert!(
+        dev_b.is_under_load_at(Instant::now()),
+        "dev_b should still be under load when accepting MAC2 retry"
+    );
+    dev_b.handle_udp_packet(&retry_captured[3], from_a, Instant::now());
+    assert!(
+        dev_b
+            .lookup_peer(&a_pub)
+            .unwrap()
+            .keypairs()
+            .incoming()
+            .is_some(),
+        "under-load dev_b must accept retry initiation with valid MAC2"
+    );
 
     // B sent a protected, trailed Response to A; receive it on A, then receive
     // A's confirmation keepalive on B.

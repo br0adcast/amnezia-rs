@@ -296,7 +296,7 @@ fn emit_and_validate(
 /// The tunnel addresses: `client_ip` (the app's name for a `.conf` file's
 /// `Address`), split on commas, spaces and tabs.
 fn tunnel_addresses(client: &json::Json, server: &json::Json) -> Result<Vec<String>, ConvertError> {
-    let Some(value) = optional_string(client, server, &["client_ip"]) else {
+    let Some(value) = optional_string(client, server, &["client_ip"])? else {
         return Ok(Vec::new());
     };
     value
@@ -379,7 +379,7 @@ pub fn convert_amnezia_json(json_text: &str) -> Result<String, ConvertError> {
 /// and AmneziaVPN on Android reads back, using 1280 without one (`Wireguard.kt`
 /// `optStringOrNull("mtu")`). An empty value is no value, as there.
 fn export_mtu(client: &json::Json, server: &json::Json) -> Result<Option<u32>, ConvertError> {
-    let Some(value) = optional_string(client, server, &["mtu"]) else {
+    let Some(value) = optional_string(client, server, &["mtu"])? else {
         return Ok(None);
     };
     parse_mtu(value.trim_matches([' ', '\t']))
@@ -455,7 +455,7 @@ fn build_uapi(client: &json::Json, server: &json::Json) -> Result<String, Conver
         &key_to_hex(&private_key, "the private key")?,
     )?;
     for (amnezia_key, uapi_key) in AMNEZIA_AWG_KEYS {
-        if let Some(value) = awg_value(client, server, amnezia_key) {
+        if let Some(value) = awg_value(client, server, amnezia_key)? {
             let value = format_awg_value(amnezia_key, &value)?;
             push_line(&mut out, uapi_key, &value)?;
         }
@@ -466,7 +466,7 @@ fn build_uapi(client: &json::Json, server: &json::Json) -> Result<String, Conver
         "public_key",
         &key_to_hex(&server_public_key, "the server's public key")?,
     )?;
-    if let Some(psk) = optional_string(client, server, &["psk_key", "preshared_key"]) {
+    if let Some(psk) = optional_string(client, server, &["psk_key", "preshared_key"])? {
         push_line(
             &mut out,
             "preshared_key",
@@ -478,7 +478,7 @@ fn build_uapi(client: &json::Json, server: &json::Json) -> Result<String, Conver
         client,
         server,
         &["persistent_keep_alive", "persistent_keepalive_interval"],
-    ) {
+    )? {
         push_line(&mut out, "persistent_keepalive_interval", &keepalive)?;
     }
     for prefix in allowed_ips(client, server)? {
@@ -630,52 +630,85 @@ fn format_awg_value(amnezia_key: &str, raw: &str) -> Result<String, ConvertError
     }
 }
 
-/// Whether a JSON value should be treated as unset (`null` or whitespace-only
-/// string) so `client` falls back to `server`.
+/// Whether a JSON value should be treated as unset (`null` or
+/// horizontal-whitespace-only string) so `client` falls back to `server`.
+/// Line breaks and other control characters are NOT treated as unset so they
+/// fail closed instead of silently falling back.
 fn is_unset(value: &json::Json) -> bool {
     match value {
         json::Json::Null => true,
-        json::Json::String(text) => text.trim().is_empty(),
+        json::Json::String(text) => text.trim_matches([' ', '\t']).is_empty(),
         _ => false,
     }
 }
 
-/// First set JSON value among `client` then `server`, falling back to `server`
-/// whenever `client`'s value is absent, `null`, or whitespace-only.
-fn lookup<'a>(client: &'a json::Json, server: &'a json::Json, key: &str) -> Option<&'a json::Json> {
-    client
-        .get(key)
-        .filter(|value| !is_unset(value))
-        .or_else(|| server.get(key).filter(|value| !is_unset(value)))
+/// Extracts a scalar string for `key` from a single JSON object.
+///
+/// Returns `Ok(None)` when absent or unset (`null` / horizontal whitespace),
+/// `Ok(Some(_))` for a scalar (`String`/`Number`/`Bool`), and
+/// `Err(ConvertError::Invalid(_))` for a non-scalar (`Array`/`Object`).
+fn scalar_on(obj: &json::Json, key: &str) -> Result<Option<String>, ConvertError> {
+    let Some(value) = obj.get(key).filter(|value| !is_unset(value)) else {
+        return Ok(None);
+    };
+    value
+        .scalar_string()
+        .map(Some)
+        .ok_or_else(|| ConvertError::Invalid(format!("field {key:?} must be a scalar value")))
 }
 
-/// A non-empty scalar for `key`, or `None`.
-fn scalar(client: &json::Json, server: &json::Json, key: &str) -> Option<String> {
-    lookup(client, server, key)?.scalar_string()
+/// A non-empty scalar for `key`, preferring `client` over `server`, or `None`.
+fn scalar(
+    client: &json::Json,
+    server: &json::Json,
+    key: &str,
+) -> Result<Option<String>, ConvertError> {
+    if let Some(value) = scalar_on(client, key)? {
+        return Ok(Some(value));
+    }
+    scalar_on(server, key)
 }
 
-/// A non-empty scalar among `aliases`, or a [`ConvertError::MissingField`].
+/// First set scalar among `aliases` on a single JSON object.
+fn optional_string_on(obj: &json::Json, aliases: &[&str]) -> Result<Option<String>, ConvertError> {
+    for alias in aliases {
+        if let Some(value) = scalar_on(obj, alias)? {
+            return Ok(Some(value));
+        }
+    }
+    Ok(None)
+}
+
+/// A non-empty scalar among `aliases`, checking all `aliases` on `client`
+/// before falling back to `server`, or a [`ConvertError::MissingField`].
 fn required_string(
     client: &json::Json,
     server: &json::Json,
     aliases: &[&str],
     field: &'static str,
 ) -> Result<String, ConvertError> {
-    aliases
-        .iter()
-        .find_map(|alias| scalar(client, server, alias))
-        .ok_or(ConvertError::MissingField(field))
+    optional_string(client, server, aliases)?.ok_or(ConvertError::MissingField(field))
 }
 
-/// A non-empty scalar among `aliases`, or `None`.
-fn optional_string(client: &json::Json, server: &json::Json, aliases: &[&str]) -> Option<String> {
-    aliases
-        .iter()
-        .find_map(|alias| scalar(client, server, alias))
+/// A non-empty scalar among `aliases`, checking all `aliases` on `client`
+/// before falling back to `server`, or `None`.
+fn optional_string(
+    client: &json::Json,
+    server: &json::Json,
+    aliases: &[&str],
+) -> Result<Option<String>, ConvertError> {
+    if let Some(value) = optional_string_on(client, aliases)? {
+        return Ok(Some(value));
+    }
+    optional_string_on(server, aliases)
 }
 
 /// An AWG field from JSON, mapping toggles to UAPI booleans.
-fn awg_value(client: &json::Json, server: &json::Json, key: &str) -> Option<String> {
+fn awg_value(
+    client: &json::Json,
+    server: &json::Json,
+    key: &str,
+) -> Result<Option<String>, ConvertError> {
     scalar(client, server, key)
 }
 
@@ -724,29 +757,37 @@ fn parse_port(text: &str) -> Result<u16, ConvertError> {
 
 /// Builds a numeric `ip:port` endpoint from `endpoint`, or `hostName` + `port`.
 ///
+/// Prefers `client`'s `endpoint` or `hostName` aliases before falling back to
+/// `server`'s `endpoint` or `hostName` aliases so a client override cannot be
+/// shadowed by a server `endpoint` or mixed with a server host.
+///
 /// The UAPI parser accepts numeric `SocketAddr` only (`ipc.rs`, T1.13 note 5:
 /// no DNS on the single-threaded loop). The Amnezia `hostName` may be a DNS
 /// name, so it is resolved here, at convert time, via `getaddrinfo`
 /// ([`ToSocketAddrs`]). The emitted UAPI text stays numeric and Go-compatible.
 fn endpoint_string(client: &json::Json, server: &json::Json) -> Result<String, ConvertError> {
-    let candidate = match optional_string(client, server, &["endpoint"]) {
-        Some(endpoint) => endpoint,
-        None => {
-            let host = required_string(
-                client,
-                server,
-                &["hostName", "host_name", "hostname"],
-                "hostName",
-            )?;
-            if host.contains(['\n', '\r', '\0']) {
-                return Err(ConvertError::Invalid(
-                    "endpoint host contains invalid control characters".to_string(),
-                ));
-            }
-            let port = required_string(client, server, &["port"], "port")?;
-            let port = parse_port(port.trim_matches([' ', '\t']))?;
-            join_host_port(host.trim_matches([' ', '\t']), port)
+    const HOST_ALIASES: &[&str] = &["hostName", "host_name", "hostname"];
+    let build_host_port = |host: String| -> Result<String, ConvertError> {
+        if host.contains(['\n', '\r', '\0']) {
+            return Err(ConvertError::Invalid(
+                "endpoint host contains invalid control characters".to_string(),
+            ));
         }
+        let port = required_string(client, server, &["port"], "port")?;
+        let port = parse_port(port.trim_matches([' ', '\t']))?;
+        Ok(join_host_port(host.trim_matches([' ', '\t']), port))
+    };
+
+    let candidate = if let Some(endpoint) = optional_string_on(client, &["endpoint"])? {
+        endpoint
+    } else if let Some(host) = optional_string_on(client, HOST_ALIASES)? {
+        build_host_port(host)?
+    } else if let Some(endpoint) = optional_string_on(server, &["endpoint"])? {
+        endpoint
+    } else {
+        let host = optional_string_on(server, HOST_ALIASES)?
+            .ok_or(ConvertError::MissingField("hostName"))?;
+        build_host_port(host)?
     };
     resolve_endpoint(&candidate)
 }
@@ -834,14 +875,11 @@ fn join_host_port(host: &str, port: u16) -> String {
     }
 }
 
-/// Allowed IPs as UAPI `allowed_ip` values (an array, or a list separated by
-/// commas, spaces or tabs), aligned with `.conf` trimming and bare-IP
-/// normalization and rejecting UAPI `-` removal syntax.
-fn allowed_ips(client: &json::Json, server: &json::Json) -> Result<Vec<String>, ConvertError> {
-    let Some(value) = lookup(client, server, "allowed_ips") else {
-        return Ok(Vec::new());
-    };
+/// Parses one JSON `allowed_ips` value (`null`, array of strings, or
+/// comma/space/tab-separated string) into normalized CIDR prefixes.
+fn parse_allowed_ips_value(value: &json::Json) -> Result<Vec<String>, ConvertError> {
     match value {
+        json::Json::Null => Ok(Vec::new()),
         json::Json::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
@@ -868,6 +906,26 @@ fn allowed_ips(client: &json::Json, server: &json::Json) -> Result<Vec<String>, 
             "allowed_ips must be an array of strings".to_string(),
         )),
     }
+}
+
+/// Allowed IPs as UAPI `allowed_ip` values (an array, or a list separated by
+/// commas, spaces or tabs), aligned with `.conf` trimming and bare-IP
+/// normalization and rejecting UAPI `-` removal syntax.
+///
+/// Parses `client.get("allowed_ips")` first (failing closed on invalid types,
+/// non-string elements, or control characters); if the parsed list is empty
+/// (e.g. `null`, `[]`, `["   "]`, `","`), falls back to `server`.
+fn allowed_ips(client: &json::Json, server: &json::Json) -> Result<Vec<String>, ConvertError> {
+    if let Some(value) = client.get("allowed_ips") {
+        let parsed = parse_allowed_ips_value(value)?;
+        if !parsed.is_empty() {
+            return Ok(parsed);
+        }
+    }
+    if let Some(value) = server.get("allowed_ips") {
+        return parse_allowed_ips_value(value);
+    }
+    Ok(Vec::new())
 }
 
 /// Appends `key=value` as one profile line.
@@ -2486,5 +2544,203 @@ allowed_ip=::/0\n"
             "leaked header_protection_key: {conv_dbg}"
         );
         assert!(conv_dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn json_empty_allowed_ips_variants_fall_back_to_server_and_invalid_fail_closed() {
+        let wrap = |client_allowed_ips: &str| {
+            let last_config = format!(
+                r#"{{"client_priv_key":"{PRIV}","server_pub_key":"{SERVER_PUB}","endpoint":"192.0.2.1:51820","allowed_ips":{client_allowed_ips}}}"#
+            );
+            let escaped = last_config.replace('\\', "\\\\").replace('"', "\\\"");
+            format!(
+                r#"{{"AmneziaWG":{{"allowed_ips":["10.0.0.0/8","::/0"],"last_config":"{escaped}"}}}}"#
+            )
+        };
+
+        // Empty array, whitespace-only elements, and comma-only string fall back to server.
+        for empty_client in ["[]", r#"["   ","\t"]"#, r#"",""#, r#"",,  ,""#] {
+            let conv = convert(&wrap(empty_client), true)
+                .unwrap_or_else(|err| panic!("client allowed_ips={empty_client}: {err}"));
+            assert!(
+                conv.config.contains("allowed_ip=10.0.0.0/8\n"),
+                "empty client {empty_client} did not fall back:\n{}",
+                conv.config
+            );
+            assert!(
+                conv.config.contains("allowed_ip=::/0\n"),
+                "empty client {empty_client} missing v6 route:\n{}",
+                conv.config
+            );
+        }
+
+        // Invalid types, non-string array entries, and control chars in client fail closed
+        // instead of silently falling back to server.
+        for bad_client in ["[123]", r#"["\n"]"#, r#""\n""#, r#""\r\n""#, "{}", "42"] {
+            let err = convert(&wrap(bad_client), true).unwrap_err();
+            assert!(
+                matches!(err, ConvertError::Invalid(_)),
+                "bad client allowed_ips={bad_client} should fail closed: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_non_scalar_values_on_scalar_fields_fail_closed() {
+        for extra in [
+            r#","Jc":[]"#,
+            r#","Jc":{}"#,
+            r#","mtu":[]"#,
+            r#","mtu":{"value":1280}"#,
+            r#","client_ip":[]"#,
+            r#","psk_key":{}"#,
+            r#","DisableCookies":[]"#,
+            r#","persistent_keep_alive":{}"#,
+        ] {
+            let err = convert(&client_json(extra), true).unwrap_err();
+            assert!(
+                matches!(err, ConvertError::Invalid(_)),
+                "non-scalar {extra} must fail closed, got: {err}"
+            );
+        }
+
+        // Even when server has a valid fallback, a non-scalar in client must fail closed.
+        let last_config = format!(
+            r#"{{"client_priv_key":"{PRIV}","server_pub_key":"{SERVER_PUB}","endpoint":"192.0.2.1:51820","Jc":[]}}"#
+        );
+        let escaped = last_config.replace('\\', "\\\\").replace('"', "\\\"");
+        let export = format!(r#"{{"AmneziaWG":{{"Jc":"5","last_config":"{escaped}"}}}}"#);
+        let err = convert(&export, true).unwrap_err();
+        assert!(matches!(err, ConvertError::Invalid(_)), "{err}");
+
+        // Required scalar keys with Array/Object also return Invalid (not MissingField).
+        let bad_priv = format!(
+            r#"{{"client_priv_key":[],"server_pub_key":"{SERVER_PUB}","endpoint":"192.0.2.1:51820"}}"#
+        );
+        assert!(matches!(
+            convert(&bad_priv, true).unwrap_err(),
+            ConvertError::Invalid(_)
+        ));
+        let bad_ep = format!(
+            r#"{{"client_priv_key":"{PRIV}","server_pub_key":"{SERVER_PUB}","endpoint":{{}}}}"#
+        );
+        assert!(matches!(
+            convert(&bad_ep, true).unwrap_err(),
+            ConvertError::Invalid(_)
+        ));
+    }
+
+    #[test]
+    fn json_client_secondary_aliases_beat_server_primary_aliases_and_endpoint_precedence() {
+        let client_priv_b64 = seq_b64(0x10);
+        let client_priv_hex = key_to_hex(&client_priv_b64, "private key").unwrap();
+        let client_pub_b64 = seq_b64(0x20);
+        let client_pub_hex = key_to_hex(&client_pub_b64, "public key").unwrap();
+        let client_psk_b64 = seq_b64(0x30);
+        let client_psk_hex = key_to_hex(&client_psk_b64, "preshared key").unwrap();
+
+        // Client uses secondary aliases (`private_key`, `server_public_key`,
+        // `preshared_key`, `persistent_keepalive_interval`, `host_name` + `port`),
+        // while server sets primary aliases (`client_priv_key`, `server_pub_key`,
+        // `psk_key`, `persistent_keep_alive`, `endpoint`, `hostName`).
+        // Every client value must win — and client's `host_name` + `port` must
+        // win over server's `endpoint` and `hostName`.
+        let last_config = format!(
+            r#"{{"private_key":"{client_priv_b64}","server_public_key":"{client_pub_b64}","preshared_key":"{client_psk_b64}","persistent_keepalive_interval":"30","host_name":"198.51.100.42","port":51900}}"#
+        );
+        let escaped = last_config.replace('\\', "\\\\").replace('"', "\\\"");
+        let export = format!(
+            r#"{{
+              "AmneziaWG": {{
+                "client_priv_key": "{PRIV}",
+                "server_pub_key": "{SERVER_PUB}",
+                "psk_key": "{PSK}",
+                "persistent_keep_alive": "15",
+                "endpoint": "192.0.2.1:51820",
+                "hostName": "192.0.2.1",
+                "port": 51820,
+                "last_config": "{escaped}"
+              }}
+            }}"#
+        );
+        let conv = convert(&export, true).unwrap();
+        for expected in [
+            format!("private_key={client_priv_hex}\n"),
+            format!("public_key={client_pub_hex}\n"),
+            format!("preshared_key={client_psk_hex}\n"),
+            "persistent_keepalive_interval=30\n".to_string(),
+            "endpoint=198.51.100.42:51900\n".to_string(),
+        ] {
+            assert!(
+                conv.config.contains(&expected),
+                "missing {expected:?} in:\n{}",
+                conv.config
+            );
+        }
+
+        // When client sets neither `endpoint` nor any `hostName` alias, fall back to
+        // server's `endpoint`.
+        let last_no_host =
+            format!(r#"{{"client_priv_key":"{PRIV}","server_pub_key":"{SERVER_PUB}"}}"#);
+        let escaped_no_host = last_no_host.replace('\\', "\\\\").replace('"', "\\\"");
+        let export_server_ep = format!(
+            r#"{{"AmneziaWG":{{"endpoint":"192.0.2.55:51820","last_config":"{escaped_no_host}"}}}}"#
+        );
+        let conv_ep = convert(&export_server_ep, true).unwrap();
+        assert!(
+            conv_ep.config.contains("endpoint=192.0.2.55:51820\n"),
+            "{}",
+            conv_ep.config
+        );
+    }
+
+    #[test]
+    fn json_control_chars_in_client_fields_fail_closed_instead_of_falling_back() {
+        for (field, value, server_has_endpoint) in [
+            ("Jc", r#"\n"#, true),
+            ("Jc", r#"\r\n"#, true),
+            ("mtu", r#"\n"#, true),
+            ("mtu", r#"\r\n"#, true),
+            ("client_ip", r#"\n"#, true),
+            ("DisableCookies", r#"\n"#, true),
+            ("hostName", r#"\n"#, true),
+            ("port", r#"\r\n"#, false),
+            ("endpoint", r#"\n"#, true),
+        ] {
+            let last_config = if matches!(field, "hostName" | "port" | "endpoint") {
+                format!(
+                    r#"{{"client_priv_key":"{PRIV}","server_pub_key":"{SERVER_PUB}","{field}":"{value}"}}"#
+                )
+            } else {
+                format!(
+                    r#"{{"client_priv_key":"{PRIV}","server_pub_key":"{SERVER_PUB}","endpoint":"192.0.2.1:51820","{field}":"{value}"}}"#
+                )
+            };
+            let escaped = last_config.replace('\\', "\\\\").replace('"', "\\\"");
+            let server_ep = if server_has_endpoint {
+                r#""endpoint": "192.0.2.1:51820","#
+            } else {
+                ""
+            };
+            let export = format!(
+                r#"{{
+                  "AmneziaWG": {{
+                    "Jc": "4",
+                    "mtu": "1280",
+                    "client_ip": "10.8.0.2/32",
+                    "DisableCookies": "on",
+                    "hostName": "192.0.2.1",
+                    "port": 51820,
+                    {server_ep}
+                    "last_config": "{escaped}"
+                  }}
+                }}"#
+            );
+            let err = convert(&export, true).unwrap_err();
+            assert!(
+                matches!(err, ConvertError::Invalid(_)),
+                "client {field}={value:?} must fail closed instead of falling back to server: {err}"
+            );
+        }
     }
 }

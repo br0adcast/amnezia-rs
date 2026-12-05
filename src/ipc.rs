@@ -1352,6 +1352,18 @@ impl UapiListener {
                 format!("from_fd: negative file descriptor {fd}"),
             ));
         }
+        // Verify that `fd` is actually a socket (not a pipe or regular file)
+        // so an invalid `WG_UAPI_FD` fails cleanly at startup instead of
+        // spinning `accept4` with `ENOTSOCK` in the epoll loop.
+        // SAFETY: `libc::stat` is plain C data initialized by `fstat`.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `fd` is non-negative and `st` is a valid output buffer.
+        if unsafe { libc::fstat(fd, &mut st) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFSOCK {
+            return Err(io::Error::from_raw_os_error(libc::ENOTSOCK));
+        }
         set_cloexec(fd)?;
         set_nonblocking(fd)?;
         let file = socket_identity(&path).ok();
@@ -4883,5 +4895,47 @@ mod tests {
         assert!(conn.in_buf.is_empty());
         assert!(conn.out_buf.is_empty());
         assert!(conn.is_closed());
+    }
+
+    #[test]
+    fn uapi_listener_from_fd_rejects_non_socket_fds_with_enotsock() {
+        let dir = temp_dir("from-fd-enotsock");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bad.sock");
+
+        // 1. Pipe fd must be rejected with ENOTSOCK.
+        let mut fds = [-1 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-int buffer for `pipe2`.
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let pipe_err = UapiListener::from_fd(fds[0], path.clone())
+            .err()
+            .expect("pipe fd must be rejected");
+        assert_eq!(
+            pipe_err.raw_os_error(),
+            Some(libc::ENOTSOCK),
+            "pipe fd must fail with ENOTSOCK, got: {pipe_err}"
+        );
+        // SAFETY: both ends were opened by `pipe2` above and not taken by `from_fd`.
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+
+        // 2. Regular file fd must also be rejected with ENOTSOCK.
+        use std::os::fd::AsRawFd;
+        let reg_path = dir.join("regular.txt");
+        let file = std::fs::File::create(&reg_path).unwrap();
+        let file_err = UapiListener::from_fd(file.as_raw_fd(), path)
+            .err()
+            .expect("regular file fd must be rejected");
+        assert_eq!(
+            file_err.raw_os_error(),
+            Some(libc::ENOTSOCK),
+            "regular file fd must fail with ENOTSOCK, got: {file_err}"
+        );
+        drop(file);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
