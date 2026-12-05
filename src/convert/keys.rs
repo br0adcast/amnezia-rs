@@ -25,9 +25,11 @@ pub(crate) fn key_to_hex(value: &str, what: &str) -> Result<String, ConvertError
     }
 }
 
-/// Decodes base64 in the standard or the URL alphabet, with or without `=`
-/// padding. `None` for any other character, for padding that does not end a
-/// whole group of four characters, and for a length no encoder produces.
+/// Decodes base64 in either the standard (`+`, `/`) or the URL-safe (`-`, `_`)
+/// alphabet, with or without `=` padding. `None` for any other character, for
+/// mixing standard and URL-safe characters within one string, for padding that
+/// does not end a whole group of four characters, for a length no encoder
+/// produces, and for non-zero trailing padding bits (RFC 4648 §3.5).
 pub(crate) fn decode_base64(text: &str) -> Option<Vec<u8>> {
     let body = text.trim_end_matches('=');
     let padding = text.len() - body.len();
@@ -37,15 +39,34 @@ pub(crate) fn decode_base64(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(body.len() / 4 * 3 + 2);
     let mut buffer: u32 = 0;
     let mut bits = 0u32;
+    let mut saw_std = false;
+    let mut saw_url = false;
     for byte in body.bytes() {
         let value = match byte {
             b'A'..=b'Z' => byte - b'A',
             b'a'..=b'z' => byte - b'a' + 26,
             b'0'..=b'9' => byte - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
+            b'+' => {
+                saw_std = true;
+                62
+            }
+            b'/' => {
+                saw_std = true;
+                63
+            }
+            b'-' => {
+                saw_url = true;
+                62
+            }
+            b'_' => {
+                saw_url = true;
+                63
+            }
             _ => return None,
         };
+        if saw_std && saw_url {
+            return None;
+        }
         buffer = (buffer << 6) | u32::from(value);
         bits += 6;
         if bits >= 8 {
@@ -53,6 +74,9 @@ pub(crate) fn decode_base64(text: &str) -> Option<Vec<u8>> {
             out.push((buffer >> bits) as u8);
             buffer &= (1 << bits) - 1;
         }
+    }
+    if buffer != 0 {
+        return None;
     }
     Some(out)
 }
@@ -129,5 +153,63 @@ mod tests {
         for bad in ["Z", "Zg===", "Z=g=", "Zm9v!", "Zg=", "Zm9vY"] {
             assert_eq!(decode_base64(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn base64_rejects_nonzero_trailing_padding_bits() {
+        // Canonical "f" is "Zg==" (low 4 bits of 'g' = 0x20 are 0000);
+        // 'h'..'v' set non-zero trailing bits.
+        // Canonical "fo" is "Zm8=" (low 2 bits of '8' = 0x3c are 00);
+        // '9', '+', '/' set non-zero trailing bits.
+        // Canonical 32-byte key ends with '8' (0x3c, low 2 bits 00);
+        // '9', '+', '/', '-', '_' set non-zero trailing bits.
+        for bad in [
+            "Zh==",
+            "Zh",
+            "Zv==",
+            "Zm9=",
+            "Zm9",
+            "Zm+=",
+            "Zm/=",
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9=",
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9",
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh+=",
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh/=",
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh/",
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh_=",
+        ] {
+            assert_eq!(decode_base64(bad), None, "should reject {bad:?}");
+        }
+        let err = key_to_hex(
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh/",
+            "the private key",
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(err, "the private key is not a 32-byte key in base64 or hex");
+    }
+
+    #[test]
+    fn base64_rejects_mixed_standard_and_url_alphabets() {
+        for bad in [
+            "+-==",
+            "+_==",
+            "/-==",
+            "/_==",
+            "-+==",
+            "_/==",
+            "+/v7-_v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/s=",
+            "-/v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s=",
+            "+_v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/s=",
+        ] {
+            assert_eq!(decode_base64(bad), None, "should reject mixed {bad:?}");
+        }
+        let err = key_to_hex(
+            "+/v7-_v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/s=",
+            "the private key",
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(err, "the private key is not a 32-byte key in base64 or hex");
     }
 }

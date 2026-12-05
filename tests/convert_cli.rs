@@ -443,3 +443,112 @@ fn trailing_slash_nonexistent_address_out_fails_without_overwriting_existing_out
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_supports_long_output_filename_near_name_max() {
+    let dir = scratch("long-name");
+    let out = dir.join("c".repeat(255));
+    let input = fixture("amnezia_awg_client.json");
+    let output = run(
+        &[input.to_str().unwrap(), "--out", out.to_str().unwrap()],
+        None,
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(std::fs::read_to_string(&out)
+        .unwrap()
+        .starts_with("mtu=1280\nprivate_key="));
+    assert_eq!(mode(&out), 0o600);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_reports_oversized_valid_utf8_input_as_limit_not_utf8() {
+    let dir = scratch("oversized-utf8");
+    // 4-byte emoji placed across byte 1 MiB + 1 so naive truncation breaks UTF-8.
+    let mut payload = "a".repeat((1 << 20) - 1);
+    payload.push('😀');
+
+    // Stdin path.
+    let output = run(&["-"], Some(&payload));
+    assert_eq!(output.status.code(), Some(1));
+    let err = stderr(&output);
+    assert!(
+        err.contains("limit") && !err.contains("UTF-8"),
+        "stdin oversized valid UTF-8 misreported: {err}"
+    );
+
+    // Regular file path.
+    let file = dir.join("oversized.conf");
+    std::fs::write(&file, &payload).unwrap();
+    let output = run(&[file.to_str().unwrap()], None);
+    assert_eq!(output.status.code(), Some(1));
+    let err = stderr(&output);
+    assert!(
+        err.contains("limit") && !err.contains("UTF-8"),
+        "file oversized valid UTF-8 misreported: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_hardened_validation_rejects_malformed_profiles_and_preserves_fwmark_and_fallback() {
+    let priv_b64 = seq_b64(0x00);
+    let pub_b64 = seq_b64(0x20);
+
+    // FwMark emitted and strict `f` toggle mapped to `false`.
+    let good_conf = format!(
+        "[Interface]\n\
+         PrivateKey = {priv_b64}\n\
+         FwMark = 51820\n\
+         DisableCookies = f\n\
+         [Peer]\n\
+         PublicKey = {pub_b64}\n\
+         Endpoint = 192.0.2.1:51820\n\
+         AllowedIPs = 10.8.0.2\n"
+    );
+    let output = run(&["-"], Some(&good_conf));
+    assert!(output.status.success(), "{}", stderr(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("fwmark=51820\n"), "{stdout}");
+    assert!(stdout.contains("disable_cookies=false\n"), "{stdout}");
+    assert!(stdout.contains("allowed_ip=10.8.0.2/32\n"), "{stdout}");
+
+    // Bad cases fail with exit 1 and never leak secret tokens.
+    const SENTINEL: &str = "SYNTHETIC_CLI_SECRET_7712";
+    let bad_pad_b64 = format!("{}/", &priv_b64[..42]);
+    let bad_mixed_b64 = format!("{}-{}", "+/".repeat(10), "A".repeat(22));
+    let bad_inputs = [
+        format!("[Interface]\nPrivateKey = {priv_b64}\nDisableCookies = not_a_bool\n"),
+        format!("[Interface]\nPrivateKey = {priv_b64}\nHeaderProectionKey = {SENTINEL}\n"),
+        format!("[Interface]\nPrivateKey = {priv_b64}\n[Peers]\nPublicKey = {pub_b64}\n"),
+        format!("[Interface]\nPrivateKey = {priv_b64}\nPrivateKey {SENTINEL}\n"),
+        format!("[Interface]\nPrivateKey = {bad_pad_b64}\n"),
+        format!("[Interface]\nPrivateKey = {bad_mixed_b64}=\n"),
+        format!(
+            "[Interface]\nPrivateKey = {priv_b64}\n[Peer]\nPublicKey = {pub_b64}\nAllowedIPs = -0.0.0.0/0\n"
+        ),
+        format!(
+            "[Interface]\nPrivateKey = {priv_b64}\n[Peer]\nPublicKey = {pub_b64}\nEndpoint = 192.0.2.1:0\n"
+        ),
+        format!(
+            r#"{{"client_priv_key":"{}","server_pub_key":"{}","hostName":"192.0.2.1","port":"+51820"}}"#,
+            "11".repeat(32),
+            "22".repeat(32)
+        ),
+        format!(
+            r#"{{"client_priv_key":"{}","server_pub_key":"{}","endpoint":"192.0.2.1:51820","mtu":01280}}"#,
+            "11".repeat(32),
+            "22".repeat(32)
+        ),
+    ];
+    for bad in bad_inputs {
+        let output = run(&["-"], Some(&bad));
+        assert_eq!(output.status.code(), Some(1), "should fail for:\n{bad}");
+        let err = stderr(&output);
+        assert!(
+            !err.contains(SENTINEL),
+            "CLI error leaked secret for {bad:?}: {err}"
+        );
+    }
+}

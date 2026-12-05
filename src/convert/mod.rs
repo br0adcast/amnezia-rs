@@ -189,7 +189,8 @@ pub fn convert(input: &str, keep_mtu: bool) -> Result<Conversion, ConvertError> 
     let unpacked: String;
     let (from_key, text) = if text.starts_with(vpn_key::PREFIX) {
         unpacked = vpn_key::unpack(text)?;
-        (true, unpacked.trim())
+        let stripped = unpacked.strip_prefix('\u{feff}').unwrap_or(&unpacked);
+        (true, stripped.trim())
     } else {
         (false, text)
     };
@@ -231,9 +232,11 @@ fn convert_native_conf(
     keep_mtu: bool,
 ) -> Result<Conversion, ConvertError> {
     let mtu = match conf.interface.mtu.as_deref() {
-        Some(value) => parse_mtu(value.trim()).map(Some).map_err(|err| {
-            ConvertError::Invalid(format!("invalid mtu in the .conf file: {err}"))
-        })?,
+        Some(value) => parse_mtu(value.trim_matches([' ', '\t']))
+            .map(Some)
+            .map_err(|err| {
+                ConvertError::Invalid(format!("invalid mtu in the .conf file: {err}"))
+            })?,
         None => None,
     };
     let uapi = build_native_conf_uapi(conf)?;
@@ -357,7 +360,7 @@ fn export_mtu(client: &json::Json, server: &json::Json) -> Result<Option<u32>, C
     let Some(value) = optional_string(client, server, &["mtu"]) else {
         return Ok(None);
     };
-    parse_mtu(value.trim())
+    parse_mtu(value.trim_matches([' ', '\t']))
         .map(Some)
         .map_err(|err| ConvertError::Invalid(format!("invalid mtu in the export: {err}")))
 }
@@ -479,6 +482,10 @@ fn build_native_conf_uapi(conf: &native_conf::NativeConf) -> Result<String, Conv
     if let Some(port) = &conf.interface.listen_port {
         push_line(&mut out, "listen_port", port)?;
     }
+    if let Some(fwmark) = &conf.interface.fwmark {
+        let formatted = format_fwmark(fwmark)?;
+        push_line(&mut out, "fwmark", &formatted)?;
+    }
     for (amnezia_key, uapi_key) in AMNEZIA_AWG_KEYS {
         if let Some(raw) = conf.interface.awg_value(amnezia_key) {
             let value = format_awg_value(amnezia_key, raw)?;
@@ -511,43 +518,118 @@ fn build_native_conf_uapi(conf: &native_conf::NativeConf) -> Result<String, Conv
             push_line(&mut out, "persistent_keepalive_interval", keepalive)?;
         }
         for prefix in &peer.allowed_ips {
-            let normalized = normalize_allowed_ip(prefix);
+            let normalized = normalize_allowed_ip(prefix)?;
             push_line(&mut out, "allowed_ip", &normalized)?;
         }
     }
     Ok(out)
 }
 
-/// Normalizes bare IPs in `.conf` `AllowedIPs` (e.g. `10.8.0.2` -> `10.8.0.2/32`)
-/// to match `wg setconf`; values with `/` pass through to UAPI validation.
-fn normalize_allowed_ip(prefix: &str) -> String {
-    if !prefix.contains('/') {
-        if let Ok(address) = prefix.parse::<IpAddr>() {
+/// Formats a `.conf` `FwMark` value (`off`, `0x...` hex, or unsigned decimal
+/// `u32`) as a canonical decimal UAPI `fwmark=` value.
+fn format_fwmark(raw: &str) -> Result<String, ConvertError> {
+    if raw.contains(['\n', '\r']) {
+        return Err(ConvertError::Invalid(
+            "the value for fwmark holds a line break, which would add profile lines of its own"
+                .to_string(),
+        ));
+    }
+    if raw.contains('\0') {
+        return Err(ConvertError::Invalid(
+            "the value for fwmark holds a NUL byte".to_string(),
+        ));
+    }
+    let value = raw.trim_matches([' ', '\t']);
+    if value.eq_ignore_ascii_case("off") {
+        return Ok("0".to_string());
+    }
+    if let Some(hex) = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+    {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ConvertError::Invalid("invalid FwMark value".to_string()));
+        }
+        let mark = u32::from_str_radix(hex, 16)
+            .map_err(|_| ConvertError::Invalid("invalid FwMark value".to_string()))?;
+        return Ok(mark.to_string());
+    }
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ConvertError::Invalid("invalid FwMark value".to_string()));
+    }
+    let mark: u32 = value
+        .parse()
+        .map_err(|_| ConvertError::Invalid("invalid FwMark value".to_string()))?;
+    Ok(mark.to_string())
+}
+
+fn check_allowed_ip_control_chars(raw: &str) -> Result<(), ConvertError> {
+    if raw.contains(['\n', '\r']) {
+        return Err(ConvertError::Invalid(
+            "the value for allowed_ip holds a line break, which would add profile lines of its own"
+                .to_string(),
+        ));
+    }
+    if raw.contains('\0') {
+        return Err(ConvertError::Invalid(
+            "the value for allowed_ip holds a NUL byte".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Normalizes an `AllowedIPs` / `allowed_ips` entry: rejects line breaks, NUL
+/// bytes, and UAPI `-`-prefixed removal syntax; trims horizontal whitespace;
+/// and normalizes bare IPs (e.g. `10.8.0.2` -> `10.8.0.2/32`) to match
+/// `wg setconf`. Values with `/` pass through to UAPI CIDR validation.
+fn normalize_allowed_ip(raw: &str) -> Result<String, ConvertError> {
+    check_allowed_ip_control_chars(raw)?;
+    let trimmed = raw.trim_matches([' ', '\t']);
+    if trimmed.starts_with('-') {
+        return Err(ConvertError::Invalid(
+            "allowed_ip removal syntax ('-') is not supported in profiles".to_string(),
+        ));
+    }
+    if !trimmed.contains('/') {
+        if let Ok(address) = trimmed.parse::<IpAddr>() {
             let len = if address.is_ipv4() { 32 } else { 128 };
-            return format!("{address}/{len}");
+            return Ok(format!("{address}/{len}"));
         }
     }
-    prefix.to_string()
+    Ok(trimmed.to_string())
 }
 
 /// Formats an AmneziaWG device field value for UAPI emission.
 fn format_awg_value(amnezia_key: &str, raw: &str) -> Result<String, ConvertError> {
     match amnezia_key {
         "HeaderProtectionKey" => key_to_hex(raw, "the header protection key"),
-        "RandomTrailers" | "DisableCookies" => Ok(toggle_enabled(raw).to_string()),
+        "RandomTrailers" | "DisableCookies" => Ok(parse_toggle(amnezia_key, raw)?.to_string()),
         _ => Ok(raw.to_string()),
     }
 }
 
-/// First present scalar among `client` then `server`.
+/// Whether a JSON value should be treated as unset (`null` or whitespace-only
+/// string) so `client` falls back to `server`.
+fn is_unset(value: &json::Json) -> bool {
+    match value {
+        json::Json::Null => true,
+        json::Json::String(text) => text.trim().is_empty(),
+        _ => false,
+    }
+}
+
+/// First set JSON value among `client` then `server`, falling back to `server`
+/// whenever `client`'s value is absent, `null`, or whitespace-only.
 fn lookup<'a>(client: &'a json::Json, server: &'a json::Json, key: &str) -> Option<&'a json::Json> {
-    client.get(key).or_else(|| server.get(key))
+    client
+        .get(key)
+        .filter(|value| !is_unset(value))
+        .or_else(|| server.get(key).filter(|value| !is_unset(value)))
 }
 
 /// A non-empty scalar for `key`, or `None`.
 fn scalar(client: &json::Json, server: &json::Json, key: &str) -> Option<String> {
-    let value = lookup(client, server, key)?.scalar_string()?;
-    (!value.trim().is_empty()).then_some(value)
+    lookup(client, server, key)?.scalar_string()
 }
 
 /// A non-empty scalar among `aliases`, or a [`ConvertError::MissingField`].
@@ -575,15 +657,47 @@ fn awg_value(client: &json::Json, server: &json::Json, key: &str) -> Option<Stri
     scalar(client, server, key)
 }
 
-/// Amnezia `AwgProtocolConfig::isToggleEnabled`: enabled unless blank/`off`
-/// (`awgProtocolConfig.cpp:427-432`, `awgBoolOff = "off"`), plus `.conf`
-/// `false`/`0` forms.
-fn toggle_enabled(value: &str) -> bool {
-    let trimmed = value.trim();
-    !trimmed.is_empty()
-        && !trimmed.eq_ignore_ascii_case("off")
-        && !trimmed.eq_ignore_ascii_case("false")
-        && trimmed != "0"
+/// Parses an AmneziaWG boolean toggle (`RandomTrailers`, `DisableCookies`) via
+/// a strict case-insensitive allowlist (`on`/`true`/`1`/`t` -> `true`;
+/// `off`/`false`/`0`/`f` -> `false`). Rejects line breaks, control characters,
+/// and unrecognized values without echoing raw input.
+fn parse_toggle(key: &str, value: &str) -> Result<bool, ConvertError> {
+    if value.contains(['\n', '\r']) {
+        return Err(ConvertError::Invalid(format!(
+            "the value for {key} holds a line break, which would add profile lines of its own"
+        )));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(ConvertError::Invalid(format!(
+            "invalid boolean value for {key}: control characters are not allowed"
+        )));
+    }
+    match value.trim_matches(' ').to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "t" => Ok(true),
+        "off" | "false" | "0" | "f" => Ok(false),
+        _ => Err(ConvertError::Invalid(format!(
+            "invalid boolean value for {key}: expected one of on, off, true, false, 1, 0, t, f"
+        ))),
+    }
+}
+
+/// Parses a peer endpoint port (`1..=65535`) as unsigned ASCII decimal digits,
+/// rejecting signs (`+`/`-`), port `0`, floats, and non-digit text.
+fn parse_port(text: &str) -> Result<u16, ConvertError> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ConvertError::Invalid(
+            "invalid port: expected an integer from 1 to 65535".to_string(),
+        ));
+    }
+    let port: u16 = text.parse().map_err(|_| {
+        ConvertError::Invalid("invalid port: expected an integer from 1 to 65535".to_string())
+    })?;
+    if port == 0 {
+        return Err(ConvertError::Invalid(
+            "invalid port: expected an integer from 1 to 65535".to_string(),
+        ));
+    }
+    Ok(port)
 }
 
 /// Builds a numeric `ip:port` endpoint from `endpoint`, or `hostName` + `port`.
@@ -602,31 +716,87 @@ fn endpoint_string(client: &json::Json, server: &json::Json) -> Result<String, C
                 &["hostName", "host_name", "hostname"],
                 "hostName",
             )?;
+            if host.contains(['\n', '\r', '\0']) {
+                return Err(ConvertError::Invalid(
+                    "endpoint host contains invalid control characters".to_string(),
+                ));
+            }
             let port = required_string(client, server, &["port"], "port")?;
-            let port: u16 = port
-                .trim()
-                .parse()
-                .map_err(|_| ConvertError::Invalid(format!("invalid port {port:?}")))?;
-            join_host_port(&host, port)
+            let port = parse_port(port.trim_matches([' ', '\t']))?;
+            join_host_port(host.trim_matches([' ', '\t']), port)
         }
     };
     resolve_endpoint(&candidate)
 }
 
+/// Splits `host:port` or `[host]:port` without invoking DNS.
+fn split_endpoint_host_port(candidate: &str) -> Option<(&str, &str)> {
+    if let Some(rest) = candidate.strip_prefix('[') {
+        let (host, port) = rest.split_once("]:")?;
+        if host.is_empty() || host.contains(['[', ']']) {
+            return None;
+        }
+        Some((host, port))
+    } else {
+        let (host, port) = candidate.rsplit_once(':')?;
+        if host.is_empty() || host.contains([':', '[', ']']) {
+            return None;
+        }
+        Some((host, port))
+    }
+}
+
+/// Ensures a resolved peer endpoint has a non-zero port and no IPv6 zone scope.
+fn validate_resolved_addr(addr: SocketAddr) -> Result<String, ConvertError> {
+    if addr.port() == 0 {
+        return Err(ConvertError::Invalid(
+            "invalid port: expected an integer from 1 to 65535".to_string(),
+        ));
+    }
+    if matches!(addr, SocketAddr::V6(v6) if v6.scope_id() != 0) {
+        return Err(ConvertError::Invalid(
+            "scoped IPv6 endpoints (%zone) are not supported".to_string(),
+        ));
+    }
+    Ok(addr.to_string())
+}
+
 /// Resolves `candidate` (`host:port`) to a numeric `SocketAddr`.
 ///
 /// A numeric literal is returned as-is; a DNS name is resolved with the first
-/// `getaddrinfo` result. Resolution failure is reported clearly.
+/// `getaddrinfo` result. Rejects control characters, port `0`, signed ports,
+/// and scoped IPv6 `%zone` endpoints.
 fn resolve_endpoint(candidate: &str) -> Result<String, ConvertError> {
-    if let Ok(addr) = candidate.parse::<SocketAddr>() {
-        return Ok(addr.to_string());
+    let candidate = candidate.trim_matches([' ', '\t']);
+    if candidate.contains(['\n', '\r', '\0']) {
+        return Err(ConvertError::Invalid(
+            "endpoint contains invalid control characters".to_string(),
+        ));
     }
-    match candidate.to_socket_addrs() {
-        Ok(mut addrs) => addrs.next().map(|addr| addr.to_string()).ok_or_else(|| {
-            ConvertError::Invalid(format!(
-                "endpoint {candidate:?} did not resolve to any address"
-            ))
-        }),
+    if candidate.contains('%') {
+        return Err(ConvertError::Invalid(
+            "scoped IPv6 endpoints (%zone) are not supported".to_string(),
+        ));
+    }
+    let (host, port_str) = split_endpoint_host_port(candidate).ok_or_else(|| {
+        ConvertError::Invalid(format!(
+            "invalid endpoint {candidate:?}: expected host:port"
+        ))
+    })?;
+    let port = parse_port(port_str)?;
+    let canonical = join_host_port(host, port);
+    if let Ok(addr) = canonical.parse::<SocketAddr>() {
+        return validate_resolved_addr(addr);
+    }
+    match (host, port).to_socket_addrs() {
+        Ok(mut addrs) => {
+            let addr = addrs.next().ok_or_else(|| {
+                ConvertError::Invalid(format!(
+                    "endpoint {candidate:?} did not resolve to any address"
+                ))
+            })?;
+            validate_resolved_addr(addr)
+        }
         Err(err) => Err(ConvertError::Invalid(format!(
             "failed to resolve endpoint {candidate:?}: {err}"
         ))),
@@ -643,7 +813,8 @@ fn join_host_port(host: &str, port: u16) -> String {
 }
 
 /// Allowed IPs as UAPI `allowed_ip` values (an array, or a list separated by
-/// commas, spaces or tabs).
+/// commas, spaces or tabs), aligned with `.conf` trimming and bare-IP
+/// normalization and rejecting UAPI `-` removal syntax.
 fn allowed_ips(client: &json::Json, server: &json::Json) -> Result<Vec<String>, ConvertError> {
     let Some(value) = lookup(client, server, "allowed_ips") else {
         return Ok(Vec::new());
@@ -652,43 +823,49 @@ fn allowed_ips(client: &json::Json, server: &json::Json) -> Result<Vec<String>, 
         json::Json::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                let prefix = item.scalar_string().ok_or_else(|| {
+                let raw = item.as_str().ok_or_else(|| {
                     ConvertError::Invalid("allowed_ips entries must be strings".to_string())
                 })?;
-                if !prefix.trim().is_empty() {
-                    out.push(prefix);
+                check_allowed_ip_control_chars(raw)?;
+                let trimmed = raw.trim_matches([' ', '\t']);
+                if !trimmed.is_empty() {
+                    out.push(normalize_allowed_ip(trimmed)?);
                 }
             }
             Ok(out)
         }
-        other => {
-            let Some(text) = other.scalar_string() else {
-                return Err(ConvertError::Invalid(
-                    "allowed_ips must be an array of strings".to_string(),
-                ));
-            };
-            Ok(text
-                .split([',', ' ', '\t'])
-                .filter(|part| !part.is_empty())
-                .map(str::to_string)
-                .collect())
+        json::Json::String(text) => {
+            check_allowed_ip_control_chars(text)?;
+            let mut out = Vec::new();
+            for part in text.split([',', ' ', '\t']).filter(|part| !part.is_empty()) {
+                out.push(normalize_allowed_ip(part)?);
+            }
+            Ok(out)
         }
+        _ => Err(ConvertError::Invalid(
+            "allowed_ips must be an array of strings".to_string(),
+        )),
     }
 }
 
 /// Appends `key=value` as one profile line.
 ///
 /// Every value of the profile passes through here, and a value holding a line
-/// break is refused: the profile is line-based, so such a value would become
-/// profile lines of its own (`listen_port=`, or a whole second peer with its
-/// own `allowed_ip=`, which the container turns into a route), and the
-/// validating parser would accept them, each line being well formed. The
-/// input is a file or a key someone else issued, so the value is named but
+/// break or NUL byte is refused: the profile is line-based, so a line break
+/// would become profile lines of its own (`listen_port=`, or a whole second
+/// peer with its own `allowed_ip=`, which the container turns into a route),
+/// and the validating parser would accept them, each line being well formed.
+/// The input is a file or a key someone else issued, so the value is named but
 /// never echoed.
 fn push_line(out: &mut String, key: &str, value: &str) -> Result<(), ConvertError> {
     if value.contains(['\n', '\r']) {
         return Err(ConvertError::Invalid(format!(
             "the value for {key} holds a line break, which would add profile lines of its own"
+        )));
+    }
+    if value.contains('\0') {
+        return Err(ConvertError::Invalid(format!(
+            "the value for {key} holds a NUL byte"
         )));
     }
     out.push_str(key);
@@ -1635,6 +1812,598 @@ allowed_ip=::/0\n"
                     && err.to_string().contains("listen_port"),
                 "{bad_port}: {err}"
             );
+        }
+    }
+
+    // --- Issue #46 security & validation hardening regression tests ---
+
+    #[test]
+    fn toggle_fields_parse_strict_allowlist_and_fail_closed() {
+        let base_conf = import_fixture("profile.conf");
+        for (raw, expected) in [
+            ("on", "true"),
+            ("ON", "true"),
+            ("true", "true"),
+            ("TRUE", "true"),
+            ("1", "true"),
+            ("t", "true"),
+            ("T", "true"),
+            ("off", "false"),
+            ("OFF", "false"),
+            ("false", "false"),
+            ("FALSE", "false"),
+            ("0", "false"),
+            ("f", "false"),
+            ("F", "false"),
+        ] {
+            let conf = base_conf
+                .replace("DisableCookies = on", &format!("DisableCookies = {raw}"))
+                .replace("RandomTrailers = on", &format!("RandomTrailers = {raw}"));
+            let out = convert(&conf, true).unwrap_or_else(|err| panic!("{raw:?}: {err}"));
+            assert!(
+                out.config
+                    .contains(&format!("disable_cookies={expected}\n")),
+                "{raw:?}: {}",
+                out.config
+            );
+            assert!(
+                out.config
+                    .contains(&format!("random_trailers={expected}\n")),
+                "{raw:?}: {}",
+                out.config
+            );
+
+            let json = client_json(&format!(
+                r#","DisableCookies":"{raw}","RandomTrailers":"{raw}""#
+            ));
+            let out = convert(&json, true).unwrap_or_else(|err| panic!("json {raw:?}: {err}"));
+            assert!(
+                out.config
+                    .contains(&format!("disable_cookies={expected}\n")),
+                "json {raw:?}: {}",
+                out.config
+            );
+            assert!(
+                out.config
+                    .contains(&format!("random_trailers={expected}\n")),
+                "json {raw:?}: {}",
+                out.config
+            );
+        }
+
+        // JSON native bools and 0/1 numbers remain accepted.
+        for (json_val, expected) in [
+            ("true", "true"),
+            ("false", "false"),
+            ("1", "true"),
+            ("0", "false"),
+        ] {
+            let json = client_json(&format!(r#","DisableCookies":{json_val}"#));
+            let out = convert(&json, true).unwrap();
+            assert!(
+                out.config
+                    .contains(&format!("disable_cookies={expected}\n")),
+                "{json_val}: {}",
+                out.config
+            );
+        }
+
+        // Invalid values, typos, newlines, and control chars must fail closed without echoing input.
+        const SENTINEL: &str = "SYNTHETIC_TOGGLE_SECRET_9911";
+        for bad in [
+            "flase",
+            "no",
+            "yes",
+            "disabled",
+            "not_a_bool",
+            "2",
+            "off\\npublic_key=deadbeef",
+            "on\\n",
+            "off\\r",
+            "on\\u0000",
+            "on\\u0007",
+            "off\\t",
+            SENTINEL,
+        ] {
+            for field in ["DisableCookies", "RandomTrailers"] {
+                let json = client_json(&format!(r#","{field}":"{bad}""#));
+                let err = convert(&json, true).unwrap_err();
+                assert!(
+                    matches!(err, ConvertError::Invalid(_)),
+                    "{field}={bad:?}: {err}"
+                );
+                assert!(
+                    !err.to_string().contains(SENTINEL),
+                    "toggle error echoed value: {err}"
+                );
+            }
+        }
+        for bad in [
+            "flase",
+            "no",
+            "disabled",
+            "not_a_bool",
+            "2",
+            "on\0",
+            SENTINEL,
+        ] {
+            let conf = base_conf.replace("DisableCookies = on", &format!("DisableCookies = {bad}"));
+            let err = convert(&conf, true).unwrap_err();
+            assert!(
+                matches!(err, ConvertError::Invalid(_)),
+                "conf DisableCookies={bad:?}: {err}"
+            );
+            assert!(
+                !err.to_string().contains(SENTINEL),
+                "conf toggle error echoed value: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_blank_and_null_client_values_fall_back_to_server() {
+        let last_config = format!(
+            r#"{{"client_priv_key":"{PRIV}","server_pub_key":"{SERVER_PUB}","hostName":"192.0.2.1","port":null,"client_ip":null,"mtu":"","Jc":"","Jmin":"   ","S1":null,"S2":"","HeaderProtectionKey":"","DisableCookies":"  ","RandomTrailers":null,"allowed_ips":null}}"#
+        );
+        let escaped_last = last_config.replace('\\', "\\\\").replace('"', "\\\"");
+        let export = format!(
+            r#"{{
+              "containers": [{{
+                "container": "amnezia-awg",
+                "AmneziaWG": {{
+                  "port": "51820",
+                  "client_ip": "10.8.1.2/32",
+                  "mtu": "1380",
+                  "Jc": "4",
+                  "Jmin": "10",
+                  "Jmax": "50",
+                  "S1": "16",
+                  "S2": "18",
+                  "S3": "20",
+                  "S4": "25",
+                  "HeaderProtectionKey": "{HPK}",
+                  "DisableCookies": "on",
+                  "RandomTrailers": "off",
+                  "allowed_ips": ["0.0.0.0/0", "::/0"],
+                  "last_config": "{escaped_last}"
+                }}
+              }}]
+            }}"#
+        );
+        let conv = convert(&export, true).unwrap();
+        assert_eq!(conv.mtu, Some(1380));
+        assert_eq!(conv.addresses, ["10.8.1.2/32"]);
+        for expected in [
+            "mtu=1380\n",
+            "jc=4\n",
+            "jmin=10\n",
+            "jmax=50\n",
+            "s1=16\n",
+            "s2=18\n",
+            "s3=20\n",
+            "s4=25\n",
+            &format!("header_protection_key={HPK}\n"),
+            "disable_cookies=true\n",
+            "random_trailers=false\n",
+            "endpoint=192.0.2.1:51820\n",
+            "allowed_ip=0.0.0.0/0\n",
+            "allowed_ip=::/0\n",
+        ] {
+            assert!(
+                conv.config.contains(expected),
+                "missing {expected:?} in:\n{}",
+                conv.config
+            );
+        }
+
+        // Also test whitespace-only string `allowed_ips` falling back to server,
+        // and explicit non-empty client values (`0`, `false`) overriding server.
+        let last_config2 = format!(
+            r#"{{"client_priv_key":"{PRIV}","server_pub_key":"{SERVER_PUB}","hostName":"192.0.2.1","port":51821,"Jc":0,"DisableCookies":false,"allowed_ips":"   "}}"#
+        );
+        let escaped_last2 = last_config2.replace('\\', "\\\\").replace('"', "\\\"");
+        let export2 = format!(
+            r#"{{
+              "AmneziaWG": {{
+                "port": "51820",
+                "Jc": "4",
+                "DisableCookies": "on",
+                "allowed_ips": ["10.0.0.0/8"],
+                "last_config": "{escaped_last2}"
+              }}
+            }}"#
+        );
+        let conv2 = convert(&export2, true).unwrap();
+        assert!(conv2.config.contains("jc=0\n"), "{}", conv2.config);
+        assert!(
+            conv2.config.contains("disable_cookies=false\n"),
+            "{}",
+            conv2.config
+        );
+        assert!(
+            conv2.config.contains("endpoint=192.0.2.1:51821\n"),
+            "{}",
+            conv2.config
+        );
+        assert!(
+            conv2.config.contains("allowed_ip=10.0.0.0/8\n"),
+            "{}",
+            conv2.config
+        );
+    }
+
+    #[test]
+    fn conf_supports_fwmark_and_fails_closed_on_unknown_keys_sections_and_missing_eq() {
+        let priv_b64 = seq_b64(0x00);
+        let pub_b64 = seq_b64(0x20);
+
+        // FwMark decimal, hex, and `off` plus all documented wg-quick-only keys.
+        for (raw_mark, expected_mark) in [
+            ("51820", "51820"),
+            ("0xca6c", "51820"),
+            ("0XCA6C", "51820"),
+            ("0", "0"),
+            ("off", "0"),
+            ("OFF", "0"),
+        ] {
+            let conf = format!(
+                "[Interface]\n\
+                 PrivateKey = {priv_b64}\n\
+                 ListenPort = 0\n\
+                 FwMark = {raw_mark}\n\
+                 DNS = 1.1.1.1\n\
+                 Table = off\n\
+                 PreUp = echo preup\n\
+                 PostUp = echo postup\n\
+                 PreDown = echo predown\n\
+                 PostDown = echo postdown\n\
+                 SaveConfig = false\n\
+                 [Peer]\n\
+                 PublicKey = {pub_b64}\n\
+                 AllowedIPs = 10.8.0.2/32\n"
+            );
+            let conv = convert(&conf, true).unwrap_or_else(|e| panic!("FwMark={raw_mark}: {e}"));
+            assert!(
+                conv.config.contains(&format!("fwmark={expected_mark}\n")),
+                "FwMark={raw_mark}:\n{}",
+                conv.config
+            );
+            if expected_mark != "0" {
+                let cfg = ConfigFile::parse(&conv.config).unwrap();
+                let mut dev = fake_device();
+                cfg.apply(&mut dev).unwrap();
+                let got = dev.ipc_get().unwrap();
+                assert!(
+                    got.contains(&format!("fwmark={expected_mark}\n")),
+                    "ipc_get missing fwmark={expected_mark}:\n{got}"
+                );
+            }
+        }
+
+        // Invalid FwMark values fail closed.
+        for bad_mark in ["+51820", "-1", "bogus", "4294967296", "0x", "0x100000000"] {
+            let conf = format!("[Interface]\nPrivateKey = {priv_b64}\nFwMark = {bad_mark}\n");
+            let err = convert(&conf, true).unwrap_err();
+            assert!(
+                matches!(err, ConvertError::Invalid(_)),
+                "FwMark={bad_mark}: {err}"
+            );
+        }
+
+        // Unknown sections, malformed headers, unknown keys (including empty-value
+        // and wg-quick keys misplaced in [Peer]), and lines without '=' fail closed
+        // without leaking secret lines.
+        const SECRET: &str = "SYNTHETIC_CONF_SECRET_LEAK_CHECK";
+        let bare_b64_key = seq_b64(0x55);
+        for (label, conf) in [
+            (
+                "typo section [Peers]",
+                format!("[Interface]\nPrivateKey = {priv_b64}\n[Peers]\nPublicKey = {pub_b64}\n"),
+            ),
+            (
+                "unknown section [Extra]",
+                format!("[Interface]\nPrivateKey = {priv_b64}\n[Extra]\nFoo = bar\n"),
+            ),
+            (
+                "unclosed section header",
+                format!("[Interface]\nPrivateKey = {priv_b64}\n[Peer\nPublicKey = {pub_b64}\n"),
+            ),
+            (
+                "misspelled interface key",
+                format!("[Interface]\nPrivateKey = {priv_b64}\nHeaderProectionKey = {SECRET}\n"),
+            ),
+            (
+                "empty unknown interface key",
+                format!("[Interface]\nPrivateKey = {priv_b64}\nUnknownKey =\n"),
+            ),
+            (
+                "bare base64 key line ending with =",
+                format!("[Interface]\nPrivateKey = {priv_b64}\n{bare_b64_key}\n"),
+            ),
+            (
+                "misspelled peer key",
+                format!(
+                    "[Interface]\nPrivateKey = {priv_b64}\n[Peer]\nPublicKey = {pub_b64}\nPreshardKey = {SECRET}\n"
+                ),
+            ),
+            (
+                "wg-quick key misplaced in [Peer]",
+                format!(
+                    "[Interface]\nPrivateKey = {priv_b64}\n[Peer]\nPublicKey = {pub_b64}\nDNS = 1.1.1.1\n"
+                ),
+            ),
+            (
+                "line missing =",
+                format!("[Interface]\nPrivateKey = {priv_b64}\nPrivateKey {SECRET}\n"),
+            ),
+        ] {
+            let err = convert(&conf, true).unwrap_err();
+            assert!(matches!(err, ConvertError::Invalid(_)), "{label}: {err}");
+            let msg = err.to_string();
+            assert!(!msg.contains(SECRET), "{label} leaked secret: {msg}");
+            assert!(
+                !msg.contains(&bare_b64_key[..20]),
+                "{label} leaked base64 key: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn convert_rejects_negative_allowed_ips_nul_bytes_port_zero_signed_port_and_scoped_ipv6() {
+        let base_conf = import_fixture("profile.conf");
+
+        // Negative AllowedIPs rejected in .conf and JSON (array and string).
+        for bad_conf in [
+            base_conf.replace(
+                "AllowedIPs = 0.0.0.0/0, ::/0",
+                "AllowedIPs = 0.0.0.0/0, -0.0.0.0/0",
+            ),
+            base_conf.replace("AllowedIPs = 0.0.0.0/0, ::/0", "AllowedIPs = -::/0"),
+        ] {
+            let err = convert(&bad_conf, true).unwrap_err();
+            assert!(matches!(err, ConvertError::Invalid(_)), "{err}");
+        }
+        for bad_json in [
+            client_json(r#","allowed_ips":["0.0.0.0/0","-0.0.0.0/0"]"#),
+            client_json(r#","allowed_ips":[" -10.8.0.0/24 "]"#),
+            client_json(r#","allowed_ips":"0.0.0.0/0, -0.0.0.0/0""#),
+        ] {
+            let err = convert(&bad_json, true).unwrap_err();
+            assert!(matches!(err, ConvertError::Invalid(_)), "{bad_json}: {err}");
+        }
+
+        // NUL bytes rejected in .conf and JSON (I1..I5 and allowed_ips) without echoing value.
+        const NUL_SECRET: &str = "SYNTHETIC_NUL_PAYLOAD";
+        let conf_nul = base_conf.replace(
+            "I1 = <b 0xf6ab3267fa>",
+            &format!("I1 = <r 4>\0{NUL_SECRET}"),
+        );
+        let err = convert(&conf_nul, true).unwrap_err();
+        assert!(matches!(err, ConvertError::Invalid(_)), "{err}");
+        assert!(err.to_string().contains("NUL"), "{err}");
+        assert!(!err.to_string().contains(NUL_SECRET), "{err}");
+
+        for bad_json in [
+            client_json(&format!(r#","I1":"<r 4>\u0000{NUL_SECRET}""#)),
+            client_json(r#","allowed_ips":["0.0.0.0/0\u0000"]"#),
+        ] {
+            let err = convert(&bad_json, true).unwrap_err();
+            assert!(matches!(err, ConvertError::Invalid(_)), "{bad_json}: {err}");
+            assert!(err.to_string().contains("NUL"), "{err}");
+            assert!(!err.to_string().contains(NUL_SECRET), "{err}");
+        }
+
+        // Port 0, signed `+` port, fractional float port, and IPv6 %scope rejected in JSON and .conf.
+        for bad_json in [
+            format!(
+                r#"{{"client_priv_key":"{PRIV}","server_pub_key":"{SERVER_PUB}","hostName":"192.0.2.1","port":"+51820"}}"#
+            ),
+            format!(
+                r#"{{"client_priv_key":"{PRIV}","server_pub_key":"{SERVER_PUB}","hostName":"192.0.2.1","port":0}}"#
+            ),
+            format!(
+                r#"{{"client_priv_key":"{PRIV}","server_pub_key":"{SERVER_PUB}","hostName":"192.0.2.1","port":"0"}}"#
+            ),
+            format!(
+                r#"{{"client_priv_key":"{PRIV}","server_pub_key":"{SERVER_PUB}","hostName":"192.0.2.1","port":51820.0}}"#
+            ),
+            format!(
+                r#"{{"client_priv_key":"{PRIV}","server_pub_key":"{SERVER_PUB}","hostName":"fe80::1%2","port":51820}}"#
+            ),
+            format!(
+                r#"{{"client_priv_key":"{PRIV}","server_pub_key":"{SERVER_PUB}","endpoint":"192.0.2.1:0"}}"#
+            ),
+            format!(
+                r#"{{"client_priv_key":"{PRIV}","server_pub_key":"{SERVER_PUB}","endpoint":"[2001:db8::1]:0"}}"#
+            ),
+            format!(
+                r#"{{"client_priv_key":"{PRIV}","server_pub_key":"{SERVER_PUB}","endpoint":"localhost:0"}}"#
+            ),
+            format!(
+                r#"{{"client_priv_key":"{PRIV}","server_pub_key":"{SERVER_PUB}","endpoint":"localhost:+51820"}}"#
+            ),
+            format!(
+                r#"{{"client_priv_key":"{PRIV}","server_pub_key":"{SERVER_PUB}","endpoint":"[fe80::1%2]:51820"}}"#
+            ),
+        ] {
+            let err = convert(&bad_json, true).unwrap_err();
+            assert!(
+                matches!(err, ConvertError::Invalid(_)),
+                "should reject {bad_json}: {err}"
+            );
+        }
+
+        for bad_ep in [
+            "192.0.2.1:0",
+            "[2001:db8::1]:0",
+            "localhost:0",
+            "192.0.2.1:+51820",
+            "localhost:+51820",
+            "[fe80::1%2]:51820",
+            "fe80::1%2",
+        ] {
+            let conf = base_conf.replace(
+                "Endpoint = 192.0.2.1:51820",
+                &format!("Endpoint = {bad_ep}"),
+            );
+            let err = convert(&conf, true).unwrap_err();
+            assert!(
+                matches!(err, ConvertError::Invalid(_)),
+                "conf Endpoint={bad_ep}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_allowed_ips_trims_and_normalizes_bare_ips_like_conf() {
+        let json_array =
+            client_json(r#","allowed_ips":[" 10.8.0.2 ", " fd00::2 ", " 10.9.0.0/24 ", "   "]"#);
+        let conv = convert(&json_array, true).unwrap();
+        for expected in [
+            "allowed_ip=10.8.0.2/32\n",
+            "allowed_ip=fd00::2/128\n",
+            "allowed_ip=10.9.0.0/24\n",
+        ] {
+            assert!(conv.config.contains(expected), "array:\n{}", conv.config);
+        }
+
+        let json_str = client_json(r#","allowed_ips":"10.8.0.2, fd00::2 10.9.0.0/24""#);
+        let conv = convert(&json_str, true).unwrap();
+        for expected in [
+            "allowed_ip=10.8.0.2/32\n",
+            "allowed_ip=fd00::2/128\n",
+            "allowed_ip=10.9.0.0/24\n",
+        ] {
+            assert!(conv.config.contains(expected), "string:\n{}", conv.config);
+        }
+    }
+
+    #[test]
+    fn vpn_key_strips_inner_utf8_bom_for_json_and_conf_payloads() {
+        fn pack_vpn_key(payload: &[u8], compress: bool) -> String {
+            let raw = if compress {
+                let mut buf = (payload.len() as u32).to_be_bytes().to_vec();
+                buf.extend_from_slice(&miniz_oxide::deflate::compress_to_vec_zlib(payload, 6));
+                buf
+            } else {
+                payload.to_vec()
+            };
+            let mut b64 = vec![0u8; (raw.len() * 8).div_ceil(6)];
+            crate::util::base64_raw_encode(&mut b64, &raw);
+            let url_b64: String = String::from_utf8(b64)
+                .unwrap()
+                .replace('+', "-")
+                .replace('/', "_");
+            format!("vpn://{url_b64}")
+        }
+
+        let json_with_bom = format!("\u{feff}{}", import_fixture("export.json"));
+        let conf_with_bom = format!("\u{feff}{}", import_fixture("profile.conf"));
+        for (label, key) in [
+            (
+                "compressed json + BOM",
+                pack_vpn_key(json_with_bom.as_bytes(), true),
+            ),
+            (
+                "plain json + BOM",
+                pack_vpn_key(json_with_bom.as_bytes(), false),
+            ),
+            (
+                "compressed conf + BOM",
+                pack_vpn_key(conf_with_bom.as_bytes(), true),
+            ),
+            (
+                "plain conf + BOM",
+                pack_vpn_key(conf_with_bom.as_bytes(), false),
+            ),
+        ] {
+            let conv = convert(&key, true).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(conv.input, InputKind::VpnKey, "{label}");
+            assert_eq!(conv.config, expected_profile(), "{label}");
+        }
+    }
+
+    #[test]
+    fn convert_json_enforces_rfc_8259_number_grammar() {
+        for valid in [
+            "0", "-0", "1", "-3", "51820", "0.0", "0.5", "2.5", "1e3", "1E+3", "1.5e-2",
+        ] {
+            assert!(json::parse(valid).is_ok(), "should accept {valid:?}");
+        }
+        for bad in [
+            "01280",
+            "00",
+            "-01",
+            "-01280",
+            "1.",
+            "0.",
+            "-1.",
+            "1.e5",
+            ".5",
+            "-.5",
+            "+1",
+            "-",
+            "1e",
+            "1E",
+            "1e+",
+            "1e-",
+            "1.2.3",
+            "1e9999",
+            "-1e9999",
+            "1e309",
+            "inf",
+            "-inf",
+            "Infinity",
+            "NaN",
+            r#"{"mtu":01280}"#,
+            r#"{"port":1.}"#,
+            r#"{"Jc":1e9999}"#,
+        ] {
+            assert!(json::parse(bad).is_err(), "should reject {bad:?}");
+        }
+
+        // Fractional floats (valid JSON, non-integer) are rejected cleanly on integer fields.
+        for extra in [
+            r#","mtu":1400.0"#,
+            r#","Jc":5.0"#,
+            r#","persistent_keep_alive":25.0"#,
+        ] {
+            let err = convert(&client_json(extra), true).unwrap_err();
+            assert!(
+                matches!(err, ConvertError::Invalid(_) | ConvertError::Validation(_)),
+                "{extra}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn convert_rejects_noncanonical_base64_keys_and_vpn_keys() {
+        let priv_b64 = seq_b64(0x00);
+        let non_zero_pad = format!("{}/", &priv_b64[..42]);
+        let mixed_alpha = "+/v7-_v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/s=";
+
+        for bad_key in [non_zero_pad.as_str(), mixed_alpha] {
+            let conf = format!("[Interface]\nPrivateKey = {bad_key}\n");
+            let err = convert(&conf, true).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "the private key is not a 32-byte key in base64 or hex"
+            );
+
+            let json = format!(
+                r#"{{"client_priv_key":"{bad_key}","server_pub_key":"{SERVER_PUB}","endpoint":"192.0.2.1:51820"}}"#
+            );
+            let err = convert(&json, true).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "the private key is not a 32-byte key in base64 or hex"
+            );
+        }
+
+        // `vpn://` key with non-zero trailing padding bits or mixed alphabet is refused.
+        for bad_vpn in ["vpn://Zh==", "vpn://+-=="] {
+            let err = convert(bad_vpn, true).unwrap_err();
+            assert_eq!(err.to_string(), "the vpn:// key is not valid base64");
         }
     }
 }

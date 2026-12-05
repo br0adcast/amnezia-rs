@@ -511,16 +511,29 @@ impl StagedPrivateFile {
     }
 }
 
-/// Allocates a unique sibling path in `parent` using `prefix` and `file_name`.
+/// Allocates an unpredictable sibling path in `parent` using a bounded prefix
+/// of `file_name`, `tag`, the process ID, and 128 bits of OS randomness.
+///
+/// The resulting filename stays well below Linux's 255-byte `NAME_MAX` even
+/// when the destination filename itself is 255 bytes.
 fn next_sibling_path(parent: &Path, file_name: &std::ffi::OsStr, tag: &str) -> PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
+    const MAX_PREFIX_BYTES: usize = 64;
+    const MAX_TOTAL_BYTES: usize = 200;
+
+    let mut rand_bytes = [0u8; 16];
+    getrandom::fill(&mut rand_bytes).expect("OS random source unavailable");
+    let rand = u128::from_ne_bytes(rand_bytes);
     let pid = std::process::id();
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    parent.join(format!(
-        ".{}.amnezia-rs-{tag}.{pid}.{seq}",
-        file_name.to_string_lossy()
-    ))
+    let suffix = format!(".amnezia-rs-{tag}.{pid}.{rand:032x}");
+
+    let lossy = file_name.to_string_lossy();
+    let max_prefix = MAX_PREFIX_BYTES.min(MAX_TOTAL_BYTES.saturating_sub(1 + suffix.len()));
+    let mut end = lossy.len().min(max_prefix);
+    while end > 0 && !lossy.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = &lossy[..end];
+    parent.join(format!(".{prefix}{suffix}"))
 }
 
 /// Commits two staged files, rolling back `first` (restoring its prior inode
@@ -718,23 +731,40 @@ fn stage_private(path: &Path, text: &str) -> Result<StagedPrivateFile, String> {
 
 /// The input file, or standard input for `-`, read up to one byte past
 /// [`MAX_INPUT_BYTES`], so that `convert` refuses an oversized input instead
-/// of reading a truncated one.
+/// of reading a truncated one. Size is checked before UTF-8 decoding so an
+/// oversized valid UTF-8 input truncated mid-codepoint reports the size limit.
 fn read_convert_input(path: &Path) -> Result<String, String> {
-    use std::io::Read;
-    let limit = MAX_INPUT_BYTES as u64 + 1;
     let stdin = path == Path::new("-");
     let name = if stdin {
         "standard input".to_string()
     } else {
         path.display().to_string()
     };
-    let mut bytes = Vec::new();
-    let result = if stdin {
-        io::stdin().lock().take(limit).read_to_end(&mut bytes)
+    if stdin {
+        read_convert_reader(io::stdin().lock(), &name)
     } else {
-        std::fs::File::open(path).and_then(|file| file.take(limit).read_to_end(&mut bytes))
-    };
-    result.map_err(|err| format!("failed to read {name}: {err}"))?;
+        let file =
+            std::fs::File::open(path).map_err(|err| format!("failed to read {name}: {err}"))?;
+        if let Ok(meta) = file.metadata() {
+            if meta.is_file() && meta.len() > MAX_INPUT_BYTES as u64 {
+                return Err(format!("{name} exceeds the {MAX_INPUT_BYTES}-byte limit"));
+            }
+        }
+        read_convert_reader(file, &name)
+    }
+}
+
+fn read_convert_reader<R: io::Read>(reader: R, name: &str) -> Result<String, String> {
+    use std::io::Read;
+    let limit = MAX_INPUT_BYTES as u64 + 1;
+    let mut bytes = Vec::new();
+    reader
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("failed to read {name}: {err}"))?;
+    if bytes.len() > MAX_INPUT_BYTES {
+        return Err(format!("{name} exceeds the {MAX_INPUT_BYTES}-byte limit"));
+    }
     String::from_utf8(bytes).map_err(|_| format!("{name} is not UTF-8 text"))
 }
 
@@ -2299,6 +2329,86 @@ mod tests {
                 && err.contains("simulated rollback unlink failure"),
             "expected rollback unlink failure in error, got: {err}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn next_sibling_path_uses_random_hex_and_bounds_long_filenames() {
+        let parent = Path::new("/tmp");
+        let p1 = next_sibling_path(parent, OsStr::new("awg0.conf"), "tmp");
+        let p2 = next_sibling_path(parent, OsStr::new("awg0.conf"), "tmp");
+        assert_ne!(p1, p2, "sibling paths must be randomized");
+        let n1 = p1.file_name().unwrap().to_str().unwrap();
+        let hex = n1.rsplit('.').next().unwrap();
+        assert_eq!(hex.len(), 32, "expected 128-bit hex suffix in {n1:?}");
+        assert!(
+            hex.bytes().all(|b| b.is_ascii_hexdigit()),
+            "non-hex suffix in {n1:?}"
+        );
+
+        // 255-byte ASCII destination name and multi-byte UTF-8 destination name
+        // must both produce sibling filenames well under Linux NAME_MAX (255).
+        let long_ascii = "a".repeat(255);
+        let long_utf8 = format!("a{}", "é".repeat(120));
+        for long_name in [long_ascii.as_str(), long_utf8.as_str()] {
+            let sibling = next_sibling_path(parent, OsStr::new(long_name), "tmp");
+            let name_bytes = sibling.file_name().unwrap().as_bytes();
+            assert!(
+                name_bytes.len() <= 200,
+                "sibling name length {} too close to NAME_MAX for {long_name:?}",
+                name_bytes.len()
+            );
+        }
+
+        // Actually staging and committing a 255-byte filename succeeds on disk.
+        let dir = std::env::temp_dir().join(format!("awg-long-sibling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("x".repeat(255));
+        let staged = stage_private(&dest, "payload\n").unwrap();
+        staged.commit().unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "payload\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_convert_input_checks_size_before_utf8_decoding() {
+        // Place a 4-byte UTF-8 character across the MAX_INPUT_BYTES + 1 boundary
+        // so `take(MAX_INPUT_BYTES + 1)` slices it mid-codepoint.
+        let mut oversized = "a".repeat(MAX_INPUT_BYTES - 1);
+        oversized.push('😀');
+        assert!(oversized.len() > MAX_INPUT_BYTES);
+
+        // Stream path (same path used for stdin / pipes).
+        let err = read_convert_reader(io::Cursor::new(oversized.as_bytes()), "standard input")
+            .unwrap_err();
+        assert!(
+            err.contains("exceeds") && err.contains("limit") && !err.contains("UTF-8"),
+            "oversized valid UTF-8 stream should report size limit, got: {err}"
+        );
+
+        // Regular file path.
+        let dir = std::env::temp_dir().join(format!("awg-oversized-utf8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.conf");
+        std::fs::write(&path, &oversized).unwrap();
+        let err = read_convert_input(&path).unwrap_err();
+        assert!(
+            err.contains("exceeds") && err.contains("limit") && !err.contains("UTF-8"),
+            "oversized valid UTF-8 file should report size limit, got: {err}"
+        );
+
+        // Exact limit of valid UTF-8 succeeds.
+        let exact = "a".repeat(MAX_INPUT_BYTES);
+        let ok = read_convert_reader(io::Cursor::new(exact.as_bytes()), "standard input").unwrap();
+        assert_eq!(ok.len(), MAX_INPUT_BYTES);
+
+        // Non-UTF-8 within limit still reports UTF-8 error.
+        let err =
+            read_convert_reader(io::Cursor::new(&[0xff, 0xfe][..]), "standard input").unwrap_err();
+        assert!(err.contains("not UTF-8"), "got: {err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

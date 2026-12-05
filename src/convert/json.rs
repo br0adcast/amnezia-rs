@@ -4,11 +4,11 @@
 use super::{JsonParseError, MAX_JSON_DEPTH};
 
 /// A parsed JSON value. Object members preserve textual order.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Json {
     Null,
     Bool(bool),
-    Number(f64),
+    Number(String),
     String(String),
     Array(Vec<Json>),
     Object(Vec<(String, Json)>),
@@ -55,20 +55,10 @@ impl Json {
     /// strings; numbers/bools are accepted for robustness.
     pub fn scalar_string(&self) -> Option<String> {
         match self {
-            Json::String(text) => Some(text.clone()),
-            Json::Number(number) => Some(format_number(*number)),
+            Json::String(text) | Json::Number(text) => Some(text.clone()),
             Json::Bool(value) => Some(value.to_string()),
             Json::Null | Json::Array(_) | Json::Object(_) => None,
         }
-    }
-}
-
-/// Renders a JSON number without a spurious `.0` for integers.
-fn format_number(number: f64) -> String {
-    if number.fract() == 0.0 && number.abs() < 1e15 {
-        format!("{}", number as i64)
-    } else {
-        format!("{number}")
     }
 }
 
@@ -301,20 +291,58 @@ impl<'a> Parser<'a> {
         Ok(value)
     }
 
+    /// Parses a JSON number strictly per RFC 8259 §6:
+    /// `number = [ minus ] int [ frac ] [ exp ]`
+    /// where `int = zero / ( digit1-9 *DIGIT )`, rejecting leading zeros
+    /// (`01280`), trailing decimal points (`1.`), incomplete exponents (`1e`),
+    /// and values that overflow IEEE-754 `f64` to infinity (`1e9999`).
     fn parse_number(&mut self) -> Result<Json, JsonParseError> {
         let start = self.pos;
         if self.peek() == Some(b'-') {
             self.pos += 1;
         }
-        while matches!(
-            self.peek(),
-            Some(b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
-        ) {
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(self.error("leading zeros are not allowed in JSON numbers"));
+                }
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(self.error("invalid number")),
+        }
+        if self.peek() == Some(b'.') {
             self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(self.error("invalid number: expected digit after decimal point"));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(self.error("invalid number: expected digit in exponent"));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
         }
         let text = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| self.error("invalid number"))?;
         let number: f64 = text.parse().map_err(|_| self.error("invalid number"))?;
-        Ok(Json::Number(number))
+        if !number.is_finite() {
+            return Err(self.error("non-finite number"));
+        }
+        Ok(Json::Number(text.to_string()))
     }
 }
