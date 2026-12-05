@@ -620,13 +620,24 @@ pub(crate) mod log_capture {
 
 /// `YYYY/MM/DD HH:MM:SS` in local time (`log.Ldate|log.Ltime` in Go).
 fn format_timestamp() -> String {
-    // SAFETY: `localtime_r` writes into a zero-initialised `tm`; the timestamp
-    // is always a valid `time_t`.
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format_timestamp_secs(secs)
+}
+
+/// Formats a Unix epoch timestamp (`secs`) using `libc::time_t` so 32-bit
+/// `time64` targets (such as `armv7-unknown-linux-musleabihf`) compile cleanly
+/// and do not truncate at Y2038.
+fn format_timestamp_secs(secs: u64) -> String {
+    // `libc::localtime_r` takes `*const libc::time_t`, which `libc` 0.2 marks
+    // deprecated on 32-bit musl targets pending the musl 1.2 time64 switch.
+    #[allow(deprecated)]
+    let now: libc::time_t = secs.try_into().unwrap_or(libc::time_t::MAX);
+    // SAFETY: `localtime_r` writes into a zero-initialised `tm`; `now` is a
+    // valid `libc::time_t`.
     unsafe {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as libc::c_long)
-            .unwrap_or(0);
         let mut tm: libc::tm = std::mem::zeroed();
         if libc::localtime_r(&now, &mut tm).is_null() {
             return String::from("1970/01/01 00:00:00");
@@ -765,9 +776,16 @@ pub struct Device {
     /// Client descriptors that hit the per-wake request cap and still have
     /// complete/buffered input waiting for the next loop turn.
     pub(crate) uapi_pending: VecDeque<RawFd>,
-    /// Whether `EPOLLIN` on the UAPI listener is temporarily paused after
-    /// `EMFILE`/`ENFILE` until an active client closes.
-    pub(crate) uapi_accept_paused: bool,
+    /// When `EPOLLIN` on the UAPI listener is temporarily paused after
+    /// `EMFILE`/`ENFILE`, the deadline at which to re-arm it (also cleared
+    /// immediately when an active client closes).
+    pub(crate) uapi_accept_retry_at: Option<Instant>,
+    /// Total buffered input+output bytes currently held across `uapi_clients`.
+    pub(crate) uapi_buffered_bytes: usize,
+    /// Aggregate memory cap across all connected UAPI clients.
+    pub(crate) uapi_max_total_bytes: usize,
+    /// Idle timeout before an inactive UAPI client is closed and reaped.
+    pub(crate) uapi_idle_timeout: Duration,
     pub(super) private_key: PrivateKey,
     pub(super) public_key: PublicKey,
     /// Shared handles: a data thread takes an `Arc` and lets go of the table,
@@ -858,7 +876,10 @@ impl Device {
             uapi_listener: None,
             uapi_clients: HashMap::new(),
             uapi_pending: VecDeque::new(),
-            uapi_accept_paused: false,
+            uapi_accept_retry_at: None,
+            uapi_buffered_bytes: 0,
+            uapi_max_total_bytes: crate::ipc::MAX_UAPI_TOTAL_BYTES,
+            uapi_idle_timeout: crate::ipc::UAPI_IDLE_TIMEOUT,
             private_key,
             public_key,
             peers: HashMap::new(),
@@ -1119,20 +1140,40 @@ impl Device {
     ///
     /// Returns the failing field name (`"listen_port"` or `"fwmark"`) and OS
     /// error so the UAPI layer produces the exact error message.
+    #[cfg(test)]
     pub(crate) fn ipc_update_bind(
         &mut self,
         listen_port: Option<u16>,
         fwmark: Option<u32>,
     ) -> Result<(), (&'static str, io::Error)> {
-        self.ipc_update_bind_with_mark_fn(listen_port, fwmark, |bind, mark| bind.set_mark(mark))
+        self.ipc_update_bind_with_mark_fn(listen_port, fwmark, false, |bind, mark| {
+            bind.set_mark(mark)
+        })
+        .map(|_| ())
+    }
+
+    /// Like [`Device::ipc_update_bind`], but defers re-registering device fds /
+    /// restarting data threads when the bind is replaced so the caller can
+    /// finish committing keys/params/peers and publish the new snapshot first.
+    /// Returns `Ok(true)` if the caller must call [`Device::register_device_fds`]
+    /// once the remaining mutations have committed.
+    pub(crate) fn ipc_update_bind_deferred(
+        &mut self,
+        listen_port: Option<u16>,
+        fwmark: Option<u32>,
+    ) -> Result<bool, (&'static str, io::Error)> {
+        self.ipc_update_bind_with_mark_fn(listen_port, fwmark, true, |bind, mark| {
+            bind.set_mark(mark)
+        })
     }
 
     fn ipc_update_bind_with_mark_fn<F>(
         &mut self,
         listen_port: Option<u16>,
         fwmark: Option<u32>,
+        defer_register: bool,
         apply_mark: F,
-    ) -> Result<(), (&'static str, io::Error)>
+    ) -> Result<bool, (&'static str, io::Error)>
     where
         F: FnOnce(&UdpBind, u32) -> io::Result<()>,
     {
@@ -1146,14 +1187,14 @@ impl Device {
                     self.mark_sources_for_clearing();
                 }
             }
-            return Ok(());
+            return Ok(false);
         }
 
         match listen_port {
             None => {
                 if let Some(mark) = fwmark {
                     if self.fwmark == mark {
-                        return Ok(());
+                        return Ok(false);
                     }
                     if let Some(bind) = self.bind.as_ref() {
                         apply_mark(bind, mark).map_err(|err| ("fwmark", err))?;
@@ -1161,7 +1202,7 @@ impl Device {
                     self.fwmark = mark;
                     self.mark_sources_for_clearing();
                 }
-                Ok(())
+                Ok(false)
             }
             Some(port) => {
                 let target_mark = fwmark.unwrap_or(self.fwmark);
@@ -1178,7 +1219,7 @@ impl Device {
                     self.reopen_route_watch();
                     self.logger
                         .verbosef(format_args!("UDP bind has been updated"));
-                    return Ok(());
+                    return Ok(false);
                 }
 
                 // Open and mark the replacement sockets BEFORE stopping data
@@ -1209,10 +1250,12 @@ impl Device {
                 self.bind = Some(Arc::new(new_bind));
                 self.mark_sources_for_clearing();
                 self.reopen_route_watch();
-                self.register_device_fds();
+                if !defer_register {
+                    self.register_device_fds();
+                }
                 self.logger
                     .verbosef(format_args!("UDP bind has been updated"));
-                Ok(())
+                Ok(defer_register)
             }
         }
     }
@@ -1286,6 +1329,21 @@ impl Device {
     /// Number of configured peers.
     pub fn peer_count(&self) -> usize {
         self.peers.len()
+    }
+
+    /// Maximum number of configured peers allowed on this device.
+    pub(crate) fn max_peers(&self) -> usize {
+        self.max_peers
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_max_peers(&mut self, max: usize) {
+        self.max_peers = max;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn published_snapshot(&self) -> Option<&Arc<super::snapshot::Snapshot>> {
+        self.published.as_ref()
     }
 
     /// Whether the configured peer limit is already reached.
@@ -2628,7 +2686,7 @@ mod peer_handles {
         let original_bind = Arc::clone(device.bind.as_ref().expect("live bind"));
 
         let (field, err) = device
-            .ipc_update_bind_with_mark_fn(Some(0), Some(0x1234), |_bind, _mark| {
+            .ipc_update_bind_with_mark_fn(Some(0), Some(0x1234), false, |_bind, _mark| {
                 Err(io::Error::from_raw_os_error(libc::EPERM))
             })
             .unwrap_err();
@@ -2651,5 +2709,31 @@ mod peer_handles {
             .recv(crate::conn::IpFamily::V4, &mut rx_buf)
             .unwrap();
         assert_eq!(&rx_buf[..n], b"still-up");
+    }
+
+    #[test]
+    fn format_timestamp_uses_time_t_and_handles_post_y2038() {
+        let check_shape = |ts: &str| {
+            let bytes = ts.as_bytes();
+            assert_eq!(bytes.len(), 19, "unexpected timestamp shape: {ts:?}");
+            assert_eq!(bytes[4], b'/');
+            assert_eq!(bytes[7], b'/');
+            assert_eq!(bytes[10], b' ');
+            assert_eq!(bytes[13], b':');
+            assert_eq!(bytes[16], b':');
+        };
+
+        let epoch = format_timestamp_secs(0);
+        check_shape(&epoch);
+
+        // 2049-03-22 UTC (> 2^31 - 1): must not wrap back to 1913 on 64-bit time_t.
+        let future = format_timestamp_secs(2_500_000_000);
+        check_shape(&future);
+        #[allow(deprecated)]
+        let time_t_size = std::mem::size_of::<libc::time_t>();
+        if time_t_size >= 8 {
+            let year: i32 = future[..4].parse().unwrap();
+            assert_eq!(year, 2049, "unexpected post-Y2038 year in {future:?}");
+        }
     }
 }

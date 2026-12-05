@@ -16,7 +16,8 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -30,6 +31,10 @@ use amnezia_rs::tun::Tun;
 
 const ENV_WG_TUN_FD: &str = "WG_TUN_FD";
 const ENV_WG_UAPI_FD: &str = "WG_UAPI_FD";
+/// Internal descriptor passed from the daemonizing parent to the re-exec'd
+/// child carrying the pre-validated `--config` payload (avoids re-reading
+/// FIFOs/process substitutions or hitting parent/child TOCTOU).
+const ENV_WG_CONFIG_FD: &str = "WG_CONFIG_FD";
 const ENV_WG_PROCESS_FOREGROUND: &str = "WG_PROCESS_FOREGROUND";
 /// TUN MTU override (decimal bytes). Not in Go's `main.go` — AWG 3.1 padding
 /// needs a lower MTU than Go's 1420, and we have no `wg-quick` to set it. It
@@ -134,12 +139,22 @@ fn parse_args(argv: &[OsString]) -> Parsed {
         false
     };
 
+    let allow_dash_iface = if rest.get(index).is_some_and(|arg| arg == "--") {
+        index += 1;
+        true
+    } else {
+        false
+    };
+
     if index >= rest.len() {
         return Parsed::Usage;
     }
     let Some(iface) = rest[index].to_str() else {
         return Parsed::Usage;
     };
+    if iface.is_empty() || (!allow_dash_iface && iface.starts_with('-')) {
+        return Parsed::Usage;
+    }
     index += 1;
 
     let mut config = None;
@@ -149,6 +164,10 @@ fn parse_args(argv: &[OsString]) -> Parsed {
         }
         index += 1;
         if index >= rest.len() {
+            return Parsed::Usage;
+        }
+        let cfg_bytes = rest[index].as_os_str().as_bytes();
+        if cfg_bytes.is_empty() || cfg_bytes.starts_with(b"-") {
             return Parsed::Usage;
         }
         config = Some(PathBuf::from(&rest[index]));
@@ -163,8 +182,8 @@ fn parse_args(argv: &[OsString]) -> Parsed {
 }
 
 /// Parses the arguments after `convert`:
-/// `<INPUT|-> [--out FILE] [--address-out FILE] [--no-mtu]`, the options in
-/// any order, each at most once.
+/// `[--] <INPUT|-> [--out FILE] [--address-out FILE] [--no-mtu]`, the options
+/// in any order, each at most once.
 ///
 /// `-h`/`--help` alone prints the subcommand usage and exits 0. Anything else
 /// malformed yields [`Parsed::ConvertError`] (stderr + exit 1).
@@ -172,25 +191,36 @@ fn parse_convert(args: &[OsString]) -> Parsed {
     if args.len() == 1 && (args[0] == "-h" || args[0] == "--help") {
         return Parsed::ConvertHelp;
     }
-    let Some(first) = args.first() else {
+    let mut index = 0;
+    let allow_dash_input = if args.first().is_some_and(|arg| arg == "--") {
+        index = 1;
+        true
+    } else {
+        false
+    };
+    let Some(first) = args.get(index) else {
         return Parsed::ConvertError(
             "convert requires an input: a file, or - for standard input".to_string(),
         );
     };
-    let Some(input) = first.to_str() else {
+    let first_bytes = first.as_os_str().as_bytes();
+    if first_bytes.is_empty() {
         return Parsed::ConvertError("convert: invalid input path".to_string());
-    };
-    if input.starts_with('-') && input != "-" {
-        return Parsed::ConvertError(format!("convert: missing input (got option {input:?})"));
+    }
+    if !allow_dash_input && first_bytes.starts_with(b"-") && first_bytes != b"-" {
+        return Parsed::ConvertError(format!(
+            "convert: missing input (got option {:?})",
+            first.to_string_lossy()
+        ));
     }
 
     let mut cli = ConvertCli {
-        input: PathBuf::from(input),
+        input: PathBuf::from(first),
         out: None,
         address_out: None,
         no_mtu: false,
     };
-    let mut index = 1;
+    index += 1;
     while index < args.len() {
         let arg = &args[index];
         index += 1;
@@ -215,19 +245,27 @@ fn parse_convert(args: &[OsString]) -> Parsed {
         let Some(value) = args.get(index) else {
             return Parsed::ConvertError(format!("convert: {name} requires a file argument"));
         };
+        let value_bytes = value.as_os_str().as_bytes();
+        if value_bytes.is_empty() || value_bytes.starts_with(b"-") {
+            return Parsed::ConvertError(format!(
+                "convert: {name} requires a file argument (got option {:?})",
+                value.to_string_lossy()
+            ));
+        }
         *slot = Some(PathBuf::from(value));
         index += 1;
     }
     Parsed::Convert(cli)
 }
 
-/// Parses a decimal `u32` fd from an environment variable
-/// (`strconv.ParseUint(s, 10, 32)` from `main.go:122/165`).
+/// Parses a non-negative decimal `RawFd` (`0..=i32::MAX`) from an environment
+/// variable, rejecting signs (`+`/`-`) and values that would wrap negative.
 fn parse_fd(value: &str) -> Result<RawFd, String> {
-    value
-        .parse::<u32>()
-        .map(|fd| fd as RawFd)
-        .map_err(|_| format!("invalid file descriptor {value:?}"))
+    let digits = !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
+    match value.parse::<RawFd>() {
+        Ok(fd) if digits && fd >= 0 => Ok(fd),
+        _ => Err(format!("invalid file descriptor {value:?}")),
+    }
 }
 
 /// Go `log.Ldate|log.Ltime`-style version banner (`main.go:62`).
@@ -305,28 +343,30 @@ fn real_main(argv: &[OsString]) -> i32 {
 }
 
 // Kept for parity with Go's `printUsage` (`main.go:35-37`), extended with
-// `--config` and the Rust-only `convert` subcommand.
+// `--config`, `--version`/`-h`/`--help`, and the Rust-only `convert` subcommand.
+fn format_usage(program: &OsStr) -> String {
+    let prog = program.to_string_lossy();
+    format!(
+        "Usage: {prog} [-f/--foreground] INTERFACE-NAME [--config FILE]\n\
+         \x20      {prog} convert <INPUT|-> [--out FILE] [--address-out FILE] [--no-mtu]\n\
+         \x20      {prog} --version | -h | --help\n"
+    )
+}
+
 fn print_usage(program: &OsStr) {
-    println!(
-        "Usage: {} [-f/--foreground] INTERFACE-NAME [--config FILE]",
-        program.to_string_lossy()
-    );
-    println!(
-        "       {} convert <INPUT|-> [--out FILE] [--address-out FILE] [--no-mtu]",
-        program.to_string_lossy()
-    );
+    print!("{}", format_usage(program));
 }
 
 /// Usage text for the `convert` subcommand.
 fn convert_usage(program: &OsStr) -> String {
     format!(
         "Usage: {0} convert <INPUT|-> [--out FILE] [--address-out FILE] [--no-mtu]\n\n\
-         Converts what the AmneziaVPN app issues (a vpn:// key, an Amnezia JSON\n\
-         export or a .conf file) into a --config file: a first line mtu=N when\n\
-         the profile names an MTU, then a UAPI `set` body. INPUT - reads\n\
-         standard input. Without --out the text goes to stdout; --address-out\n\
-         writes the tunnel addresses as one line of CIDRs; --no-mtu leaves the\n\
-         MTU line out. Files are written with mode 0600.",
+         Converts a vpn:// key, an Amnezia JSON export, or a client/server .conf\n\
+         file into a --config file: a first line mtu=N when the profile names an\n\
+         MTU, then a UAPI `set` body. INPUT - reads standard input. Without --out\n\
+         the text goes to stdout; --address-out writes the tunnel addresses as one\n\
+         line of CIDRs; --no-mtu leaves the MTU line out. Files are written with\n\
+         mode 0600.",
         program.to_string_lossy()
     )
 }
@@ -708,21 +748,25 @@ fn write_stdout(text: &str) -> Result<(), String> {
         .map_err(|err| format!("failed to write stdout: {err}"))
 }
 
+const WARNING_BANNER: &str = "\
+┌──────────────────────────────────────────────────────────────┐
+│                                                              │
+│       Running amnezia-rs is not required because this        │
+│       kernel has first class support for AmneziaWG. For      │
+│       information on installing the kernel module,           │
+│       please visit:                                          │
+│ https://github.com/amnezia-vpn/amneziawg-linux-kernel-module │
+│                                                              │
+└──────────────────────────────────────────────────────────────┘
+";
+
 /// `warning()` (`main.go:39-58`). Linux only (the whole crate is Linux-only).
 #[cfg(target_os = "linux")]
 fn warning() {
     if std::env::var(ENV_WG_PROCESS_FOREGROUND).as_deref() == Ok("1") {
         return;
     }
-    eprintln!("┌──────────────────────────────────────────────────────────────┐");
-    eprintln!("│                                                              │");
-    eprintln!("│       Running amneziawg-go is not required because this      │");
-    eprintln!("│       kernel has first class support for AmneziaWG. For      │");
-    eprintln!("│       information on installing the kernel module,           │");
-    eprintln!("│       please visit:                                          │");
-    eprintln!("| https://github.com/amnezia-vpn/amneziawg-linux-kernel-module │");
-    eprintln!("│                                                              │");
-    eprintln!("└──────────────────────────────────────────────────────────────┘");
+    eprint!("{WARNING_BANNER}");
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -736,8 +780,8 @@ fn run(cli: Cli) -> i32 {
 
     // Foreground if the flag is set or the parent daemon passed
     // `WG_PROCESS_FOREGROUND=1` (`main.go:94-96`).
-    let foreground =
-        cli.foreground || std::env::var(ENV_WG_PROCESS_FOREGROUND).as_deref() == Ok("1");
+    let is_reexec_child = std::env::var(ENV_WG_PROCESS_FOREGROUND).as_deref() == Ok("1");
+    let foreground = cli.foreground || is_reexec_child;
 
     let log_level_value = std::env::var(ENV_LOG_LEVEL).ok();
     let log_level = LogLevel::from_env(log_level_value.as_deref());
@@ -749,17 +793,29 @@ fn run(cli: Cli) -> i32 {
     // The `--config` file is read and syntactically validated before the TUN
     // exists, so invalid UAPI/AWG config fails before creating interfaces or
     // daemonizing; its `mtu=` line also sets the TUN MTU, and its body is
-    // applied after `up()`, below. Without `-f` the daemonizing parent reads it
-    // here and the re-exec'd child reads it again, so the file must be a
-    // regular one: a pipe or FIFO would reach the child empty.
+    // applied after `up()`, below. Without `-f`, `daemonize()` hands the
+    // already-loaded config to the child via a private memfd (`WG_CONFIG_FD=5`)
+    // so FIFOs, process substitutions (`<(...)`), and parent/child TOCTOU are
+    // handled safely.
     let config = match &cli.config {
-        Some(path) => match load_config(path) {
-            Ok(config) => Some((path, config)),
-            Err(err) => {
-                eprintln!("amnezia-rs: {err} ({})", path.display());
-                return EXIT_SETUP_FAILED;
+        Some(path) => {
+            let loaded = if is_reexec_child {
+                match read_fd_env(ENV_WG_CONFIG_FD) {
+                    Ok(Some(fd)) => load_config_fd(fd),
+                    Ok(None) => load_config(path),
+                    Err(err) => Err(err.into()),
+                }
+            } else {
+                load_config(path)
+            };
+            match loaded {
+                Ok(config) => Some((path, config)),
+                Err(err) => {
+                    eprintln!("amnezia-rs: {err} ({})", path.display());
+                    return EXIT_SETUP_FAILED;
+                }
             }
-        },
+        }
         None => None,
     };
 
@@ -821,7 +877,13 @@ fn run(cli: Cli) -> i32 {
     // `Drop` unlinks the socket the child is listening on. Go's
     // `process.Release(); return` leaves the fds alone.
     if !foreground {
-        return match daemonize(&tun, &uapi, log_level, log_level_set) {
+        return match daemonize(
+            &tun,
+            &uapi,
+            config.as_ref().map(|(path, cfg)| (path.as_path(), cfg)),
+            log_level,
+            log_level_set,
+        ) {
             Ok(()) => std::process::exit(EXIT_SETUP_SUCCESS),
             Err(err) => {
                 logger.errorf(format_args!("Failed to daemonize: {err}"));
@@ -937,6 +999,60 @@ fn load_config(path: &Path) -> Result<ConfigFile, amnezia_rs::config::ConfigErro
     Ok(config)
 }
 
+/// Sets `FD_CLOEXEC` on `fd`.
+fn set_cloexec(fd: RawFd) -> io::Result<()> {
+    // SAFETY: `fcntl` on an open fd.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if flags & libc::FD_CLOEXEC != 0 {
+        return Ok(());
+    }
+    // SAFETY: `fcntl` on an open fd.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Reads and validates a `--config` payload inherited from the daemonizing
+/// parent via `WG_CONFIG_FD`, closing the descriptor before returning.
+fn load_config_fd(fd: RawFd) -> Result<ConfigFile, amnezia_rs::config::ConfigError> {
+    if fd < 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid config file descriptor {fd}"),
+        )
+        .into());
+    }
+    set_cloexec(fd)?;
+    // SAFETY: `fd` was passed to this re-exec'd child via `WG_CONFIG_FD` and
+    // is consumed and closed exclusively here.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let config = ConfigFile::read_file(file)?;
+    config.validate()?;
+    Ok(config)
+}
+
+/// Writes an already-validated [`ConfigFile`] into an anonymous in-memory file
+/// (`memfd_create`, `MFD_CLOEXEC`) rewound to offset 0 for hand-off to the
+/// daemonized child.
+fn stage_config_memfd(config: &ConfigFile) -> io::Result<OwnedFd> {
+    use std::io::{Seek, SeekFrom, Write};
+    // SAFETY: static NUL-terminated name; `MFD_CLOEXEC` keeps the fd out of
+    // unrelated execs until `dup_child_fds` places it on fd 5.
+    let fd = unsafe { libc::memfd_create(c"amnezia-rs-config".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just returned open and exclusively owned by `memfd_create`.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    file.write_all(config.to_text().as_bytes())?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(OwnedFd::from(file))
+}
+
 /// Whether `Tun::create_vnet` should fall back to `Tun::create` (no `IFF_VNET_HDR`).
 fn should_fallback_no_vnet(err: &io::Error) -> bool {
     matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP))
@@ -1005,11 +1121,19 @@ fn resolve_workers_from(value: Option<&str>, cpus: usize) -> io::Result<usize> {
     }
 }
 
-/// Parses a decimal `WG_WORKERS`: at least 1, at most [`MAX_WORKERS`].
+/// Parses a decimal `WG_WORKERS`: unsigned ASCII digits only, at least 1, at
+/// most [`MAX_WORKERS`].
 fn parse_workers(value: &str) -> Result<usize, String> {
-    let workers: usize = value
-        .parse()
-        .map_err(|_| format!("invalid WG_WORKERS: {value} (expected a positive integer)"))?;
+    let digits = !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
+    let workers: usize = if digits {
+        value
+            .parse()
+            .map_err(|_| format!("invalid WG_WORKERS: {value} (expected a positive integer)"))?
+    } else {
+        return Err(format!(
+            "invalid WG_WORKERS: {value} (expected a positive integer)"
+        ));
+    };
     if workers == 0 {
         return Err("invalid WG_WORKERS: must be at least 1".to_string());
     }
@@ -1044,26 +1168,56 @@ fn open_uapi(iface: &str) -> io::Result<UapiListener> {
     }
 }
 
-/// `os.StartProcess` of ourselves with fds 3/4 (`main.go:179-223`).
+/// `os.StartProcess` of ourselves with fds 3/4 (and optional config memfd on
+/// fd 5) (`main.go:179-223`).
 fn daemonize(
     tun: &Tun,
     uapi: &UapiListener,
+    config: Option<(&Path, &ConfigFile)>,
     log_level: LogLevel,
     log_level_set: bool,
 ) -> io::Result<()> {
     let exe = std::env::current_exe()?;
     let argv: Vec<OsString> = std::env::args_os().collect();
-    let mut command =
-        build_child_command(&exe, &argv, tun.fd(), uapi.fd(), log_level, log_level_set)?;
+    let staged_config = match config {
+        Some((path, cfg)) => match stage_config_memfd(cfg) {
+            Ok(fd) => Some(fd),
+            Err(err) => {
+                if std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+                    None
+                } else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "--config {} is not a regular file and memfd_create failed ({err}); \
+                             use -f/--foreground",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
+        },
+        None => None,
+    };
+    let mut command = build_child_command(
+        &exe,
+        &argv,
+        tun.fd(),
+        uapi.fd(),
+        staged_config.as_ref().map(AsRawFd::as_raw_fd),
+        log_level,
+        log_level_set,
+    )?;
     // Go's `process.Release()`: never wait, the parent exits immediately.
     let child = spawn_with_reserved_fds(&mut command)?;
     drop(child);
+    drop(staged_config);
     Ok(())
 }
 
 /// Occupies any closed descriptors `<= max_fd` with `/dev/null` (`O_CLOEXEC`)
 /// while spawning so `std::process::Command`'s internal exec-error pipe never
-/// lands on fds 3 or 4 that `dup_child_fds` overwrites in `pre_exec`.
+/// lands on fds 3..=5 that `dup_child_fds` overwrites in `pre_exec`.
 fn reserve_low_fds_through(max_fd: RawFd) -> io::Result<Vec<OwnedFd>> {
     let mut reserved = Vec::new();
     loop {
@@ -1089,7 +1243,7 @@ fn reserve_low_fds_through(max_fd: RawFd) -> io::Result<Vec<OwnedFd>> {
 }
 
 fn spawn_with_reserved_fds(command: &mut Command) -> io::Result<std::process::Child> {
-    let _reserved = reserve_low_fds_through(4)?;
+    let _reserved = reserve_low_fds_through(5)?;
     command.spawn()
 }
 
@@ -1103,8 +1257,9 @@ fn child_args(argv: &[OsString]) -> &[OsString] {
 }
 
 /// Builds the child `Command`: same argv, `WG_TUN_FD=3`, `WG_UAPI_FD=4`,
-/// `WG_PROCESS_FOREGROUND=1`, `/dev/null` stdin, and stdout/stderr kept only
-/// when `LOG_LEVEL` is set and not silent (`main.go:180-204`).
+/// optional `WG_CONFIG_FD=5`, `WG_PROCESS_FOREGROUND=1`, `/dev/null` stdin,
+/// and stdout/stderr kept only when `LOG_LEVEL` is set and not silent
+/// (`main.go:180-204`).
 ///
 /// Exposed separately from [`daemonize`] so the env/stdio wiring is unit
 /// testable without spawning.
@@ -1113,6 +1268,7 @@ fn build_child_command(
     argv: &[OsString],
     tun_fd: RawFd,
     uapi_fd: RawFd,
+    config_fd: Option<RawFd>,
     log_level: LogLevel,
     log_level_set: bool,
 ) -> io::Result<Command> {
@@ -1129,6 +1285,11 @@ fn build_child_command(
     command.args(child_args(argv));
     command.env(ENV_WG_TUN_FD, "3");
     command.env(ENV_WG_UAPI_FD, "4");
+    if config_fd.is_some() {
+        command.env(ENV_WG_CONFIG_FD, "5");
+    } else {
+        command.env_remove(ENV_WG_CONFIG_FD);
+    }
     command.env(ENV_WG_PROCESS_FOREGROUND, "1");
 
     command.stdin(Stdio::from(open_dev_null()?));
@@ -1140,7 +1301,7 @@ fn build_child_command(
         command.stderr(Stdio::from(open_dev_null()?));
     }
 
-    configure_child_fds(&mut command, tun_fd, uapi_fd);
+    configure_child_fds(&mut command, tun_fd, uapi_fd, config_fd);
     Ok(command)
 }
 
@@ -1152,16 +1313,39 @@ fn open_dev_null() -> io::Result<std::fs::File> {
         .open("/dev/null")
 }
 
-/// Registers the `pre_exec` hook that moves the inherited TUN/UAPI fds to 3/4.
+/// Registers the `pre_exec` hook that detaches the child into its own session
+/// (`setsid`) and moves the inherited TUN/UAPI (and optional config) fds to
+/// 3/4(/5).
 ///
 /// `pre_exec` forces `std::process` to use `fork`+`exec` rather than
 /// `posix_spawn`; between the two it runs only async-signal-safe syscalls.
-fn configure_child_fds(command: &mut Command, tun_fd: RawFd, uapi_fd: RawFd) {
-    // SAFETY: the closure only calls `fcntl`/`dup2`/`close` between fork and
-    // exec and allocates nothing.
+fn configure_child_fds(
+    command: &mut Command,
+    tun_fd: RawFd,
+    uapi_fd: RawFd,
+    config_fd: Option<RawFd>,
+) {
+    // SAFETY: the closure only calls `setsid`/`fcntl`/`dup2`/`close` between
+    // fork and exec and allocates nothing.
     unsafe {
-        command.pre_exec(move || dup_child_fds(tun_fd, uapi_fd));
+        command.pre_exec(move || {
+            detach_session()?;
+            dup_child_fds(tun_fd, uapi_fd, config_fd)
+        });
     }
+}
+
+/// Creates a new session for the daemonized child so closing the parent's
+/// controlling terminal / SSH session (`SIGHUP`) does not terminate it.
+fn detach_session() -> io::Result<()> {
+    // SAFETY: `setsid` is async-signal-safe and takes no arguments.
+    if unsafe { libc::setsid() } < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EPERM) {
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 /// # Safety
@@ -1180,32 +1364,67 @@ unsafe fn dup2_retry(src: RawFd, dst: RawFd) -> io::Result<()> {
     }
 }
 
-/// Child half of the re-exec: duplicate the inherited TUN/UAPI fds to 3 and 4.
+/// Child half of the re-exec: duplicate the inherited TUN/UAPI (and optional
+/// config) fds to 3, 4 (and 5) and close any non-target source descriptors.
 ///
-/// The TUN fd is opened `O_CLOEXEC` and the UAPI socket `SOCK_CLOEXEC`, but Go
-/// deliberately passes both across `exec`, so `dup2` (which clears `CLOEXEC`)
-/// is used. The sources are first moved above 8 with `F_DUPFD` so that if one
-/// source already equals 3 or 4 the two moves cannot clobber each other.
-fn dup_child_fds(tun_fd: RawFd, uapi_fd: RawFd) -> io::Result<()> {
+/// The TUN fd is opened `O_CLOEXEC`, the UAPI socket `SOCK_CLOEXEC`, and the
+/// config memfd `MFD_CLOEXEC`, so `dup2` (which clears `CLOEXEC`) passes them
+/// across `exec`. The sources are first moved above 8 with `F_DUPFD_CLOEXEC`
+/// so that if a source already equals 3, 4, or 5 the moves cannot clobber each
+/// other. Any original source fd above the active target range is closed so
+/// supervisor-inherited fds without `FD_CLOEXEC` do not leak across `exec`.
+fn dup_child_fds(tun_fd: RawFd, uapi_fd: RawFd, config_fd: Option<RawFd>) -> io::Result<()> {
     // SAFETY: fds inherited from the parent; all calls are async-signal-safe.
     unsafe {
-        let tun_tmp = libc::fcntl(tun_fd, libc::F_DUPFD, 8);
+        let tun_tmp = libc::fcntl(tun_fd, libc::F_DUPFD_CLOEXEC, 8);
         if tun_tmp < 0 {
             return Err(io::Error::last_os_error());
         }
-        let uapi_tmp = libc::fcntl(uapi_fd, libc::F_DUPFD, 8);
+        let uapi_tmp = libc::fcntl(uapi_fd, libc::F_DUPFD_CLOEXEC, 8);
         if uapi_tmp < 0 {
             let err = io::Error::last_os_error();
             libc::close(tun_tmp);
             return Err(err);
         }
+        let cfg_tmp = match config_fd {
+            Some(fd) => {
+                let tmp = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 8);
+                if tmp < 0 {
+                    let err = io::Error::last_os_error();
+                    libc::close(tun_tmp);
+                    libc::close(uapi_tmp);
+                    return Err(err);
+                }
+                Some(tmp)
+            }
+            None => None,
+        };
 
-        let result: io::Result<()> = [(tun_tmp, 3), (uapi_tmp, 4)]
-            .into_iter()
-            .try_for_each(|(src, dst)| dup2_retry(src, dst));
+        let mut result = dup2_retry(tun_tmp, 3).and_then(|()| dup2_retry(uapi_tmp, 4));
+        if let (Ok(()), Some(tmp)) = (&result, cfg_tmp) {
+            result = dup2_retry(tmp, 5);
+        }
 
         libc::close(tun_tmp);
         libc::close(uapi_tmp);
+        if let Some(tmp) = cfg_tmp {
+            libc::close(tmp);
+        }
+
+        if result.is_ok() {
+            let max_target = if config_fd.is_some() { 5 } else { 4 };
+            if tun_fd > max_target {
+                libc::close(tun_fd);
+            }
+            if uapi_fd > max_target && uapi_fd != tun_fd {
+                libc::close(uapi_fd);
+            }
+            if let Some(cfg_fd) = config_fd {
+                if cfg_fd > max_target && cfg_fd != tun_fd && cfg_fd != uapi_fd {
+                    libc::close(cfg_fd);
+                }
+            }
+        }
         result
     }
 }
@@ -1213,7 +1432,6 @@ fn dup_child_fds(tun_fd: RawFd, uapi_fd: RawFd) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::AsRawFd;
 
     fn argv(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
@@ -1322,6 +1540,59 @@ mod tests {
             parse_args(&argv(&["amnezia-rs", "awg0", "--config"])),
             Parsed::Usage
         );
+        assert_eq!(
+            parse_args(&argv(&["amnezia-rs", "awg0", "--config", "-f"])),
+            Parsed::Usage
+        );
+        assert_eq!(
+            parse_args(&argv(&["amnezia-rs", "awg0", "--config", "--help"])),
+            Parsed::Usage
+        );
+    }
+
+    #[test]
+    fn unknown_flags_are_usage_unless_preceded_by_double_dash() {
+        for bad in [
+            vec!["amnezia-rs", "--bogus"],
+            vec!["amnezia-rs", "-V"],
+            vec!["amnezia-rs", "-f", "--help"],
+            vec!["amnezia-rs", "-f", "-x"],
+            vec!["amnezia-rs", "--config", "/etc/awg.conf"],
+            vec!["amnezia-rs", "--"],
+            vec!["amnezia-rs", "-f", "--"],
+            vec!["amnezia-rs", ""],
+        ] {
+            assert_eq!(
+                parse_args(&argv(&bad)),
+                Parsed::Usage,
+                "expected Usage for {bad:?}"
+            );
+        }
+
+        // `--` explicitly permits a literal `-`-prefixed interface name.
+        assert_eq!(
+            parse_args(&argv(&["amnezia-rs", "--", "-dash0"])),
+            Parsed::Run(Cli {
+                foreground: false,
+                iface: "-dash0".to_string(),
+                config: None,
+            })
+        );
+        assert_eq!(
+            parse_args(&argv(&[
+                "amnezia-rs",
+                "-f",
+                "--",
+                "-dash0",
+                "--config",
+                "/etc/awg.conf",
+            ])),
+            Parsed::Run(Cli {
+                foreground: true,
+                iface: "-dash0".to_string(),
+                config: Some(PathBuf::from("/etc/awg.conf")),
+            })
+        );
     }
 
     #[test]
@@ -1373,16 +1644,76 @@ mod tests {
         let usage = convert_usage(OsStr::new("amnezia-rs"));
         assert!(usage.contains("--config file"), "{usage}");
         assert!(usage.contains("mtu=N"), "{usage}");
+        assert!(usage.contains("server .conf"), "{usage}");
+    }
+
+    #[test]
+    fn usage_and_warning_banner_text_are_accurate() {
+        let usage = format_usage(OsStr::new("amnezia-rs"));
+        assert!(usage.contains("--version"), "{usage}");
+        assert!(usage.contains("-h"), "{usage}");
+        assert!(usage.contains("--help"), "{usage}");
+
+        assert!(WARNING_BANNER.contains("amnezia-rs"), "{WARNING_BANNER}");
+        assert!(!WARNING_BANNER.contains("amneziawg-go"), "{WARNING_BANNER}");
+        for line in WARNING_BANNER.lines() {
+            assert_eq!(
+                line.chars().count(),
+                64,
+                "misaligned warning banner line: {line:?}"
+            );
+            assert!(
+                !line.starts_with('|') && !line.ends_with('|'),
+                "ASCII '|' border typo in line: {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn convert_accepts_non_utf8_input_and_double_dash_prefix() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let non_utf8 = OsString::from_vec(b"/tmp/profile-\xff.conf".to_vec());
+        let args = vec![
+            OsString::from("amnezia-rs"),
+            OsString::from("convert"),
+            non_utf8.clone(),
+        ];
+        assert_eq!(
+            parse_args(&args),
+            Parsed::Convert(ConvertCli {
+                input: PathBuf::from(non_utf8),
+                out: None,
+                address_out: None,
+                no_mtu: false,
+            })
+        );
+
+        assert_eq!(
+            parse_args(&argv(&["amnezia-rs", "convert", "--", "-weird.conf"])),
+            Parsed::Convert(ConvertCli {
+                input: PathBuf::from("-weird.conf"),
+                out: None,
+                address_out: None,
+                no_mtu: false,
+            })
+        );
     }
 
     #[test]
     fn convert_bad_arguments_are_errors() {
         for bad in [
             vec!["amnezia-rs", "convert"],
+            vec!["amnezia-rs", "convert", "--"],
+            vec!["amnezia-rs", "convert", ""],
             vec!["amnezia-rs", "convert", "--out"],
             vec!["amnezia-rs", "convert", "--out", "b"],
             vec!["amnezia-rs", "convert", "a.json", "extra"],
             vec!["amnezia-rs", "convert", "a.json", "--out"],
+            vec!["amnezia-rs", "convert", "a.json", "--out", "--no-mtu"],
+            vec!["amnezia-rs", "convert", "a.json", "--out", "--address-out"],
+            vec!["amnezia-rs", "convert", "a.json", "--out", "-"],
+            vec!["amnezia-rs", "convert", "a.json", "--out", ""],
             vec!["amnezia-rs", "convert", "a.json", "--out", "b", "c"],
             vec![
                 "amnezia-rs",
@@ -1394,6 +1725,14 @@ mod tests {
                 "c",
             ],
             vec!["amnezia-rs", "convert", "a.json", "--address-out"],
+            vec![
+                "amnezia-rs",
+                "convert",
+                "a.json",
+                "--address-out",
+                "--no-mtu",
+            ],
+            vec!["amnezia-rs", "convert", "a.json", "--address-out", "-h"],
             vec![
                 "amnezia-rs",
                 "convert",
@@ -1414,11 +1753,26 @@ mod tests {
 
     #[test]
     fn parse_fd_accepts_valid_and_rejects_invalid() {
+        assert_eq!(parse_fd("0").unwrap(), 0);
         assert_eq!(parse_fd("3").unwrap(), 3);
-        assert!(parse_fd("4294967295").is_ok()); // u32::MAX fits Go's ParseUint(_,_,32)
-        assert!(parse_fd("abc").is_err());
-        assert!(parse_fd("-1").is_err());
-        assert!(parse_fd("4294967296").is_err());
+        assert_eq!(parse_fd("2147483647").unwrap(), i32::MAX);
+        for bad in [
+            "",
+            "+3",
+            "+0",
+            " 3",
+            "3 ",
+            "abc",
+            "-1",
+            "2147483648",
+            "4294967295",
+            "4294967296",
+        ] {
+            assert!(
+                parse_fd(bad).is_err(),
+                "expected parse_fd to reject {bad:?}"
+            );
+        }
     }
 
     #[test]
@@ -1478,11 +1832,13 @@ mod tests {
         assert_eq!(resolve_workers_from(Some("1"), 8).unwrap(), 1);
         assert_eq!(resolve_workers_from(Some("12"), 2).unwrap(), 12);
         assert_eq!(resolve_workers_from(Some("64"), 2).unwrap(), MAX_WORKERS);
-        // Rejects zero / too many / non-numeric / negative.
-        assert!(resolve_workers_from(Some("0"), 8).is_err());
-        assert!(resolve_workers_from(Some("65"), 8).is_err());
-        assert!(resolve_workers_from(Some("four"), 8).is_err());
-        assert!(resolve_workers_from(Some("-1"), 8).is_err());
+        // Rejects zero / too many / non-numeric / signed.
+        for bad in ["0", "65", "four", "-1", "+1", "+2", " 2"] {
+            assert!(
+                resolve_workers_from(Some(bad), 8).is_err(),
+                "expected WG_WORKERS={bad:?} to be rejected"
+            );
+        }
     }
 
     #[test]
@@ -1534,6 +1890,7 @@ mod tests {
             &argv(&["amnezia-rs", "-f", "awg0"]),
             -1,
             -1,
+            None,
             LogLevel::Error,
             false,
         )
@@ -1549,6 +1906,7 @@ mod tests {
             .collect();
         assert_eq!(envs.get(ENV_WG_TUN_FD).unwrap().as_deref(), Some("3"));
         assert_eq!(envs.get(ENV_WG_UAPI_FD).unwrap().as_deref(), Some("4"));
+        assert_eq!(envs.get(ENV_WG_CONFIG_FD).unwrap().as_deref(), None);
         assert_eq!(
             envs.get(ENV_WG_PROCESS_FOREGROUND).unwrap().as_deref(),
             Some("1")
@@ -1557,6 +1915,127 @@ mod tests {
         // Only `argv[1..]`; `argv[0]` is set via `arg0` (not inspectable here).
         let args: Vec<_> = command.get_args().collect();
         assert_eq!(args, argv(&["-f", "awg0"]));
+
+        // When a staged config memfd is supplied, WG_CONFIG_FD=5 is passed.
+        let with_cfg = build_child_command(
+            Path::new("/usr/bin/amnezia-rs"),
+            &argv(&["amnezia-rs", "awg0", "--config", "/dev/fd/63"]),
+            -1,
+            -1,
+            Some(9),
+            LogLevel::Error,
+            false,
+        )
+        .unwrap();
+        let cfg_env = with_cfg
+            .get_envs()
+            .find(|(k, _)| *k == OsStr::new(ENV_WG_CONFIG_FD))
+            .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+        assert_eq!(cfg_env.as_deref(), Some("5"));
+    }
+
+    #[test]
+    fn stage_config_memfd_and_load_config_fd_round_trip() {
+        use std::os::fd::IntoRawFd;
+
+        let raw = format!("mtu=1380\nprivate_key={}\n", "11".repeat(32));
+        let cfg = ConfigFile::parse(&raw).unwrap();
+        let memfd = stage_config_memfd(&cfg).unwrap();
+        // Verify MFD_CLOEXEC was set on creation.
+        // SAFETY: `memfd` is an open owned descriptor.
+        let flags = unsafe { libc::fcntl(memfd.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+
+        let loaded = load_config_fd(memfd.into_raw_fd()).unwrap();
+        assert_eq!(loaded, cfg);
+        assert!(load_config_fd(-1).is_err());
+    }
+
+    #[test]
+    fn daemon_child_detaches_session_maps_fds_and_closes_non_target_sources() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+
+        let (tun, mut tun_peer) = UnixStream::pair().unwrap();
+        let (uapi, mut uapi_peer) = UnixStream::pair().unwrap();
+        tun_peer.write_all(b"TUN\n").unwrap();
+        tun_peer.shutdown(std::net::Shutdown::Write).unwrap();
+        uapi_peer.write_all(b"UAPI\n").unwrap();
+        uapi_peer.shutdown(std::net::Shutdown::Write).unwrap();
+
+        let raw_cfg = format!("mtu=1400\nprivate_key={}\n", "22".repeat(32));
+        let cfg = ConfigFile::parse(&raw_cfg).unwrap();
+        let cfg_memfd = stage_config_memfd(&cfg).unwrap();
+
+        // Duplicate `tun` to an fd > 5 with FD_CLOEXEC cleared to verify
+        // `dup_child_fds` closes non-target source descriptors before exec.
+        // SAFETY: `tun` is open; `src_tun` is wrapped in `OwnedFd` right below.
+        let src_tun = unsafe {
+            let fd = libc::fcntl(tun.as_raw_fd(), libc::F_DUPFD, 12);
+            assert!(fd >= 12);
+            OwnedFd::from_raw_fd(fd)
+        };
+        let leaked_fd_num = src_tun.as_raw_fd();
+
+        // SAFETY: `getsid(0)` has no preconditions.
+        let parent_sid = unsafe { libc::getsid(0) };
+        assert!(parent_sid > 0);
+
+        let script = format!(
+            "read t <&3; read u <&4; c=$(cat <&5); \
+             if [ -e /proc/$$/fd/{leaked_fd_num} ]; then leaked=YES; else leaked=NO; fi; \
+             stat=$(cat /proc/$$/stat); \
+             printf '%s|%s|%s|%s|%s' \"$t\" \"$u\" \"$leaked\" \"$c\" \"$stat\""
+        );
+        let mut command = build_child_command(
+            Path::new("/bin/sh"),
+            &argv(&["amnezia-rs", "-c", &script]),
+            src_tun.as_raw_fd(),
+            uapi.as_raw_fd(),
+            Some(cfg_memfd.as_raw_fd()),
+            LogLevel::Error,
+            true,
+        )
+        .unwrap();
+        command.stdout(Stdio::piped());
+        command.stderr(Stdio::piped());
+        let output = spawn_with_reserved_fds(&mut command)
+            .unwrap()
+            .wait_with_output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child failed: status={:?} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let parts: Vec<&str> = stdout.splitn(5, '|').collect();
+        assert_eq!(parts.len(), 5, "unexpected output: {stdout:?}");
+        assert_eq!(parts[0], "TUN");
+        assert_eq!(parts[1], "UAPI");
+        assert_eq!(
+            parts[2], "NO",
+            "source fd {leaked_fd_num} must be closed before exec"
+        );
+        assert_eq!(parts[3], raw_cfg.trim_end_matches('\n'));
+
+        // Parse `(pid, sid)` from `/proc/self/stat`: fields after closing `)`
+        // are state(0), ppid(1), pgrp(2), session(3).
+        let stat = parts[4];
+        let pid_str = stat.split_whitespace().next().unwrap();
+        let after_comm = stat.rsplit_once(')').unwrap().1;
+        let fields: Vec<&str> = after_comm.split_whitespace().collect();
+        let child_pid: libc::pid_t = pid_str.parse().unwrap();
+        let child_sid: libc::pid_t = fields[3].parse().unwrap();
+        assert_eq!(
+            child_sid, child_pid,
+            "daemonized child must be its own session leader (setsid)"
+        );
+        assert_ne!(
+            child_sid, parent_sid,
+            "daemonized child must be detached from parent's session"
+        );
     }
 
     /// Proves the `pre_exec` hook lands the inherited TUN/UAPI fds on 3 and 4
@@ -1580,7 +2059,7 @@ mod tests {
         command
             .arg("-c")
             .arg("read t <&3; read u <&4; printf '%s:%s' \"$t\" \"$u\"");
-        configure_child_fds(&mut command, tun.as_raw_fd(), uapi.as_raw_fd());
+        configure_child_fds(&mut command, tun.as_raw_fd(), uapi.as_raw_fd(), None);
         let output = command.output().unwrap();
         assert!(output.status.success(), "child failed: {output:?}");
         assert_eq!(
@@ -1607,6 +2086,7 @@ mod tests {
             &argv(&["amnezia-rs", "-c", script]),
             tun.as_raw_fd(),
             uapi.as_raw_fd(),
+            None,
             LogLevel::Error,
             true,
         )
