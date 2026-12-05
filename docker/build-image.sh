@@ -40,7 +40,7 @@ meta="${AWG_IMAGE_META:-$here/amnezia-rs-image.meta}"
 ctx=""
 conf="${AWG_CONF:-}"
 addr_file="${AWG_ADDR_FILE:-}"
-version="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo/Cargo.toml" | head -n 1)"
+version="$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["package"]["version"])' "$repo/Cargo.toml")"
 revision="$(git -C "$repo" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 image_source="${AWG_IMAGE_SOURCE:-https://github.com/br0adcast/amnezia-rs}"
 

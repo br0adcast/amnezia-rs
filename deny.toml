@@ -4,6 +4,9 @@ all-features = true
 exclude-dev = false
 exclude-unpublished = false
 
+[advisories]
+yanked = "deny"
+
 [licenses]
 include-dev = true
 include-build = true

@@ -55,14 +55,14 @@ BANNED_CRATES = frozenset(
 # Any new crate with a `custom-build` target fails CI until audited.
 ALLOWED_BUILD_SCRIPTS = frozenset(
     {
-        "curve25519-dalek",
-        "getrandom",
-        "libc",
-        "proc-macro2",
-        "quote",
-        "serde_core",
-        "serde_json",
-        "zmij",
+        ("curve25519-dalek", "5.1.0"),
+        ("getrandom", "0.4.3"),
+        ("libc", "0.2.189"),
+        ("proc-macro2", "1.0.107"),
+        ("quote", "1.0.47"),
+        ("serde_core", "1.0.229"),
+        ("serde_json", "1.0.151"),
+        ("zmij", "1.0.23"),
     }
 )
 
@@ -83,7 +83,7 @@ def check_metadata(meta: dict, label: str) -> list[str]:
             "custom-build" in target.get("kind", [])
             for target in pkg.get("targets", [])
         )
-        if has_build_script and name not in ALLOWED_BUILD_SCRIPTS:
+        if has_build_script and (name, version) not in ALLOWED_BUILD_SCRIPTS:
             violations.append(
                 f"{label}: unaudited build.rs (custom-build) in crate {name} {version}"
             )
@@ -139,6 +139,18 @@ def run_self_test() -> None:
         ]
     }
     assert check_metadata(unaudited_build_rs, "build-rs"), "unaudited build.rs must fail"
+
+    bumped_allowlisted = {
+        "packages": [
+            {
+                "name": "libc",
+                "version": "9.9.9",
+                "links": None,
+                "targets": [{"kind": ["lib"]}, {"kind": ["custom-build"]}],
+            }
+        ]
+    }
+    assert check_metadata(bumped_allowlisted, "bumped"), "version bump of allowlisted build.rs must fail"
 
     print("check-pure-rust.py: self-test ok")
 

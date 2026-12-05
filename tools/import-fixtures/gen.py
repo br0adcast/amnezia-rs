@@ -7,10 +7,13 @@ what `amnezia-rs convert` must make of every one of them. The keys are
 test-only byte patterns: never use them for anything real.
 
     python3 tools/import-fixtures/gen.py
+    python3 tools/import-fixtures/gen.py --check
 """
+import argparse
 import base64
 import json
 import pathlib
+import sys
 import zlib
 
 OUT = pathlib.Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "import"
@@ -166,8 +169,33 @@ def fixtures():
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Generate or verify import fixtures.")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Verify committed fixtures match generated output without writing files.",
+    )
+    args = parser.parse_args()
+
+    expected = fixtures()
+    if args.check:
+        errors = []
+        for name, text in expected.items():
+            path = OUT / name
+            if not path.is_file():
+                errors.append(f"missing fixture: {path}")
+                continue
+            if path.read_bytes() != text.encode("utf-8"):
+                errors.append(f"mismatch: {path}")
+        if errors:
+            for err in errors:
+                print(f"ERROR: {err}", file=sys.stderr)
+            sys.exit(1)
+        print("import-fixtures: ok")
+        return
+
     OUT.mkdir(parents=True, exist_ok=True)
-    for name, text in fixtures().items():
+    for name, text in expected.items():
         (OUT / name).write_text(text)
         print(f"wrote {OUT / name}")
 

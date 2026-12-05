@@ -8,6 +8,10 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd)
 entry="$here/../../docker/entrypoint.sh"
 if [ "$(id -u)" = 0 ]; then
+    if [ "${AWG_REQUIRE_NONROOT:-0}" = 1 ] || [ "${CI:-}" = true ]; then
+        echo "FAIL: must run as a non-root user"
+        exit 1
+    fi
     echo "skip: run this as a user other than root"
     exit 0
 fi

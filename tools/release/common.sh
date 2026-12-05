@@ -10,7 +10,7 @@ release_targets="amd64:x86_64-unknown-linux-musl arm64:aarch64-unknown-linux-mus
 # is the version in Cargo.toml.
 check_version() {
     local want="${1#v}" have
-    have="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo/Cargo.toml" | head -n 1)"
+    have="$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["package"]["version"])' "$repo/Cargo.toml")"
     if [ "$want" != "$have" ]; then
         echo "ERROR: release version $want does not match Cargo.toml ($have)" >&2
         return 1
