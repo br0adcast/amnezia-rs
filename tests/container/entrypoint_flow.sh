@@ -350,5 +350,60 @@ check "uapi transfer+remove: transferred then removed skipped" 0 "$(grep -c '192
 check_has "uapi transfer+remove: cross-peer remove ignored" "route replace 10.88.0.0/24 dev awgflow0" "$FLOW_DIR/routes.uapi_transfer"
 check "uapi transfer+remove: update_only nonexistent peer skipped" 0 "$(grep -c '10.77.0.0/24' "$FLOW_DIR/routes.uapi_transfer" || true)"
 
+# Issue #39: Canonical IPv4/IPv6 CIDR normalization in AllowedIPs add/remove
+# and ownership transfer across equivalent spellings, uppercase hex, host bits,
+# and IPv4-embedded IPv6 forms.
+flow_v4=1
+flow_v6=1
+printf 'private_key=x\npublic_key=p1\nendpoint=198.51.100.7:51820\nallowed_ip=2001:0db8:0:0::/64\nallowed_ip=-2001:db8::/64\nallowed_ip=2001:DB8:0001::1/64\nallowed_ip=-2001:db8:1::/64\nallowed_ip=192.0.2.5/24\nallowed_ip=-192.0.2.0/24\nallowed_ip=::ffff:192.0.2.5/120\nallowed_ip=-::ffff:c000:200/120\nallowed_ip=2001:0db8:0002:0:0:0:0:5/64\nallowed_ip=2001:db8:ffff::/33\nallowed_ip=2001:db8:0:0:1:0:0:1/128\nallowed_ip=198.51.100.77/24\nallowed_ip=10.255.255.255/9\nallowed_ip=2001:0db8:0003::/64\npublic_key=p2\nallowed_ip=2001:db8:3::/64\npublic_key=p2\nremove=true\n' \
+    > "$FLOW_DIR/uapi_norm_cidr.conf"
+: > "$FLOW_DIR/routes.uapi_norm_cidr"
+start uapi_norm_cidr AWG_CONF="$FLOW_DIR/uapi_norm_cidr.conf" AWG_ADDR="10.8.1.2/32 fd00::2/128" FLOW_ROUTES="$FLOW_DIR/routes.uapi_norm_cidr"
+check_has "uapi norm CIDR: exit code" "rc=0" "$FLOW_DIR/uapi_norm_cidr"
+check "uapi norm CIDR: expanded v6 removed by compact" 0 "$(grep -Ec '2001:(0*db8:0:0|db8)::/64' "$FLOW_DIR/routes.uapi_norm_cidr" || true)"
+check "uapi norm CIDR: uppercase+host-bit v6 removed" 0 "$(grep -c '2001:.*1::' "$FLOW_DIR/routes.uapi_norm_cidr" || true)"
+check "uapi norm CIDR: host-bit v4 removed" 0 "$(grep -c '192\.0\.2\.' "$FLOW_DIR/routes.uapi_norm_cidr" || true)"
+check "uapi norm CIDR: embedded-v4 v6 removed" 0 "$(grep -c 'ffff:' "$FLOW_DIR/routes.uapi_norm_cidr" || true)"
+check "uapi norm CIDR: transferred equivalent v6 removed with p2" 0 "$(grep -c '2001:.*3::' "$FLOW_DIR/routes.uapi_norm_cidr" || true)"
+check_has "uapi norm CIDR: kept v6 emitted canonically" "route replace 2001:db8:2::/64 dev awgflow0" "$FLOW_DIR/routes.uapi_norm_cidr"
+check_has "uapi norm CIDR: partial-word v6 masked" "route replace 2001:db8:8000::/33 dev awgflow0" "$FLOW_DIR/routes.uapi_norm_cidr"
+check_has "uapi norm CIDR: RFC 5952 leftmost tie-break" "route replace 2001:db8::1:0:0:1/128 dev awgflow0" "$FLOW_DIR/routes.uapi_norm_cidr"
+check_has "uapi norm CIDR: kept v4 emitted canonically" "route replace 198.51.100.0/24 dev awgflow0" "$FLOW_DIR/routes.uapi_norm_cidr"
+check_has "uapi norm CIDR: partial-octet v4 masked" "route replace 10.128.0.0/9 dev awgflow0" "$FLOW_DIR/routes.uapi_norm_cidr"
+
+# Issue #37: Expanded IPv6 and non-canonical IPv4 default prefixes must go
+# through fail-closed default-route handling, never the ordinary route path.
+flow_v4=1
+flow_v6=1
+printf 'private_key=x\npublic_key=y\nendpoint=198.51.100.7:51820\nallowed_ip=1.2.3.4/0\nallowed_ip=0:0:0:0:0:0:0:0/0\n' \
+    > "$FLOW_DIR/v4ep_expanded_dual.conf"
+: > "$FLOW_DIR/routes.v4ep_expanded_dual"
+start v4ep_expanded_dual AWG_CONF="$FLOW_DIR/v4ep_expanded_dual.conf" AWG_ADDR="10.8.1.2/32 fd00::2/128" FLOW_ROUTES="$FLOW_DIR/routes.v4ep_expanded_dual"
+check_has "expanded default dual: exit code" "rc=0" "$FLOW_DIR/v4ep_expanded_dual"
+check_has "expanded default dual: flushes IPv4 default" "route del default" "$FLOW_DIR/routes.v4ep_expanded_dual"
+check_has "expanded default dual: flushes IPv6 default" "-6 route del default" "$FLOW_DIR/routes.v4ep_expanded_dual"
+check_has "expanded default dual: installs 0.0.0.0/0" "route replace 0.0.0.0/0 dev awgflow0" "$FLOW_DIR/routes.v4ep_expanded_dual"
+check_has "expanded default dual: installs ::/0" "-6 route replace ::/0 dev awgflow0" "$FLOW_DIR/routes.v4ep_expanded_dual"
+check_lacks "expanded default dual: no raw expanded route" "0:0:0:0:0:0:0:0/0" "$FLOW_DIR/routes.v4ep_expanded_dual"
+
+flow_v4=1
+flow_v6=0
+printf 'private_key=x\npublic_key=y\nendpoint=198.51.100.7:51820\nallowed_ip=0.0.0.0/0\nallowed_ip=::0/0\n' \
+    > "$FLOW_DIR/v4only_expanded_v6def.conf"
+: > "$FLOW_DIR/routes.v4only_expanded_v6def"
+start v4only_expanded_v6def AWG_CONF="$FLOW_DIR/v4only_expanded_v6def.conf" AWG_ADDR="10.8.1.2/32" FLOW_ROUTES="$FLOW_DIR/routes.v4only_expanded_v6def"
+check_has "v4only + ::0/0: exit code" "rc=0" "$FLOW_DIR/v4only_expanded_v6def"
+check_has "v4only + ::0/0: flushes IPv6 default" "-6 route del default" "$FLOW_DIR/routes.v4only_expanded_v6def"
+check_has "v4only + ::0/0: blocks IPv6 default" "-6 route replace unreachable ::/0" "$FLOW_DIR/routes.v4only_expanded_v6def"
+
+printf 'private_key=x\npublic_key=y\nendpoint=198.51.100.7:51820\nallowed_ip=192.0.2.0/24\nallowed_ip=0:0:0:0:0:0:0:0/0\nallowed_ip=-::/0\n' \
+    > "$FLOW_DIR/expanded_v6def_removed.conf"
+: > "$FLOW_DIR/routes.expanded_v6def_removed"
+start expanded_v6def_removed AWG_CONF="$FLOW_DIR/expanded_v6def_removed.conf" AWG_ADDR="10.8.1.2/32" FLOW_ROUTES="$FLOW_DIR/routes.expanded_v6def_removed"
+check_has "expanded default removed by -::/0: exit code" "rc=0" "$FLOW_DIR/expanded_v6def_removed"
+check_lacks "expanded default removed by -::/0: no v6 default flush" "-6 route del default" "$FLOW_DIR/routes.expanded_v6def_removed"
+check_lacks "expanded default removed by -::/0: no v6 route" "::/0" "$FLOW_DIR/routes.expanded_v6def_removed"
+check_lacks "expanded default removed by -::/0: no raw expanded v6 route" "0:0:0:0:0:0:0:0/0" "$FLOW_DIR/routes.expanded_v6def_removed"
+
 rm -rf "$FLOW_DIR"
 exit "$failed"

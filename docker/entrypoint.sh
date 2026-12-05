@@ -152,11 +152,154 @@ uapi_trailing_content() {
 
 # Prints effective allowed_ip values from the active UAPI block (before the
 # first blank line), mirroring src/ipc.rs apply_peer semantics in encounter
-# order: tracks per-peer ownership across repeated public_key= blocks, applies
-# allowed_ip=<prefix>, allowed_ip=-<prefix>, replace_allowed_ips=true,
-# remove=true, replace_peers=true, and update_only=true.
+# order: canonicalizes IPv4/IPv6 CIDR prefixes (masking host bits and RFC 5952
+# IPv6 compression), tracks per-peer ownership across repeated public_key=
+# blocks, and applies allowed_ip=<prefix>, allowed_ip=-<prefix>,
+# replace_allowed_ips=true, remove=true, replace_peers=true, and
+# update_only=true.
 uapi_active_allowed_ips() {
     awk '
+        function hex16(s,    i, c, v, pos) {
+            if (length(s) < 1 || length(s) > 4 || s !~ /^[0-9a-f]+$/) return -1
+            v = 0
+            for (i = 1; i <= length(s); i++) {
+                c = substr(s, i, 1)
+                pos = index("0123456789abcdef", c)
+                v = v * 16 + (pos - 1)
+            }
+            return v
+        }
+        function parse_v4_octets(addr, oct,    n, i, v) {
+            n = split(addr, oct, ".")
+            if (n != 4) return 0
+            for (i = 1; i <= 4; i++) {
+                if (oct[i] !~ /^[0-9]+$/) return 0
+                if (length(oct[i]) > 1 && substr(oct[i], 1, 1) == "0") return 0
+                v = oct[i] + 0
+                if (v < 0 || v > 255) return 0
+                oct[i] = v
+            }
+            return 1
+        }
+        function norm_ipv4(addr, plen_s,    oct, plen, rem, i, step, k) {
+            if (plen_s !~ /^[0-9]+$/) return ""
+            plen = plen_s + 0
+            if (plen < 0 || plen > 32) return ""
+            if (!parse_v4_octets(addr, oct)) return ""
+            rem = plen
+            for (i = 1; i <= 4; i++) {
+                if (rem >= 8) {
+                    rem -= 8
+                } else if (rem <= 0) {
+                    oct[i] = 0
+                } else {
+                    step = 1
+                    for (k = 0; k < 8 - rem; k++) step *= 2
+                    oct[i] = int(oct[i] / step) * step
+                    rem = 0
+                }
+            }
+            return oct[1] "." oct[2] "." oct[3] "." oct[4] "/" plen
+        }
+        function norm_ipv6(addr, plen_s,    plen, last_c, i, prefix, v4part, oct, hi, lo, dbl, left, right, lg, rg, ln, rn, w, v, rem, step, k, best_s, best_l, cur_s, cur_l, out) {
+            if (plen_s !~ /^[0-9]+$/) return ""
+            plen = plen_s + 0
+            if (plen < 0 || plen > 128) return ""
+            addr = tolower(addr)
+            if (index(addr, ".") > 0) {
+                last_c = 0
+                for (i = length(addr); i >= 1; i--) {
+                    if (substr(addr, i, 1) == ":") { last_c = i; break }
+                }
+                if (last_c == 0) return ""
+                prefix = substr(addr, 1, last_c)
+                v4part = substr(addr, last_c + 1)
+                if (!parse_v4_octets(v4part, oct)) return ""
+                hi = oct[1] * 256 + oct[2]
+                lo = oct[3] * 256 + oct[4]
+                addr = prefix sprintf("%x:%x", hi, lo)
+            }
+            dbl = index(addr, "::")
+            if (dbl > 0) {
+                left = substr(addr, 1, dbl - 1)
+                right = substr(addr, dbl + 2)
+                if (index(right, "::") > 0) return ""
+                if (left != "" && substr(left, length(left), 1) == ":") return ""
+                if (right != "" && substr(right, 1, 1) == ":") return ""
+                ln = (left == "" ? 0 : split(left, lg, ":"))
+                rn = (right == "" ? 0 : split(right, rg, ":"))
+                if (ln + rn > 7) return ""
+                for (i = 1; i <= 8; i++) w[i] = 0
+                for (i = 1; i <= ln; i++) {
+                    v = hex16(lg[i])
+                    if (v < 0) return ""
+                    w[i] = v
+                }
+                for (i = 1; i <= rn; i++) {
+                    v = hex16(rg[i])
+                    if (v < 0) return ""
+                    w[8 - rn + i] = v
+                }
+            } else {
+                ln = split(addr, lg, ":")
+                if (ln != 8) return ""
+                for (i = 1; i <= 8; i++) {
+                    v = hex16(lg[i])
+                    if (v < 0) return ""
+                    w[i] = v
+                }
+            }
+            rem = plen
+            for (i = 1; i <= 8; i++) {
+                if (rem >= 16) {
+                    rem -= 16
+                } else if (rem <= 0) {
+                    w[i] = 0
+                } else {
+                    step = 1
+                    for (k = 0; k < 16 - rem; k++) step *= 2
+                    w[i] = int(w[i] / step) * step
+                    rem = 0
+                }
+            }
+            best_s = 0; best_l = 0; cur_s = 0; cur_l = 0
+            for (i = 1; i <= 8; i++) {
+                if (w[i] == 0) {
+                    if (cur_l == 0) cur_s = i
+                    cur_l++
+                    if (cur_l > best_l) {
+                        best_s = cur_s
+                        best_l = cur_l
+                    }
+                } else {
+                    cur_l = 0
+                }
+            }
+            out = ""
+            i = 1
+            while (i <= 8) {
+                if (best_l >= 2 && i == best_s) {
+                    out = (out == "" ? "::" : out "::")
+                    i += best_l
+                } else {
+                    if (out != "" && substr(out, length(out), 1) != ":") {
+                        out = out ":"
+                    }
+                    out = out sprintf("%x", w[i])
+                    i++
+                }
+            }
+            return out "/" plen
+        }
+        function norm_cidr(s,    parts, res) {
+            if (split(s, parts, "/") != 2) return s
+            if (index(parts[1], ":") > 0) {
+                res = norm_ipv6(parts[1], parts[2])
+            } else {
+                res = norm_ipv4(parts[1], parts[2])
+            }
+            return (res != "" ? res : s)
+        }
         function clear_peer_prefixes(pk,    pfx) {
             for (pfx in owner) {
                 if (owner[pfx] == pk) delete owner[pfx]
@@ -229,13 +372,16 @@ uapi_active_allowed_ips() {
             val = substr($0, 12)
             if (val == "") next
             if (!has_block) { cur = "__default__"; has_block = 1 }
-            b_ops_n++
             if (substr(val, 1, 1) == "-") {
+                val = substr(val, 2)
+                if (val == "") next
+                b_ops_n++
                 b_op_kind[b_ops_n] = "remove"
-                b_op_val[b_ops_n] = substr(val, 2)
+                b_op_val[b_ops_n] = norm_cidr(val)
             } else {
+                b_ops_n++
                 b_op_kind[b_ops_n] = "add"
-                b_op_val[b_ops_n] = val
+                b_op_val[b_ops_n] = norm_cidr(val)
             }
             next
         }
