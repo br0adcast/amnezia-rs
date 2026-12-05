@@ -142,11 +142,8 @@ fn build_handshake_datagram_bounded(
     let cfg = HeaderConfig::with_udp_window(params, udp_window);
     let pad = cfg.padding_len(kind);
     let base_len = pad + message.len();
-    let mut max_trailer = MAX_UDP_PAYLOAD_V4.saturating_sub(base_len);
-    if let Some(cap) = max_wire_len {
-        max_trailer = max_trailer.min(cap.saturating_sub(base_len));
-    }
-    let trailer_len = cfg.trailer_len_random(kind, message.len()).min(max_trailer);
+    let wire_cap = max_wire_len.map_or(MAX_UDP_PAYLOAD_V4, |cap| cap.min(MAX_UDP_PAYLOAD_V4));
+    let trailer_len = cfg.bounded_trailer_len_random(kind, message.len(), wire_cap);
 
     let mut buf = vec![0u8; base_len + trailer_len];
     fill_crypto_random(&mut buf[..pad]);
@@ -568,9 +565,6 @@ fn finish_send<S: Sink>(
             false
         }
         Err(err) => {
-            if err.raw_os_error() == Some(libc::EMSGSIZE) {
-                peer.set_udp_window(DEFAULT_UDP_WINDOW);
-            }
             io.logger.errorf(format_args!(
                 "{} - Failed to send data packets: {err}",
                 PeerName(peer_key)
@@ -624,17 +618,19 @@ fn send_buffers(
         }
     }
     let source = endpoint.src();
-    let result = if wait_on_wouldblock {
-        bind.send_grouped(buffers, group_starts, &mut endpoint)
-    } else {
-        bind.send_grouped_nonblocking(buffers, group_starts, &mut endpoint)
-    };
+    let outcome =
+        bind.send_grouped_with_status(buffers, group_starts, &mut endpoint, wait_on_wouldblock);
     if let (Some(peer), Some(refused)) = (peer, source.filter(|_| endpoint.src().is_none())) {
         if peer.drop_refused_src(refused) {
             log_cleared_sticky_source(logger, peer, refused, "the kernel would not send from it");
         }
     }
-    let whole = result? == buffers.len();
+    if outcome.emsgsize {
+        if let Some(peer) = peer {
+            peer.set_udp_window(DEFAULT_UDP_WINDOW);
+        }
+    }
+    let whole = outcome.result? == buffers.len();
     if whole {
         if let Some(peer) = peer {
             peer.add_tx_bytes(buffers.iter().map(|b| b.len() as u64).sum());
@@ -2991,5 +2987,157 @@ mod tests {
             start.elapsed() < std::time::Duration::from_secs(2),
             "wait_for_job stalled after worker panic"
         );
+    }
+
+    #[test]
+    fn emsgsize_resets_peer_udp_window_on_single_partial_and_handshake_sends() {
+        let (a, _a_port) = UdpBind::open(0).unwrap();
+        let (b, b_port) = UdpBind::open(0).unwrap();
+        let (peer, endpoint) = peer_towards(b_port, None);
+        let oversized = vec![0xab; MAX_UDP_PAYLOAD_V4 + 3];
+
+        // 1. Single-packet EMSGSIZE resets peer.udp_window back to DEFAULT_UDP_WINDOW.
+        peer.set_udp_window(1400);
+        let err = send_buffers(
+            Some(&a),
+            false,
+            Some(&peer),
+            std::slice::from_ref(&oversized),
+            &[],
+            &endpoint,
+            Logger::new(),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EMSGSIZE));
+        assert_eq!(
+            peer.udp_window(),
+            DEFAULT_UDP_WINDOW,
+            "single-packet EMSGSIZE must reset udp_window"
+        );
+
+        // 2. Partial-batch EMSGSIZE (`[small, oversized]` where packet 0 leaves
+        //    and packet 1 hits EMSGSIZE) returns Ok(false) AND still resets udp_window.
+        peer.set_udp_window(1400);
+        let whole = send_buffers(
+            Some(&a),
+            false,
+            Some(&peer),
+            &[vec![0x11; 64], oversized.clone()],
+            &[],
+            &endpoint,
+            Logger::new(),
+            false,
+        )
+        .unwrap();
+        assert!(!whole, "partial batch must report whole=false");
+        assert_eq!(
+            peer.udp_window(),
+            DEFAULT_UDP_WINDOW,
+            "partial-batch EMSGSIZE must reset udp_window"
+        );
+        // Drain the first datagram that succeeded.
+        next_sender(&b);
+
+        // 3. Handshake sends via `send_peer_buffers` (and `send_handshake_initiation`
+        //    when junk leaves first and the initiation hits EMSGSIZE) also reset udp_window.
+        let (bind_dev, _) = UdpBind::open(0).unwrap();
+        let mut device = Device::new(None, Some(bind_dev), Logger::new());
+        let dev_priv = crate::crypto::PrivateKey::from_bytes([0x31u8; 32]);
+        let peer_pub = crate::crypto::PrivateKey::from_bytes([0x32u8; 32]).public_key();
+        device.set_private_key(dev_priv);
+        device.new_peer(peer_pub).unwrap();
+        device
+            .lookup_peer(&peer_pub)
+            .unwrap()
+            .set_endpoint(endpoint.clone());
+        device.up().unwrap();
+
+        // Direct `send_peer_buffers` single-packet and partial-batch EMSGSIZE.
+        device.lookup_peer(&peer_pub).unwrap().set_udp_window(1450);
+        let err = device
+            .send_peer_buffers(&peer_pub, std::slice::from_ref(&oversized), &endpoint)
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EMSGSIZE));
+        assert_eq!(
+            device.lookup_peer(&peer_pub).unwrap().udp_window(),
+            DEFAULT_UDP_WINDOW
+        );
+
+        // Full `send_handshake_initiation` partial-batch EMSGSIZE: junk leaves,
+        // oversized initiation (bypassing validation via `params_mut`) hits EMSGSIZE.
+        {
+            let p = device.params_mut();
+            p.jc = 1;
+            p.jmin = 40;
+            p.jmax = 40;
+            p.s1 = (MAX_UDP_PAYLOAD_V4 - MESSAGE_INITIATION_SIZE + 4) as u32;
+        }
+        device.lookup_peer(&peer_pub).unwrap().set_udp_window(1450);
+        device.send_handshake_initiation(&peer_pub, false);
+        assert_eq!(
+            device.lookup_peer(&peer_pub).unwrap().udp_window(),
+            DEFAULT_UDP_WINDOW,
+            "handshake initiation EMSGSIZE must reset udp_window"
+        );
+        next_sender(&b);
+    }
+
+    #[test]
+    fn plan_seal_with_mtu_caps_udp_window_and_ignores_over_max_wire() {
+        use crate::device::peer::MAX_UDP_WINDOW;
+
+        let mut params = AwgParams::default();
+        params.s4 = 20;
+        params.random_trailers = true;
+
+        let mut device = Device::new(None, None, Logger::new());
+        *device.params_mut() = params.clone();
+        let peer_key = PublicKey::from_bytes([0x88u8; 32]);
+        device.new_peer(peer_key).unwrap();
+        let peer = device.peers.get(&peer_key).unwrap();
+        peer.set_endpoint(Endpoint::parse("192.0.2.1:51820").unwrap());
+        peer.keypairs_mut().rotate(
+            Keypair::from_derived(
+                &DerivedKeypair {
+                    send_key: [0x11u8; 32],
+                    recv_key: [0x22u8; 32],
+                    is_initiator: true,
+                },
+                Instant::now(),
+                1,
+                2,
+            ),
+            true,
+        );
+
+        // 1. With TUN MTU 1280 and S4 = 20, cap is 1280 + 32 + 20 = 1332.
+        //    Sealing a 4000-byte payload caps both `plan.windows` and `peer.udp_window()`.
+        let cap_1280 = max_udp_window(Some(1280), &params);
+        assert_eq!(cap_1280, 1280 + MESSAGE_TRANSPORT_SIZE as u32 + 20);
+        let plan = plan_seal_with_mtu(&params, peer, &[vec![0x45; 4000]], Some(1280));
+        assert_eq!(plan.windows, vec![cap_1280]);
+        assert_eq!(peer.udp_window(), cap_1280);
+
+        // 2. Jumbo TUN MTU 9000 still clamps at MAX_UDP_WINDOW (2048).
+        let cap_9000 = max_udp_window(Some(9000), &params);
+        assert_eq!(cap_9000, MAX_UDP_WINDOW);
+        let plan = plan_seal_with_mtu(&params, peer, &[vec![0x45; 4000]], Some(9000));
+        assert_eq!(plan.windows, vec![MAX_UDP_WINDOW]);
+        assert_eq!(peer.udp_window(), MAX_UDP_WINDOW);
+
+        // 3. When peer.udp_window is already above a smaller TUN MTU cap,
+        //    `plan.windows` is still clamped to the smaller cap.
+        let plan = plan_seal_with_mtu(&params, peer, &[vec![0x45; 64]], Some(1280));
+        assert_eq!(plan.windows, vec![cap_1280]);
+
+        // 4. A packet whose wire size exceeds `max_wire` (IPv4 65507) does not
+        //    grow `peer.udp_window`.
+        peer.set_udp_window(DEFAULT_UDP_WINDOW);
+        let mut big_s4 = params.clone();
+        big_s4.s4 = 64500;
+        let plan = plan_seal_with_mtu(&big_s4, peer, &[vec![0x45; 1000]], Some(1280));
+        assert_eq!(plan.windows, vec![DEFAULT_UDP_WINDOW]);
+        assert_eq!(peer.udp_window(), DEFAULT_UDP_WINDOW);
     }
 }

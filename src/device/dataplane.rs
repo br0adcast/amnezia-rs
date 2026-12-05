@@ -1152,6 +1152,7 @@ impl Device {
                     "Failed to start the data threads, running the data path inline: {err}"
                 ));
                 self.workers = 1;
+                self.data.clear_staged_drains();
             }
         }
     }
@@ -3353,5 +3354,137 @@ mod tests {
         assert!(sink.refresh_snapshot(&mut snapshot));
         assert_eq!(shared.snapshot_lock_count(), locks_before + 1);
         assert!(snapshot.lookup_index(kp_index).is_some());
+    }
+
+    #[test]
+    fn worker_sink_handshake_precheck_refreshes_on_live_key_rotation_and_new_handshake_index() {
+        use crate::device::cookie::CookieGenerator;
+        use crate::device::noise::{
+            MESSAGE_COOKIE_REPLY_SIZE, MESSAGE_INITIATION_SIZE, MESSAGE_RESPONSE_SIZE,
+        };
+
+        let key1 = PrivateKey::from_bytes([0x91u8; 32]);
+        let pub1 = key1.public_key();
+        let key2 = PrivateKey::from_bytes([0x92u8; 32]);
+        let pub2 = key2.public_key();
+        let peer_pub = PrivateKey::from_bytes([0x93u8; 32]).public_key();
+
+        let mut device = Device::new(None, None, Logger::new());
+        device.set_workers(2);
+        device.set_private_key(key1);
+        device.new_peer(peer_pub).unwrap();
+        let old_hs_index = device.new_handshake_index(peer_pub).unwrap();
+        device.publish_snapshot();
+
+        let shared = Arc::clone(&device.data);
+        let (tx, rx) = event_channel();
+        let mut queue = EventQueue::new(rx);
+        let mut sink = WorkerSink::new(Arc::clone(&shared), tx, Waker::none(), Logger::new());
+        let now = Instant::now();
+        let ep = Endpoint::parse("198.51.100.88:51820").unwrap();
+
+        let build_signed = |msg_type: u32, size: usize, target_pub: &PublicKey| {
+            let mut pkt = vec![0x42u8; size];
+            pkt[..4].copy_from_slice(&msg_type.to_le_bytes());
+            CookieGenerator::new(target_pub)
+                .add_macs(&mut pkt, now)
+                .unwrap();
+            pkt
+        };
+        let build_cookie = |receiver: u32| {
+            let mut pkt = vec![0x33u8; MESSAGE_COOKIE_REPLY_SIZE];
+            pkt[..4].copy_from_slice(&MESSAGE_COOKIE_REPLY_TYPE.to_le_bytes());
+            pkt[4..8].copy_from_slice(&receiver.to_le_bytes());
+            pkt
+        };
+
+        let init_k1 = build_signed(MESSAGE_INITIATION_TYPE, MESSAGE_INITIATION_SIZE, &pub1);
+        let init_k2 = build_signed(MESSAGE_INITIATION_TYPE, MESSAGE_INITIATION_SIZE, &pub2);
+        let resp_k2 = build_signed(MESSAGE_RESPONSE_TYPE, MESSAGE_RESPONSE_SIZE, &pub2);
+
+        // Before rotation, key1 passes and key2 is rejected.
+        assert!(sink.handshake_precheck(MESSAGE_INITIATION_TYPE, &init_k1));
+        assert!(!sink.handshake_precheck(MESSAGE_INITIATION_TYPE, &init_k2));
+
+        // Live private_key rotation: existing WorkerSink refreshes its cached snapshot
+        // and immediately accepts key2 initiation/response while rejecting key1.
+        device.set_private_key(key2);
+        device.publish_snapshot();
+        assert!(
+            !sink.handshake_precheck(MESSAGE_INITIATION_TYPE, &init_k1),
+            "old key1 initiation must be rejected after live private_key rotation"
+        );
+        sink.handshake_message(
+            MESSAGE_INITIATION_TYPE,
+            &init_k2,
+            init_k2.len(),
+            ep.clone(),
+            now,
+        );
+        sink.handshake_message(
+            MESSAGE_RESPONSE_TYPE,
+            &resp_k2,
+            resp_k2.len(),
+            ep.clone(),
+            now,
+        );
+        assert_eq!(shared.handshakes_waiting(), 2);
+        assert!(sink.flush());
+        assert_eq!(drained(&mut queue).len(), 2);
+
+        // Fresh handshake index publication: cookie for an unallocated index fails,
+        // then after allocating + publishing a new handshake index the existing
+        // WorkerSink refreshes and accepts a cookie targeting the new index.
+        let fresh_hs_index = device.new_handshake_index(peer_pub).unwrap();
+        assert_ne!(fresh_hs_index, old_hs_index);
+        let fresh_cookie = build_cookie(fresh_hs_index);
+        assert!(
+            !sink.handshake_precheck(MESSAGE_COOKIE_REPLY_TYPE, &fresh_cookie),
+            "unpublished handshake index must be rejected before publish_snapshot"
+        );
+        device.publish_snapshot();
+        sink.handshake_message(
+            MESSAGE_COOKIE_REPLY_TYPE,
+            &fresh_cookie,
+            fresh_cookie.len(),
+            ep,
+            now,
+        );
+        assert!(sink.flush());
+        assert_eq!(drained(&mut queue).len(), 1);
+
+        // `send_handshake_initiation` publishes its freshly allocated index
+        // automatically so an existing WorkerSink accepts a matching cookie.
+        device.up().unwrap();
+        device.send_handshake_initiation(&peer_pub, false);
+        let init_hs_index = device
+            .lookup_peer(&peer_pub)
+            .unwrap()
+            .handshake()
+            .local_index;
+        assert_ne!(init_hs_index, 0);
+        let init_cookie = build_cookie(init_hs_index);
+        assert!(
+            sink.handshake_precheck(MESSAGE_COOKIE_REPLY_TYPE, &init_cookie),
+            "send_handshake_initiation must publish its fresh handshake index for WorkerSink"
+        );
+    }
+
+    #[test]
+    fn clear_staged_drains_releases_queued_peers_and_flags() {
+        let mut device = Device::new(None, None, Logger::new());
+        let peer_pub = key(0x55);
+        device.new_peer(peer_pub).unwrap();
+        let peer = device.peer_handle(&peer_pub).unwrap();
+
+        assert!(device.data.queue_staged_drain(Arc::clone(&peer)));
+        assert!(!device.data.queue_staged_drain(Arc::clone(&peer)));
+        assert!(device.data.has_staged_drains());
+
+        device.data.clear_staged_drains();
+        assert!(!device.data.has_staged_drains());
+        // Flag cleared so the peer can be queued again cleanly.
+        assert!(device.data.queue_staged_drain(peer));
+        device.data.clear_staged_drains();
     }
 }

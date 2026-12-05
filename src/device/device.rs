@@ -791,6 +791,27 @@ impl fmt::Display for DeviceState {
     }
 }
 
+type CachedPeers = Arc<HashMap<PublicKey, Arc<Peer>>>;
+
+/// Reusable non-secret routing parts from the last snapshot so clearing
+/// `Device::snapshot` in [`Device::params_mut`] immediately drops and wipes
+/// the old `AwgParams` (`header_protection_key`) without forcing a full clone
+/// of the peer table, index table, or allowed-IPs trie on the next snapshot.
+#[derive(Default)]
+struct SnapshotPartsCache {
+    peers: Option<(u64, CachedPeers)>,
+    index_table: Option<(u64, Arc<IndexTable<IndexEntry>>)>,
+    allowed_ips: Option<(u64, Arc<AllowedIPs<PublicKey>>)>,
+}
+
+impl SnapshotPartsCache {
+    fn clear(&mut self) {
+        self.peers = None;
+        self.index_table = None;
+        self.allowed_ips = None;
+    }
+}
+
 /// The WireGuard/AmneziaWG device core.
 ///
 /// Owned by the epoll loop thread (T1.12); every mutating method takes
@@ -903,6 +924,9 @@ pub struct Device {
     keys_generation: u64,
     /// The last snapshot handed out; reused while no source has moved.
     snapshot: Option<Arc<super::snapshot::Snapshot>>,
+    /// Cached non-secret routing parts from the last snapshot (see
+    /// [`SnapshotPartsCache`]).
+    snapshot_parts: SnapshotPartsCache,
     /// Reusable buffer for the TUN read path, same reason.
     pub(super) tun_buf: Vec<u8>,
     /// Test-only capture of packets that passed the inbound allowed-IP check
@@ -970,6 +994,7 @@ impl Device {
             params_generation: 0,
             keys_generation: 0,
             snapshot: None,
+            snapshot_parts: SnapshotPartsCache::default(),
             tun_buf: vec![0u8; crate::device::send::MAX_MESSAGE_SIZE],
             #[cfg(test)]
             tun_writes: Vec::new(),
@@ -1049,6 +1074,11 @@ impl Device {
         self.private_key.clear();
         self.params.header_protection_key.clear();
         self.cookie_checker.clear();
+        self.snapshot = None;
+        self.published = None;
+        self.snapshot_parts.clear();
+        self.data
+            .publish(Arc::new(super::snapshot::Snapshot::empty()));
 
         self.logger.verbosef(format_args!("Device closed"));
     }
@@ -1071,8 +1101,13 @@ impl Device {
     /// Mutable AWG obfuscation parameters.
     pub fn params_mut(&mut self) -> &mut AwgParams {
         // Handing out `&mut` counts as a change: whatever the caller does with
-        // it, the next snapshot must not reuse the old parameters.
+        // it, the next snapshot must not reuse the old parameters. Dropping
+        // `self.snapshot` immediately ensures any previous
+        // `header_protection_key` does not linger in the cached snapshot
+        // (including on single-worker devices where `publish_snapshot` is a
+        // no-op).
         self.params_generation = self.params_generation.wrapping_add(1);
+        self.snapshot = None;
         &mut self.params
     }
 
@@ -1099,23 +1134,39 @@ impl Device {
             }
         }
         let old = previous.as_deref();
-        let fresh = Arc::new(Snapshot {
-            peers: match old {
-                Some(p) if p.generations.peers == now.peers => p.peers.clone(),
+        let peers = match old {
+            Some(p) if p.generations.peers == now.peers => p.peers.clone(),
+            _ => match self.snapshot_parts.peers.as_ref() {
+                Some((gen, cached)) if *gen == now.peers => Arc::clone(cached),
                 _ => Arc::new(self.peers.clone()),
             },
-            index_table: match old {
-                Some(p) if p.generations.index == now.index => p.index_table.clone(),
+        };
+        let index_table = match old {
+            Some(p) if p.generations.index == now.index => p.index_table.clone(),
+            _ => match self.snapshot_parts.index_table.as_ref() {
+                Some((gen, cached)) if *gen == now.index => Arc::clone(cached),
                 _ => Arc::new(self.index_table.clone()),
             },
-            allowed_ips: match old {
-                Some(p) if p.generations.allowed == now.allowed => p.allowed_ips.clone(),
+        };
+        let allowed_ips = match old {
+            Some(p) if p.generations.allowed == now.allowed => p.allowed_ips.clone(),
+            _ => match self.snapshot_parts.allowed_ips.as_ref() {
+                Some((gen, cached)) if *gen == now.allowed => Arc::clone(cached),
                 _ => Arc::new(self.allowed_ips.clone()),
             },
-            params: match old {
-                Some(p) if p.generations.params == now.params => p.params.clone(),
-                _ => Arc::new(self.params.clone()),
-            },
+        };
+        let params = match old {
+            Some(p) if p.generations.params == now.params => p.params.clone(),
+            _ => Arc::new(self.params.clone()),
+        };
+        self.snapshot_parts.peers = Some((now.peers, Arc::clone(&peers)));
+        self.snapshot_parts.index_table = Some((now.index, Arc::clone(&index_table)));
+        self.snapshot_parts.allowed_ips = Some((now.allowed, Arc::clone(&allowed_ips)));
+        let fresh = Arc::new(Snapshot {
+            peers,
+            index_table,
+            allowed_ips,
+            params,
             mac1_key: Some(self.cookie_checker.mac1_key()),
             generations: now,
         });
@@ -1479,6 +1530,7 @@ impl Device {
         match self.peers.remove(public_key) {
             Some(peer) => {
                 self.peers_generation = self.peers_generation.wrapping_add(1);
+                self.snapshot_parts.peers = None;
                 self.allowed_ips.remove_by_peer(public_key);
                 self.timers_stop(public_key);
                 if peer.is_running() {
@@ -3066,5 +3118,89 @@ mod peer_handles {
             "AwgParams Debug leaked header_protection_key: {dbg}"
         );
         assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn device_close_and_params_mut_drop_cached_and_published_snapshots() {
+        // 1. On a single-worker device (`workers == 1`), `params_mut()` must
+        //    immediately clear `self.snapshot` so the old `Arc<AwgParams>`
+        //    (and its `header_protection_key`) is dropped and zeroized.
+        let mut inline_dev = Device::new(None, None, Logger::new());
+        {
+            let p = inline_dev.params_mut();
+            p.s1 = 16;
+            p.s2 = 24;
+            p.s3 = 32;
+            p.s4 = 20;
+            p.header_protection_key = HeaderCipherKey::from_bytes([0x5au8; 32]);
+        }
+        let weak_params = {
+            let snap = inline_dev.snapshot();
+            assert!(!snap.params().header_protection_key.is_zero());
+            Arc::downgrade(&snap.params)
+        };
+        assert!(inline_dev.snapshot.is_some());
+        assert!(weak_params.upgrade().is_some());
+
+        inline_dev.params_mut().header_protection_key.clear();
+        assert!(
+            inline_dev.snapshot.is_none(),
+            "params_mut() must clear cached Device::snapshot"
+        );
+        assert!(
+            weak_params.upgrade().is_none(),
+            "old Arc<AwgParams> must be dropped immediately on params_mut()"
+        );
+
+        // 2. On a multi-worker device (`workers == 2`), `Device::close()` must
+        //    clear `self.snapshot`, `self.published`, and replace
+        //    `self.data.snapshot` with `Snapshot::empty()` so no live copy of
+        //    `header_protection_key` remains reachable.
+        let peer_key = PublicKey::from_bytes([7; 32]);
+        let mut threaded_dev = Device::new(None, None, Logger::new());
+        threaded_dev.set_workers(2);
+        threaded_dev.set_private_key(PrivateKey::from_bytes([0x44u8; 32]));
+        threaded_dev.new_peer(peer_key).unwrap();
+        {
+            let p = threaded_dev.params_mut();
+            p.s1 = 16;
+            p.s2 = 24;
+            p.s3 = 32;
+            p.s4 = 20;
+            p.header_protection_key = HeaderCipherKey::from_bytes([0x99u8; 32]);
+        }
+        threaded_dev.publish_snapshot();
+        let (weak_snap, weak_hp_params) = {
+            let pub_snap = threaded_dev
+                .published_snapshot()
+                .expect("published snapshot");
+            assert!(!pub_snap.params().header_protection_key.is_zero());
+            (Arc::downgrade(pub_snap), Arc::downgrade(&pub_snap.params))
+        };
+
+        threaded_dev.close();
+        assert!(
+            threaded_dev.snapshot.is_none(),
+            "Device::close() must clear cached self.snapshot"
+        );
+        assert!(
+            threaded_dev.published_snapshot().is_none(),
+            "Device::close() must clear self.published"
+        );
+        let after_data = threaded_dev.data.snapshot();
+        assert!(
+            after_data.params().header_protection_key.is_zero(),
+            "Device::close() must publish Snapshot::empty() to DataShared"
+        );
+        assert!(after_data.mac1_key().is_none());
+        assert!(after_data.peer(&peer_key).is_none());
+        assert!(
+            weak_snap.upgrade().is_none(),
+            "old Snapshot must be dropped on Device::close()"
+        );
+        assert!(
+            weak_hp_params.upgrade().is_none(),
+            "old Arc<AwgParams> must be dropped on Device::close()"
+        );
     }
 }

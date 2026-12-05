@@ -191,10 +191,12 @@ impl<'a> HeaderConfig<'a> {
 
     /// Bounded variant of [`Self::trailer_len`] that caps the trailer so
     /// `S{kind} + message_len + trailer <= max_wire_len` (when `S + message`
-    /// already meets or exceeds `max_wire_len`, the trailer is `0`).
+    /// already meets or exceeds `max_wire_len`, the trailer is `0`), sampling
+    /// uniformly within the capped range rather than clamping post-draw.
     ///
     /// Used for unauthenticated cookie replies so random trailers never
-    /// amplify reflection traffic beyond the triggering packet's length.
+    /// amplify reflection traffic beyond the triggering packet's length while
+    /// preserving a uniform length distribution.
     pub fn bounded_trailer_len(
         &self,
         kind: MessageKind,
@@ -202,9 +204,10 @@ impl<'a> HeaderConfig<'a> {
         max_wire_len: usize,
         rng: &mut Rng,
     ) -> usize {
-        let base_len = self.padding_len(kind).saturating_add(message_len);
-        let budget = max_wire_len.saturating_sub(base_len);
-        self.trailer_len(kind, message_len, rng).min(budget)
+        match self.bounded_trailer_bound(kind, message_len, max_wire_len) {
+            None => 0,
+            Some(eff) => rng.fastrandn(eff) as usize,
+        }
     }
 
     /// Production variant of [`Self::bounded_trailer_len`].
@@ -214,9 +217,26 @@ impl<'a> HeaderConfig<'a> {
         message_len: usize,
         max_wire_len: usize,
     ) -> usize {
+        match self.bounded_trailer_bound(kind, message_len, max_wire_len) {
+            None => 0,
+            Some(eff) => crate::util::fastrandn(eff) as usize,
+        }
+    }
+
+    /// Exclusive upper bound for a bounded random trailer, capping the draw
+    /// range before sampling so values stay uniformly distributed over
+    /// `0..=budget` (or `0..bound` when `bound <= budget + 1`).
+    fn bounded_trailer_bound(
+        &self,
+        kind: MessageKind,
+        message_len: usize,
+        max_wire_len: usize,
+    ) -> Option<u32> {
+        let bound = self.trailer_bound(kind, message_len)?;
         let base_len = self.padding_len(kind).saturating_add(message_len);
         let budget = max_wire_len.saturating_sub(base_len);
-        self.trailer_len_random(kind, message_len).min(budget)
+        let eff = bound.min(u32::try_from(budget.saturating_add(1)).unwrap_or(u32::MAX));
+        Some(eff)
     }
 
     /// The exclusive upper bound for a random trailer, or `None` when
@@ -539,8 +559,12 @@ mod tests {
         let mut rng = Rng::from_seed(123);
 
         // Triggering packet is a 108-byte padded response (`S2=16 + 92`);
-        // cookie base is `16 + 64 = 80`, so trailer is capped at `<= 28`.
-        for _ in 0..128 {
+        // cookie base is `16 + 64 = 80`, so budget is `28` (`0..=28` uniform).
+        const SAMPLES: usize = 1000;
+        let mut sum = 0usize;
+        let mut max_seen = 0usize;
+        let mut at_cap = 0usize;
+        for _ in 0..SAMPLES {
             let trailer = cfg.bounded_trailer_len(
                 MessageKind::Cookie,
                 MESSAGE_COOKIE_REPLY_SIZE,
@@ -551,11 +575,66 @@ mod tests {
                 16 + MESSAGE_COOKIE_REPLY_SIZE + trailer <= 108,
                 "cookie reply wire length exceeded triggering packet length"
             );
+            sum += trailer;
+            max_seen = max_seen.max(trailer);
+            if trailer == 28 {
+                at_cap += 1;
+            }
         }
+        let mean = sum as f64 / SAMPLES as f64;
+        assert!(
+            (11.0..=17.0).contains(&mean),
+            "bounded trailer mean {mean:.2} should be near 14.0 (uniform over 0..=28)"
+        );
+        assert!(max_seen <= 28);
+        assert!(
+            at_cap < SAMPLES / 5,
+            "too many samples ({at_cap}/{SAMPLES}) piled at cap 28 — clamping post-draw?"
+        );
 
-        // When S3 + 64 already exceeds triggering_len, trailer must be 0.
+        // Production thread-local variant must also sample uniformly in 0..=28.
+        let mut sum_rand = 0usize;
+        let mut at_cap_rand = 0usize;
+        for _ in 0..SAMPLES {
+            let trailer =
+                cfg.bounded_trailer_len_random(MessageKind::Cookie, MESSAGE_COOKIE_REPLY_SIZE, 108);
+            assert!(trailer <= 28);
+            sum_rand += trailer;
+            if trailer == 28 {
+                at_cap_rand += 1;
+            }
+        }
+        let mean_rand = sum_rand as f64 / SAMPLES as f64;
+        assert!(
+            (10.0..=18.0).contains(&mean_rand),
+            "bounded_trailer_len_random mean {mean_rand:.2} should be near 14.0"
+        );
+        assert!(
+            at_cap_rand < SAMPLES / 5,
+            "bounded_trailer_len_random piled {at_cap_rand}/{SAMPLES} samples at cap 28"
+        );
+
+        // When S3 + 64 already equals or exceeds triggering_len, trailer must be 0.
+        assert_eq!(
+            cfg.bounded_trailer_len(MessageKind::Cookie, MESSAGE_COOKIE_REPLY_SIZE, 80, &mut rng),
+            0
+        );
         assert_eq!(
             cfg.bounded_trailer_len(MessageKind::Cookie, MESSAGE_COOKIE_REPLY_SIZE, 64, &mut rng),
+            0
+        );
+
+        // When random_trailers is disabled, bounded trailer is always 0.
+        let mut disabled = awg_params();
+        disabled.s3 = 16;
+        disabled.random_trailers = false;
+        assert_eq!(
+            HeaderConfig::new(&disabled).bounded_trailer_len(
+                MessageKind::Cookie,
+                MESSAGE_COOKIE_REPLY_SIZE,
+                108,
+                &mut rng,
+            ),
             0
         );
     }

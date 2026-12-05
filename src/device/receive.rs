@@ -445,16 +445,17 @@ fn candidate_has_valid_mac1(
 /// 3. Fall back deterministically to `candidates[0]` (`exact` before `relaxed`,
 ///    `Initiation > Response > Cookie`).
 #[allow(clippy::too_many_arguments)]
-fn disambiguate_handshake_candidates<H, A>(
+fn disambiguate_handshake_candidates<M, H, A>(
     params: &AwgParams,
     packet: &[u8],
     keystream: Option<&[u8; 64]>,
     candidates: &[(usize, u32, u32)],
-    mac1_key: Option<&[u8; KEY_SIZE]>,
+    mut latest_mac1_key: M,
     mut has_handshake_index: H,
     mut has_any_index: A,
 ) -> (usize, u32, u32)
 where
+    M: FnMut() -> Option<[u8; KEY_SIZE]>,
     H: FnMut(u32) -> bool,
     A: FnMut(u32) -> bool,
 {
@@ -463,10 +464,10 @@ where
     }
 
     // Pass 1: cryptographic MAC1 check on Initiation / Response candidates.
-    if let Some(key) = mac1_key {
+    if let Some(key) = latest_mac1_key() {
         for &(msg_size, msg_type, pad) in candidates {
             if matches!(msg_type, MESSAGE_INITIATION_TYPE | MESSAGE_RESPONSE_TYPE)
-                && candidate_has_valid_mac1(params, packet, pad, msg_size, key)
+                && candidate_has_valid_mac1(params, packet, pad, msg_size, &key)
             {
                 return (msg_size, msg_type, pad);
             }
@@ -514,7 +515,7 @@ where
         params,
         logger,
         packet,
-        None,
+        || None,
         has_active_keypair,
         |_| false,
         |_| false,
@@ -522,16 +523,17 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn unmask_with_disambiguator<K, H, A>(
+fn unmask_with_disambiguator<M, K, H, A>(
     params: &AwgParams,
     logger: Logger,
     packet: &mut [u8],
-    mac1_key: Option<&[u8; KEY_SIZE]>,
+    latest_mac1_key: M,
     mut has_active_keypair: K,
     has_handshake_index: H,
     has_any_index: A,
 ) -> Option<Datagram>
 where
+    M: FnMut() -> Option<[u8; KEY_SIZE]>,
     K: FnMut(u32) -> bool,
     H: FnMut(u32) -> bool,
     A: FnMut(u32) -> bool,
@@ -575,7 +577,7 @@ where
                 packet,
                 ks_ref,
                 &candidates[..count],
-                mac1_key,
+                latest_mac1_key,
                 has_handshake_index,
                 has_any_index,
             )
@@ -592,7 +594,7 @@ where
                     packet,
                     ks_ref,
                     &candidates[..count],
-                    mac1_key,
+                    latest_mac1_key,
                     has_handshake_index,
                     has_any_index,
                 )
@@ -606,7 +608,7 @@ where
             packet,
             ks_ref,
             &candidates[..count],
-            mac1_key,
+            latest_mac1_key,
             has_handshake_index,
             has_any_index,
         )
@@ -700,7 +702,16 @@ fn unmask<S: Sink>(
             snap.params(),
             logger,
             packet,
-            snap.mac1_key(),
+            || {
+                let mut guard = sink_cell.borrow_mut();
+                let (sink, refreshed) = &mut *guard;
+                if refreshed.is_none() {
+                    if let Some(fresh) = sink.newer_snapshot(snapshot) {
+                        **refreshed = Some(fresh);
+                    }
+                }
+                refreshed.as_deref().unwrap_or(snap).mac1_key().copied()
+            },
             |receiver| {
                 let mut guard = sink_cell.borrow_mut();
                 let (sink, refreshed) = &mut *guard;
@@ -1157,8 +1168,50 @@ struct OpenJob {
     writer: Option<Thread>,
 }
 
+/// Wrapper for a submitted [`OpenJob`] that guarantees [`OpenJob::finish`]
+/// runs even if the pool worker unwinds on panic or drops the task unrun, so
+/// [`RxWriter`] can never stall waiting for the job or leak the `RecvBatch`.
+struct OpenTask(Arc<OpenJob>);
+
+impl Drop for OpenTask {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
 impl OpenJob {
+    fn finish(&self) {
+        if self.done.load(Ordering::Acquire) {
+            return;
+        }
+        // Release `input` if the job was dropped before `open()` took it so
+        // the `RecvBatch` returns to rotation promptly.
+        let _ = self
+            .input
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        // Sequentially consistent, as the writer's side is (`wanted` stored,
+        // then `done` loaded): at least one of the two sees the other's store,
+        // so the writer never sleeps on a job that is done.
+        if !self.done.swap(true, Ordering::SeqCst) && self.wanted.load(Ordering::SeqCst) {
+            if let Some(writer) = &self.writer {
+                writer.unpark();
+            }
+        }
+    }
+
     fn open(&self) {
+        struct FinishOnDrop<'a>(&'a OpenJob);
+        impl Drop for FinishOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.finish();
+            }
+        }
+        // Declared before `taken` and `opened` so both are released/unlocked
+        // before `finish()` publishes `done` and unparks the writer, including
+        // on unwind.
+        let _finish = FinishOnDrop(self);
         let taken = self
             .input
             .lock()
@@ -1170,15 +1223,6 @@ impl OpenJob {
         }
         drop(opened);
         drop(taken);
-        // Sequentially consistent, as the writer's side is (`wanted` stored,
-        // then `done` loaded): at least one of the two sees the other's store,
-        // so the writer never sleeps on a job that is done.
-        self.done.store(true, Ordering::SeqCst);
-        if self.wanted.load(Ordering::SeqCst) {
-            if let Some(writer) = &self.writer {
-                writer.unpark();
-            }
-        }
     }
 }
 
@@ -1554,8 +1598,8 @@ impl RxReader {
             wanted: AtomicBool::new(false),
             writer,
         });
-        let task = Arc::clone(&job);
-        self.pool.submit(Box::new(move || task.open()));
+        let task = OpenTask(Arc::clone(&job));
+        self.pool.submit(Box::new(move || task.0.open()));
         job
     }
 
@@ -3572,5 +3616,144 @@ mod tests {
                 "use_hp={use_hp}: trailed Initiation colliding with H2/H3 must classify as Initiation"
             );
         }
+    }
+
+    #[test]
+    fn unmask_refreshes_snapshot_before_trailed_handshake_disambiguation_after_key_rotation() {
+        use crate::crypto::PrivateKey;
+        use crate::device::cookie::CookieGenerator;
+        use crate::device::dataplane::{Waker, WorkerSink};
+        use crate::device::queue::event_channel;
+
+        let old_priv = PrivateKey::from_bytes([0x71u8; 32]);
+        let new_priv = PrivateKey::from_bytes([0x72u8; 32]);
+        let new_pub = new_priv.public_key();
+
+        let mut device = Device::new(None, None, Logger::new());
+        device.set_workers(2);
+        device.set_private_key(old_priv);
+        {
+            let p = device.params_mut();
+            p.s1 = 16; // 16 + 148 = 164
+            p.s2 = 40; // 40 + 92  = 132
+            p.s3 = 60; // 60 + 64  = 124
+            p.s4 = 20;
+            p.h1 = UintRange::from_u32(1000, 1999);
+            p.h2 = UintRange::from_u32(2000, 2999);
+            p.h3 = UintRange::from_u32(3000, 3999);
+            p.h4 = UintRange::from_u32(4000, 4999);
+            p.random_trailers = true;
+            p.validate().unwrap();
+        }
+        device.publish_snapshot();
+
+        let (tx, _rx) = event_channel();
+        let mut sink = WorkerSink::new(Arc::clone(&device.data), tx, Waker::none(), Logger::new());
+        // Capture a stale snapshot holding `old_priv`'s MAC1 key before rotation.
+        let mut stale_snapshot = sink.current_snapshot();
+        let old_ptr = Arc::as_ptr(&stale_snapshot);
+
+        // Rotate `private_key` on the control thread and publish.
+        device.set_private_key(new_priv);
+        device.publish_snapshot();
+
+        // Build a trailed Response signed under `new_pub` whose total length
+        // equals `S1 + 148` (exact Initiation size) and whose pad bytes at `S1`
+        // match `H1`, with an unknown receiver index so ONLY MAC1 under the
+        // rotated key can identify it as Response instead of Initiation.
+        let mut resp_msg = vec![0x33u8; MESSAGE_RESPONSE_SIZE];
+        resp_msg[..4].copy_from_slice(&2500u32.to_le_bytes());
+        resp_msg[4..8].copy_from_slice(&0x1111u32.to_le_bytes());
+        resp_msg[8..12].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        CookieGenerator::new(&new_pub)
+            .add_macs(&mut resp_msg, Instant::now())
+            .unwrap();
+
+        let mut wire_resp = vec![0x77u8; 16 + MESSAGE_INITIATION_SIZE];
+        wire_resp[40..40 + MESSAGE_RESPONSE_SIZE].copy_from_slice(&resp_msg);
+        wire_resp[16..20].copy_from_slice(&1500u32.to_le_bytes());
+
+        let got = unmask(
+            &mut sink,
+            &mut stale_snapshot,
+            Logger::new(),
+            &mut wire_resp,
+        );
+        assert!(
+            matches!(got, Some(Datagram::Handshake(MESSAGE_RESPONSE_TYPE, ref r)) if r.start == 40),
+            "unmask must refresh snapshot before MAC1 disambiguation after live private_key rotation"
+        );
+        assert_ne!(
+            Arc::as_ptr(&stale_snapshot),
+            old_ptr,
+            "unmask must update caller snapshot after refresh"
+        );
+    }
+
+    #[test]
+    fn rx_writer_does_not_deadlock_when_open_job_worker_panics() {
+        use std::sync::Barrier;
+
+        let pool = Arc::new(Pool::new(1).unwrap());
+        let line = RxLine::new();
+        line.set_writer(std::thread::current());
+
+        let batch = Arc::new(RecvBatch::new(1));
+        let sessions: SessionTable = Arc::new(Vec::new());
+        let job = Arc::new(OpenJob {
+            input: Mutex::new(Some(OpenInput {
+                batch: Arc::clone(&batch),
+                sessions: Arc::clone(&sessions),
+            })),
+            items: Vec::new(),
+            opened: Mutex::new(Vec::new()),
+            done: AtomicBool::new(false),
+            wanted: AtomicBool::new(false),
+            writer: Some(std::thread::current()),
+        });
+
+        let started = Arc::new(Barrier::new(2));
+        let started_t = Arc::clone(&started);
+        let task = OpenTask(Arc::clone(&job));
+        pool.submit(Box::new(move || {
+            let _guard = task;
+            started_t.wait();
+            std::thread::sleep(Duration::from_millis(15));
+            panic!("simulated RX crypto worker panic");
+        }));
+        started.wait();
+
+        let mut device = Device::new(None, None, Logger::new());
+        let snapshot = device.snapshot();
+        {
+            let mut state = line.lock();
+            state.in_flight.push_back(OpenBatch::Pooled {
+                batch,
+                sessions,
+                snapshot,
+                jobs: vec![Arc::clone(&job)],
+                finished: 0,
+            });
+            line.in_flight_len.store(1, Ordering::Release);
+        }
+        line.close();
+
+        let mut writer = RxWriter::new(Arc::clone(&pool), Arc::clone(&line));
+        let io = RxIo {
+            tun: None,
+            logger: Logger::new(),
+        };
+        let start = Instant::now();
+        writer.finish_all(&mut device, io, start + Duration::from_secs(2));
+        assert!(job.done.load(Ordering::Acquire));
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "RxWriter stalled after OpenJob worker panic"
+        );
+        assert_eq!(
+            line.lock().free.len(),
+            1,
+            "OpenJob unwind must release RecvBatch back into RxLine::free"
+        );
     }
 }
