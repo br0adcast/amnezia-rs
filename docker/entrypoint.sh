@@ -144,9 +144,10 @@ uapi_active_lines() {
     awk '/^$/ { exit } { print }' "$1"
 }
 
-# Prints the first non-empty line after a blank line in `$1`, if any.
+# Prints the 1-based line number of the first non-empty line after a blank line
+# in `$1`, if any (never prints raw line text so secrets cannot leak into logs).
 uapi_trailing_content() {
-    awk 'seen && length($0) > 0 { print; exit } /^$/ { seen = 1 }' "$1"
+    awk 'seen && length($0) > 0 { print NR; exit } /^$/ { seen = 1 }' "$1"
 }
 
 # Prints effective allowed_ip values from the active UAPI block (before the
@@ -453,9 +454,9 @@ for a in $addrs; do
     if is_ipv6 "$a"; then tunnel_v6=1; fi
 done
 
-trailing_line=$(uapi_trailing_content "$CONF")
-if [ -n "$trailing_line" ]; then
-    log "FATAL: $CONF has non-empty content after a blank line ($trailing_line); UAPI stops at the first blank line, so trailing settings/peers would be ignored by the daemon"
+trailing_line_num=$(uapi_trailing_content "$CONF")
+if [ -n "$trailing_line_num" ]; then
+    log "FATAL: $CONF has non-empty content after a blank line (at line $trailing_line_num); UAPI stops at the first blank line, so trailing settings/peers would be ignored by the daemon"
     exit 1
 fi
 
