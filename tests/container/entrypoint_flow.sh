@@ -320,5 +320,35 @@ check_has "uapi removed peer: exit code" "rc=0" "$FLOW_DIR/uapi_removed"
 check_has "uapi removed peer: active peer route" "route replace 192.0.2.0/24 dev awgflow0" "$FLOW_DIR/routes.uapi_removed"
 check "uapi removed peer: removed peer route skipped" 0 "$(grep -c '203.0.113.0/24' "$FLOW_DIR/routes.uapi_removed" || true)"
 
+# Issue #32: Effective per-peer AllowedIPs state across add-then-remove,
+# repeated peer blocks, replace_allowed_ips, remove=true, ownership transfer,
+# cross-peer removal, and update_only=true on nonexistent peers.
+printf 'private_key=x\npublic_key=p1\nendpoint=198.51.100.7:51820\nallowed_ip=192.0.2.0/24\nallowed_ip=198.51.100.0/24\nallowed_ip=-192.0.2.0/24\n' \
+    > "$FLOW_DIR/uapi_add_remove.conf"
+: > "$FLOW_DIR/routes.uapi_add_remove"
+start uapi_add_remove AWG_CONF="$FLOW_DIR/uapi_add_remove.conf" FLOW_ROUTES="$FLOW_DIR/routes.uapi_add_remove"
+check_has "uapi add-then-remove: exit code" "rc=0" "$FLOW_DIR/uapi_add_remove"
+check_has "uapi add-then-remove: keeps remaining prefix" "route replace 198.51.100.0/24 dev awgflow0" "$FLOW_DIR/routes.uapi_add_remove"
+check "uapi add-then-remove: removed prefix skipped" 0 "$(grep -c '192.0.2.0/24' "$FLOW_DIR/routes.uapi_add_remove" || true)"
+
+printf 'private_key=x\npublic_key=p1\nendpoint=198.51.100.7:51820\nallowed_ip=192.0.2.0/24\nallowed_ip=198.51.100.0/24\npublic_key=p2\nallowed_ip=203.0.113.0/24\npublic_key=p1\nallowed_ip=-192.0.2.0/24\npublic_key=p2\nreplace_allowed_ips=true\nallowed_ip=10.99.0.0/24\n' \
+    > "$FLOW_DIR/uapi_repeated_peers.conf"
+: > "$FLOW_DIR/routes.uapi_repeated"
+start uapi_repeated AWG_CONF="$FLOW_DIR/uapi_repeated_peers.conf" FLOW_ROUTES="$FLOW_DIR/routes.uapi_repeated"
+check_has "uapi repeated peers: exit code" "rc=0" "$FLOW_DIR/uapi_repeated"
+check_has "uapi repeated peers: p1 kept prefix" "route replace 198.51.100.0/24 dev awgflow0" "$FLOW_DIR/routes.uapi_repeated"
+check "uapi repeated peers: p1 removed prefix skipped" 0 "$(grep -c '192.0.2.0/24' "$FLOW_DIR/routes.uapi_repeated" || true)"
+check "uapi repeated peers: p2 replaced old prefix skipped" 0 "$(grep -c '203.0.113.0/24' "$FLOW_DIR/routes.uapi_repeated" || true)"
+check_has "uapi repeated peers: p2 new prefix installed" "route replace 10.99.0.0/24 dev awgflow0" "$FLOW_DIR/routes.uapi_repeated"
+
+printf 'private_key=x\npublic_key=p1\nendpoint=198.51.100.7:51820\nallowed_ip=192.0.2.0/24\nallowed_ip=10.88.0.0/24\npublic_key=p2\nallowed_ip=192.0.2.0/24\nallowed_ip=-10.88.0.0/24\npublic_key=p2\nremove=true\npublic_key=p3\nupdate_only=true\nallowed_ip=10.77.0.0/24\n' \
+    > "$FLOW_DIR/uapi_transfer_remove.conf"
+: > "$FLOW_DIR/routes.uapi_transfer"
+start uapi_transfer AWG_CONF="$FLOW_DIR/uapi_transfer_remove.conf" FLOW_ROUTES="$FLOW_DIR/routes.uapi_transfer"
+check_has "uapi transfer+remove: exit code" "rc=0" "$FLOW_DIR/uapi_transfer"
+check "uapi transfer+remove: transferred then removed skipped" 0 "$(grep -c '192.0.2.0/24' "$FLOW_DIR/routes.uapi_transfer" || true)"
+check_has "uapi transfer+remove: cross-peer remove ignored" "route replace 10.88.0.0/24 dev awgflow0" "$FLOW_DIR/routes.uapi_transfer"
+check "uapi transfer+remove: update_only nonexistent peer skipped" 0 "$(grep -c '10.77.0.0/24' "$FLOW_DIR/routes.uapi_transfer" || true)"
+
 rm -rf "$FLOW_DIR"
 exit "$failed"
