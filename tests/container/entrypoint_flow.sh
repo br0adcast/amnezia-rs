@@ -27,6 +27,12 @@ check_has() { # label, needle, file
         *) echo "FAIL $1: '$2' not in:"; cat "$3"; failed=1 ;;
     esac
 }
+check_lacks() { # label, needle, file
+    case "$(cat "$3")" in
+        *"$2"*) echo "FAIL $1: unexpected '$2' in:"; cat "$3"; failed=1 ;;
+        *) echo "ok   $1" ;;
+    esac
+}
 
 FLOW_DIR=$(mktemp -d) || exit 1
 export FLOW_DIR
@@ -263,6 +269,24 @@ check_has "uapi blank between peers: FATAL" "FATAL:" "$FLOW_DIR/uapi_blank_betwe
 check_has "uapi blank between peers: exit code" "rc=1" "$FLOW_DIR/uapi_blank_between"
 check "uapi blank between peers: no routes installed" 0 "$(grep -c 'route replace' "$FLOW_DIR/routes.uapi_blank_between" || true)"
 check "uapi blank-line errors did not start daemon" "$before_blank" "$(grep -c '' "$FLOW_DIR/daemon")"
+
+# Issue #29: Fatal blank-line diagnostic must report line number only and never
+# log raw line contents (such as private_key or preshared_key values).
+printf 'public_key=p1\n\nprivate_key=SYNTHETIC_PRIV_MARKER_0001\n' \
+    > "$FLOW_DIR/uapi_secret_priv.conf"
+start uapi_secret_priv AWG_CONF="$FLOW_DIR/uapi_secret_priv.conf"
+check_has "uapi secret priv: FATAL" "FATAL:" "$FLOW_DIR/uapi_secret_priv"
+check_has "uapi secret priv: line number reported" "line 3" "$FLOW_DIR/uapi_secret_priv"
+check_has "uapi secret priv: exit code" "rc=1" "$FLOW_DIR/uapi_secret_priv"
+check_lacks "uapi secret priv: no secret leaked" "SYNTHETIC_PRIV_MARKER_0001" "$FLOW_DIR/uapi_secret_priv"
+
+printf 'private_key=x\npublic_key=p1\n\npreshared_key=SYNTHETIC_PSK_MARKER_0002\n' \
+    > "$FLOW_DIR/uapi_secret_psk.conf"
+start uapi_secret_psk AWG_CONF="$FLOW_DIR/uapi_secret_psk.conf"
+check_has "uapi secret psk: FATAL" "FATAL:" "$FLOW_DIR/uapi_secret_psk"
+check_has "uapi secret psk: line number reported" "line 4" "$FLOW_DIR/uapi_secret_psk"
+check_has "uapi secret psk: exit code" "rc=1" "$FLOW_DIR/uapi_secret_psk"
+check_lacks "uapi secret psk: no secret leaked" "SYNTHETIC_PSK_MARKER_0002" "$FLOW_DIR/uapi_secret_psk"
 
 # Peer marked remove=true must not get routes installed.
 printf 'private_key=x\npublic_key=p1\nendpoint=198.51.100.7:51820\nallowed_ip=192.0.2.0/24\npublic_key=p2\nremove=true\nallowed_ip=203.0.113.0/24\n' \
