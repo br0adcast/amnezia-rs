@@ -15,7 +15,18 @@ use super::{join_host_port, ConvertError, AMNEZIA_AWG_KEYS};
 const DEFAULT_PORT: u16 = 51820;
 
 /// `[Interface]` keys recognized besides the AmneziaWG keys.
-const INTERFACE_KEYS: &[&str] = &["PrivateKey", "Address", "ListenPort", "MTU"];
+const INTERFACE_KEYS: &[&str] = &["PrivateKey", "Address", "ListenPort", "FwMark", "MTU"];
+
+/// Documented `wg-quick`-only `[Interface]` keys ignored by the daemon.
+const IGNORED_INTERFACE_KEYS: &[&str] = &[
+    "DNS",
+    "Table",
+    "PreUp",
+    "PostUp",
+    "PreDown",
+    "PostDown",
+    "SaveConfig",
+];
 
 /// `[Peer]` keys recognized.
 const PEER_KEYS: &[&str] = &[
@@ -31,6 +42,7 @@ const PEER_KEYS: &[&str] = &[
 pub(super) struct NativeInterface {
     pub private_key: Option<String>,
     pub listen_port: Option<String>,
+    pub fwmark: Option<String>,
     pub addresses: Vec<String>,
     pub mtu: Option<String>,
     pub awg: Vec<(&'static str, String)>,
@@ -81,16 +93,18 @@ pub(super) fn is_native_conf(text: &str) -> bool {
 /// Parses a native `.conf` file into [`NativeConf`].
 ///
 /// Lines are `key = value`, split at the first `=`; keys match without regard
-/// to case; an empty value leaves a key unset; a later value wins within a
-/// section, except for `Address` and `AllowedIPs`, whose lines accumulate (as
-/// in `wg-quick`). Blank lines, `#` and `;` comments, `DNS`, and wg-quick
-/// hook/table keys the daemon has no use for are skipped.
+/// to case; an empty value on a recognized key leaves that key unset; a later
+/// value wins within a section, except for `Address` and `AllowedIPs`, whose
+/// lines accumulate (as in `wg-quick`). Blank lines, `#` and `;` comments, and
+/// documented `wg-quick`-only `[Interface]` keys (`DNS`, `Table`, `PreUp`,
+/// `PostUp`, `PreDown`, `PostDown`, `SaveConfig`) are skipped. Unknown section
+/// headers, unknown keys, and non-comment lines without `=` fail closed without
+/// echoing raw line contents.
 pub(super) fn read(text: &str) -> Result<NativeConf, ConvertError> {
     enum Section {
         Before,
         Interface,
         Peer,
-        Unknown,
     }
 
     let mut section = Section::Before;
@@ -98,11 +112,18 @@ pub(super) fn read(text: &str) -> Result<NativeConf, ConvertError> {
     let mut interface = NativeInterface::default();
     let mut peers: Vec<NativePeer> = Vec::new();
 
-    for line in text.lines().map(str::trim) {
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
+        if line.starts_with('[') {
+            if !line.ends_with(']') {
+                return Err(ConvertError::Invalid(format!(
+                    "malformed section header on line {line_no} in .conf file"
+                )));
+            }
             if line.eq_ignore_ascii_case("[Interface]") {
                 if seen_interface {
                     return Err(ConvertError::Invalid(
@@ -115,28 +136,28 @@ pub(super) fn read(text: &str) -> Result<NativeConf, ConvertError> {
                 peers.push(NativePeer::default());
                 section = Section::Peer;
             } else {
-                section = Section::Unknown;
+                return Err(ConvertError::Invalid(format!(
+                    "unknown section header on line {line_no} in .conf file"
+                )));
             }
             continue;
         }
         let Some((raw_key, raw_value)) = line.split_once('=') else {
-            continue;
+            return Err(ConvertError::Invalid(format!(
+                "malformed line {line_no} in .conf file: expected key = value"
+            )));
         };
         let (key, value) = (raw_key.trim(), raw_value.trim());
-        if value.is_empty() {
-            continue;
-        }
         match section {
             Section::Before => {
                 return Err(ConvertError::Invalid(
                     "configuration line before [Interface] or [Peer] section".to_string(),
                 ));
             }
-            Section::Unknown => continue,
-            Section::Interface => apply_interface_key(&mut interface, key, value),
+            Section::Interface => apply_interface_key(&mut interface, key, value, line_no)?,
             Section::Peer => {
                 if let Some(peer) = peers.last_mut() {
-                    apply_peer_key(peer, key, value);
+                    apply_peer_key(peer, key, value, line_no)?;
                 }
             }
         }
@@ -154,23 +175,48 @@ pub(super) fn read(text: &str) -> Result<NativeConf, ConvertError> {
     Ok(NativeConf { interface, peers })
 }
 
-fn apply_interface_key(interface: &mut NativeInterface, key: &str, value: &str) {
-    let Some(name) = known_interface_key(key) else {
-        return;
-    };
-    match name {
-        "PrivateKey" => interface.private_key = Some(value.to_string()),
-        "ListenPort" => interface.listen_port = Some(value.to_string()),
-        "Address" => interface.addresses.extend(list(value)),
-        "MTU" => interface.mtu = Some(value.to_string()),
-        awg_name => interface.set_awg(awg_name, value.to_string()),
+fn apply_interface_key(
+    interface: &mut NativeInterface,
+    key: &str,
+    value: &str,
+    line_no: usize,
+) -> Result<(), ConvertError> {
+    if let Some(name) = known_interface_key(key) {
+        if value.is_empty() {
+            return Ok(());
+        }
+        match name {
+            "PrivateKey" => interface.private_key = Some(value.to_string()),
+            "ListenPort" => interface.listen_port = Some(value.to_string()),
+            "FwMark" => interface.fwmark = Some(value.to_string()),
+            "Address" => interface.addresses.extend(list(value)),
+            "MTU" => interface.mtu = Some(value.to_string()),
+            awg_name => interface.set_awg(awg_name, value.to_string()),
+        }
+        return Ok(());
     }
+    if is_ignored_interface_key(key) {
+        return Ok(());
+    }
+    Err(ConvertError::Invalid(format!(
+        "unknown [Interface] key on line {line_no} in .conf file"
+    )))
 }
 
-fn apply_peer_key(peer: &mut NativePeer, key: &str, value: &str) {
+fn apply_peer_key(
+    peer: &mut NativePeer,
+    key: &str,
+    value: &str,
+    line_no: usize,
+) -> Result<(), ConvertError> {
     let Some(name) = known_peer_key(key) else {
-        return;
+        return Err(ConvertError::Invalid(format!(
+            "unknown [Peer] key on line {line_no} in .conf file"
+        )));
     };
+    if value.is_empty() {
+        return Ok(());
+    }
     match name {
         "PublicKey" => peer.public_key = Some(value.to_string()),
         "PresharedKey" => peer.preshared_key = Some(value.to_string()),
@@ -179,6 +225,7 @@ fn apply_peer_key(peer: &mut NativePeer, key: &str, value: &str) {
         "AllowedIPs" => peer.allowed_ips.extend(list(value)),
         _ => {}
     }
+    Ok(())
 }
 
 /// Canonical `[Interface]` or AWG key in any ASCII case.
@@ -188,6 +235,13 @@ fn known_interface_key(key: &str) -> Option<&'static str> {
         .copied()
         .chain(AMNEZIA_AWG_KEYS.iter().map(|&(name, _)| name))
         .find(|name| name.eq_ignore_ascii_case(key))
+}
+
+/// Whether `key` is an explicitly ignored `wg-quick`-only `[Interface]` key.
+fn is_ignored_interface_key(key: &str) -> bool {
+    IGNORED_INTERFACE_KEYS
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(key))
 }
 
 /// Canonical `[Peer]` key in any ASCII case (`PreSharedKey` matches `PresharedKey`).
