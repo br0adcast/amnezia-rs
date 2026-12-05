@@ -1025,8 +1025,11 @@ fn run_rx(
 }
 
 /// How long the TUN writer still waits, once the socket thread is gone, for
-/// what it was handed.
-const WRITER_CLOSE_LIMIT: Duration = Duration::from_secs(10);
+/// what it was handed; bounds shutdown/rebind delay if a crypto job stalls.
+const WRITER_CLOSE_LIMIT: Duration = Duration::from_secs(2);
+
+/// Maximum number of dataplane worker threads allowed by [`Device::set_workers`].
+pub const MAX_WORKERS: usize = 64;
 
 /// The TUN writer: finishes what the socket thread hands over, in arrival
 /// order, and writes it to the TUN (`RoutineSequentialReceiver`). Once the
@@ -1104,7 +1107,11 @@ impl DataThreads {
         }
         // Nothing submits to the pool any more; let its threads go too.
         if let Some(pool) = self.pool.take() {
-            pool.shutdown();
+            if pool.shutdown() > 0 {
+                if let Some(logger) = logger {
+                    logger.errorf(format_args!("A crypto pool thread panicked"));
+                }
+            }
         }
         close_raw(self.stop_fd);
         self.stop_fd = -1;
@@ -1121,11 +1128,12 @@ impl Drop for DataThreads {
 }
 
 impl Device {
-    /// Sets how many threads run the data path; 1 keeps it inline on the
-    /// device's own thread. It applies from the next time the loop takes the
-    /// device's descriptors (at `run`, `up` or a socket change).
+    /// Sets how many threads run the data path, clamped to `1..=MAX_WORKERS`;
+    /// 1 keeps it inline on the device's own thread. It applies from the next
+    /// time the loop takes the device's descriptors (at `run`, `up` or a socket
+    /// change).
     pub fn set_workers(&mut self, workers: usize) {
-        self.workers = workers.max(1);
+        self.workers = workers.clamp(1, MAX_WORKERS);
     }
 
     /// Starts the data threads if they should run and do not yet: threads are
@@ -3486,5 +3494,16 @@ mod tests {
         // Flag cleared so the peer can be queued again cleanly.
         assert!(device.data.queue_staged_drain(peer));
         device.data.clear_staged_drains();
+    }
+
+    #[test]
+    fn set_workers_clamps_to_valid_range() {
+        let mut device = Device::new(None, None, Logger::new());
+        device.set_workers(0);
+        assert_eq!(device.workers, 1);
+        device.set_workers(1000);
+        assert_eq!(device.workers, MAX_WORKERS);
+        device.set_workers(4);
+        assert_eq!(device.workers, 4);
     }
 }

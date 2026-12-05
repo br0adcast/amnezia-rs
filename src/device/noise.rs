@@ -15,7 +15,9 @@
 //! | Transport (>=32)   | Type | Receiver | Counter(8)|        | 16.. Content (incl. tag)   |
 
 use std::fmt;
+
 use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq;
 
 use crate::crypto::{
     blake2s256_concat, hmac_blake2s256, is_zero_bytes, ChaCha20Poly1305Cipher, PresharedKey,
@@ -454,7 +456,7 @@ pub struct ConsumedInitiation {
 }
 
 /// Transport keys produced by [`Handshake::derive_keypair`].
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct DerivedKeypair {
     /// Key for encrypting outbound transport data.
     pub send_key: [u8; KEY_SIZE],
@@ -463,6 +465,15 @@ pub struct DerivedKeypair {
     /// Whether we were the handshake initiator.
     pub is_initiator: bool,
 }
+
+impl PartialEq for DerivedKeypair {
+    fn eq(&self, other: &Self) -> bool {
+        let keys_eq = self.send_key.ct_eq(&other.send_key) & self.recv_key.ct_eq(&other.recv_key);
+        bool::from(keys_eq) && self.is_initiator == other.is_initiator
+    }
+}
+
+impl Eq for DerivedKeypair {}
 
 impl Drop for DerivedKeypair {
     fn drop(&mut self) {

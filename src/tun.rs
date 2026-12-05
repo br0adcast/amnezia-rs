@@ -348,13 +348,9 @@ impl Tun {
         ];
         // SAFETY: fd is open; both iovecs describe live buffers for the call.
         let n = retry_eintr(|| unsafe { libc::readv(self.fd, iov.as_mut_ptr(), 2) })?;
-        let len = n.saturating_sub(VNET_HDR_LEN);
-        // A packet longer than the buffer comes back cut short, with its full
-        // length reported: nothing of it can be used.
-        if len > buf.len() {
-            return Ok(0);
-        }
-        Ok(len)
+        // Linux TUN `readv` returns at most the provided buffer capacity
+        // (silently truncating/discarding excess bytes if a packet exceeds `buf`).
+        Ok(n.saturating_sub(VNET_HDR_LEN))
     }
 
     /// Read one buffer along with its `virtio_net_hdr`.
@@ -379,23 +375,16 @@ impl Tun {
         ];
         // SAFETY: fd is open; both iovecs describe live buffers for the call.
         let n = retry_eintr(|| unsafe { libc::readv(self.fd, iov.as_mut_ptr(), 2) })?;
-        let len = n.saturating_sub(VNET_HDR_LEN);
-        // A packet longer than the buffer comes back cut short, with its full
-        // length reported: nothing of it can be used.
-        if len > buf.len() {
-            return Ok(0);
-        }
-        Ok(len)
+        // Linux TUN `readv` returns at most the provided buffer capacity
+        // (silently truncating/discarding excess bytes if a packet exceeds `buf`).
+        Ok(n.saturating_sub(VNET_HDR_LEN))
     }
 
     fn read_raw(&self, buf: &mut [u8]) -> io::Result<usize> {
         // SAFETY: fd is open and buf is valid for writes of buf.len() bytes.
-        let n = retry_eintr(|| unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), buf.len()) })?;
-        // As in `read_vnet`: a packet cut short to the buffer is no packet.
-        if n > buf.len() {
-            return Ok(0);
-        }
-        Ok(n)
+        // Linux TUN `read` returns at most `buf.len()` (silently
+        // truncating/discarding excess bytes if a packet exceeds `buf`).
+        retry_eintr(|| unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), buf.len()) })
     }
 
     /// Write one raw L3 packet. A short write is reported via the returned

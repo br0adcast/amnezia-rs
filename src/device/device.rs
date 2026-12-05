@@ -1070,6 +1070,7 @@ impl Device {
             self.logger.errorf(format_args!("Bind close failed: {err}"));
         }
         self.remove_all_peers();
+        self.queue.clear();
         self.close_uapi();
         self.private_key.clear();
         self.params.header_protection_key.clear();
@@ -1335,17 +1336,19 @@ impl Device {
                     && self.bind.is_some()
                     && !self.bind_port_dirty
                 {
-                    if target_mark != self.fwmark || target_mark != self.bind_fwmark {
+                    let mark_changed =
+                        target_mark != self.fwmark || target_mark != self.bind_fwmark;
+                    if mark_changed {
                         if let Some(bind) = self.bind.as_ref() {
                             apply_mark(bind, target_mark).map_err(|err| ("fwmark", err))?;
                         }
                         self.fwmark = target_mark;
                         self.bind_fwmark = target_mark;
+                        self.mark_sources_for_clearing();
+                        self.reopen_route_watch();
+                        self.logger
+                            .verbosef(format_args!("UDP bind has been updated"));
                     }
-                    self.mark_sources_for_clearing();
-                    self.reopen_route_watch();
-                    self.logger
-                        .verbosef(format_args!("UDP bind has been updated"));
                     return Ok(false);
                 }
 
@@ -3202,5 +3205,78 @@ mod peer_handles {
             weak_hp_params.upgrade().is_none(),
             "old Arc<AwgParams> must be dropped on Device::close()"
         );
+    }
+
+    #[test]
+    fn same_port_rebind_with_unchanged_fwmark_is_noop_while_changed_fwmark_updates() {
+        let (bind, port) = UdpBind::open(0).unwrap();
+        let mut device = Device::new(None, Some(bind), Logger::verbose());
+        device.up().unwrap();
+        assert_eq!(device.listen_port, port);
+
+        let peer_key = PublicKey::from_bytes([0x41u8; 32]);
+        device.new_peer(peer_key).unwrap();
+        let peer = device.peer_handle(&peer_key).unwrap();
+        let mut ep = crate::conn::Endpoint::parse("192.0.2.1:51820").unwrap();
+        ep.set_src(crate::conn::Source::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
+            1,
+        ));
+        peer.set_endpoint(ep);
+        assert_eq!(peer.clear_src_if_marked(), None);
+
+        // Re-setting the exact same non-zero port and unchanged fwmark must not
+        // clear peer sticky sources or log "UDP bind has been updated".
+        let lines = log_capture::capture(|| {
+            let need_register = device
+                .ipc_update_bind_with_mark_fn(Some(port), Some(0), false, |_, _| {
+                    panic!("apply_mark must not be called when fwmark is unchanged");
+                })
+                .unwrap();
+            assert!(!need_register);
+        });
+        assert!(lines.is_empty(), "expected no logs, got {lines:?}");
+        assert_eq!(peer.clear_src_if_marked(), None);
+
+        // Changing fwmark on the same non-zero port must apply mark, clear sticky
+        // sources, and log "UDP bind has been updated".
+        let mut applied = None;
+        let lines = log_capture::capture(|| {
+            let need_register = device
+                .ipc_update_bind_with_mark_fn(Some(port), Some(42), false, |_, mark| {
+                    applied = Some(mark);
+                    Ok(())
+                })
+                .unwrap();
+            assert!(!need_register);
+        });
+        assert_eq!(applied, Some(42));
+        let msgs: Vec<&str> = lines.iter().map(|(_, m)| m.as_str()).collect();
+        assert_eq!(msgs, ["UDP bind has been updated"]);
+        assert_eq!(
+            peer.clear_src_if_marked(),
+            Some(crate::device::peer::ClearSrcReason::SocketsRebound)
+        );
+    }
+
+    #[test]
+    fn device_close_drains_queued_events() {
+        let mut device = Device::new(None, None, Logger::new());
+        let sender = device.event_sender();
+        for i in 0..5u8 {
+            sender
+                .send(crate::device::queue::Event::Write { packet: vec![i] })
+                .unwrap();
+        }
+        assert_eq!(device.queue.drain_batch(), 5);
+        assert_eq!(device.queue.len(), 5);
+        // Queue additional events directly in the channel too.
+        sender
+            .send(crate::device::queue::Event::Write { packet: vec![99] })
+            .unwrap();
+
+        device.close();
+        assert!(device.queue.is_empty());
+        assert_eq!(device.queue.drain_batch(), 0);
     }
 }
