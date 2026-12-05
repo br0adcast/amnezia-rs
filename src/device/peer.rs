@@ -490,13 +490,27 @@ impl Peer {
         precomputed_static_static: [u8; KEY_SIZE],
         event_tx: EventSender,
     ) -> Self {
-        Peer {
+        Self::with_handshake(
             public_key,
-            handshake: Mutex::new(Handshake::new(
+            Handshake::new(
                 PresharedKey::from_bytes([0u8; KEY_SIZE]),
                 public_key,
                 precomputed_static_static,
-            )),
+            ),
+            event_tx,
+        )
+    }
+
+    /// Creates a peer whose static-static DH secret is computed lazily on its
+    /// first handshake rather than eagerly at creation time.
+    pub(crate) fn new_lazy(public_key: PublicKey, event_tx: EventSender) -> Self {
+        Self::with_handshake(public_key, Handshake::new_lazy(public_key), event_tx)
+    }
+
+    fn with_handshake(public_key: PublicKey, handshake: Handshake, event_tx: EventSender) -> Self {
+        Peer {
+            public_key,
+            handshake: Mutex::new(handshake),
             keypairs: RwLock::new(Keypairs::new()),
             event_tx,
             is_running: AtomicBool::new(false),
@@ -602,6 +616,28 @@ impl Peer {
         handshake.precomputed_static_static = private_key
             .shared_secret(&handshake.remote_static)
             .unwrap_or([0u8; KEY_SIZE]);
+        handshake.static_static_ready = true;
+    }
+
+    /// Invalidates cached `static_private · remote_static` in O(1) without an
+    /// X25519 operation (recomputed lazily on the next handshake).
+    pub(crate) fn invalidate_static_static(&self) {
+        let mut handshake = self.handshake();
+        crate::util::volatile_zero(&mut handshake.precomputed_static_static);
+        handshake.static_static_ready = false;
+    }
+
+    /// Ensures `precomputed_static_static` is populated for `private_key`,
+    /// computing and caching it on first use.
+    pub(crate) fn ensure_static_static(&self, private_key: &PrivateKey) {
+        let mut handshake = self.handshake();
+        if handshake.static_static_ready {
+            return;
+        }
+        handshake.precomputed_static_static = private_key
+            .shared_secret(&handshake.remote_static)
+            .unwrap_or([0u8; KEY_SIZE]);
+        handshake.static_static_ready = true;
     }
 
     /// Starts the peer (`Peer.Start`): rewinds the last-sent-handshake stamp.

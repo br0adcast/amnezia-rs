@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use crate::awg::ObfChain;
 use crate::conn::UdpBind;
-use crate::crypto::{HeaderCipherKey, PrivateKey, PublicKey, KEY_SIZE};
+use crate::crypto::{HeaderCipherKey, PrivateKey, PublicKey};
 use crate::tun::Tun;
 use crate::util::UintRange;
 
@@ -897,6 +897,11 @@ pub struct Device {
     /// routes no longer lead through (`route.rs`); `None` when not running,
     /// or when the watch did not start.
     pub(super) route_watch: Option<super::route::RouteWatch>,
+    /// Bounded cursor queue of peer keys whose sticky routes remain to be
+    /// verified after a netlink route change.
+    pub(super) route_sweep_pending: VecDeque<PublicKey>,
+    /// Per-family transient UDP RX backoff state (`ENOBUFS`/`ENOMEM`).
+    pub(super) rx_retry: super::sink::RxBackoffState,
     /// Pre-built `recvmmsg` state for the UDP receive path. Held here so the
     /// buffers and headers are built once, not per wake.
     pub(super) udp_batch: Option<crate::conn::RecvBatch>,
@@ -987,6 +992,8 @@ impl Device {
             wake_fd: -1,
             link_watch: None,
             route_watch: None,
+            route_sweep_pending: VecDeque::new(),
+            rx_retry: super::sink::RxBackoffState::new(),
             udp_batch: Some(crate::conn::RecvBatch::default()),
             rx_scratch: super::receive::RxScratch::default(),
             data: Arc::new(super::dataplane::DataShared::new()),
@@ -1074,6 +1081,8 @@ impl Device {
             self.logger.errorf(format_args!("Bind close failed: {err}"));
         }
         self.remove_all_peers();
+        self.route_sweep_pending.clear();
+        self.rx_retry.clear_all();
         self.queue.clear();
         self.close_uapi();
         self.private_key.clear();
@@ -1374,6 +1383,7 @@ impl Device {
 
                 // Replacement is ready: swap atomically.
                 self.stop_data_threads();
+                self.rx_retry.clear_all();
                 if let Some(old_bind) = self.bind.take() {
                     if let Ok(old_bind) = Arc::try_unwrap(old_bind) {
                         let _ = old_bind.close();
@@ -1509,11 +1519,7 @@ impl Device {
             return Err(DeviceError::DuplicatePeer);
         }
 
-        let precomputed_static_static = self
-            .private_key
-            .shared_secret(&public_key)
-            .unwrap_or([0u8; KEY_SIZE]);
-        let peer = Peer::new(public_key, precomputed_static_static, self.event_tx.clone());
+        let peer = Peer::new_lazy(public_key, self.event_tx.clone());
         self.peers.insert(public_key, Arc::new(peer));
         self.peers_generation = self.peers_generation.wrapping_add(1);
         // Go's `NewPeer` does **not** start the peer; `upLocked` and the IPC
@@ -1563,6 +1569,7 @@ impl Device {
 
     /// Removes all peers (`RemoveAllPeers`).
     pub fn remove_all_peers(&mut self) {
+        self.route_sweep_pending.clear();
         let keys: Vec<PublicKey> = self.peers.keys().copied().collect();
         for key in keys {
             self.remove_peer(&key);
@@ -1599,7 +1606,7 @@ impl Device {
         let params = &self.params;
         for key in keys {
             if let Some(peer) = self.peers.get(&key) {
-                peer.recompute_static_static(&private_key);
+                peer.invalidate_static_static();
                 if let Some(index) = peer.expire_current_keypairs(params) {
                     self.index_table.delete(index);
                 }
@@ -1797,6 +1804,8 @@ impl Device {
     /// Brings the device down (`downLocked`): closes the bind and stops peers.
     fn down_locked(&mut self) -> io::Result<()> {
         self.deregister_device_fds();
+        self.rx_retry.clear_all();
+        self.route_sweep_pending.clear();
         self.data.clear_staged_drains();
         let mut result = Ok(());
         if self.has_bind {
@@ -3294,5 +3303,192 @@ mod peer_handles {
         device.close();
         assert!(device.queue.is_empty());
         assert_eq!(device.queue.drain_batch(), 0);
+    }
+
+    #[test]
+    fn bulk_ipc_set_and_private_key_rotation_defer_dh_and_preserve_atomicity() {
+        use std::fmt::Write as _;
+
+        let mut device = Device::new(None, None, Logger::new());
+        let priv_a1 = PrivateKey::from_bytes([0x11u8; 32]);
+        let priv_a2 = PrivateKey::from_bytes([0x12u8; 32]);
+        let priv_b = PrivateKey::from_bytes([0x22u8; 32]);
+        let pub_b = priv_b.public_key();
+        let hex_key = |bytes: &[u8; 32]| {
+            let mut out = String::with_capacity(64);
+            for b in bytes {
+                let _ = write!(&mut out, "{b:02x}");
+            }
+            out
+        };
+
+        // 1. Bulk UAPI `set` adding 2,000 peers performs 0 X25519 ops for peers.
+        let mut req = format!("private_key={}\n", hex_key(priv_a1.as_bytes()));
+        let mut peer_keys = Vec::with_capacity(2000);
+        for i in 1..=2000u32 {
+            let mut raw = [0u8; 32];
+            raw[..4].copy_from_slice(&i.to_le_bytes());
+            raw[31] = 0x40;
+            let key = PublicKey::from_bytes(raw);
+            peer_keys.push(key);
+            let _ = writeln!(&mut req, "public_key={}", hex_key(&raw));
+        }
+        crate::crypto::reset_x25519_op_count();
+        device.ipc_set(&req).unwrap();
+        assert_eq!(device.peer_count(), 2000);
+        assert!(
+            crate::crypto::x25519_op_count() <= 4,
+            "bulk peer add must not run per-peer X25519 DH (executed {} ops)",
+            crate::crypto::x25519_op_count()
+        );
+        for key in &peer_keys {
+            assert!(
+                !device
+                    .lookup_peer(key)
+                    .unwrap()
+                    .handshake()
+                    .static_static_ready
+            );
+        }
+
+        // 2. Bulk UAPI `set` remains atomic on failure (invalid trailing peer).
+        let mut bad_req = format!("private_key={}\n", hex_key(priv_a2.as_bytes()));
+        let extra_key = PublicKey::from_bytes([0xeeu8; 32]);
+        let _ = writeln!(&mut bad_req, "public_key={}", hex_key(&[0xeeu8; 32]));
+        bad_req.push_str("public_key=not_valid_hex\n");
+        assert!(device.ipc_set(&bad_req).is_err());
+        assert_eq!(device.ipc_private_key(), priv_a1);
+        assert!(device.lookup_peer(&extra_key).is_none());
+        assert_eq!(device.peer_count(), 2000);
+
+        // 3. Handshake between two lazy-DH devices computes & caches static_static,
+        //    and rotating private_key invalidates + lazily recomputes cleanly.
+        let (bind_a, _port_a) = UdpBind::open(0).unwrap();
+        let (bind_b, port_b) = UdpBind::open(0).unwrap();
+        let mut dev_a = Device::new(None, Some(bind_a), Logger::new());
+        let mut dev_b = Device::new(None, Some(bind_b), Logger::new());
+        dev_a.set_private_key(priv_a1);
+        dev_b.set_private_key(priv_b);
+        let pub_a1 = priv_a1.public_key();
+        dev_a.new_peer(pub_b).unwrap();
+        dev_b.new_peer(pub_a1).unwrap();
+        dev_a
+            .lookup_peer(&pub_b)
+            .unwrap()
+            .set_endpoint(crate::conn::Endpoint::parse(&format!("127.0.0.1:{port_b}")).unwrap());
+        dev_a.up().unwrap();
+        dev_b.up().unwrap();
+        assert!(
+            !dev_a
+                .lookup_peer(&pub_b)
+                .unwrap()
+                .handshake()
+                .static_static_ready
+        );
+        assert!(
+            !dev_b
+                .lookup_peer(&pub_a1)
+                .unwrap()
+                .handshake()
+                .static_static_ready
+        );
+
+        dev_a.send_handshake_initiation(&pub_b, false);
+        assert!(
+            dev_a
+                .lookup_peer(&pub_b)
+                .unwrap()
+                .handshake()
+                .static_static_ready
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            dev_b.recv_from_bind(crate::conn::IpFamily::V4);
+            if dev_b
+                .lookup_peer(&pub_a1)
+                .unwrap()
+                .keypairs()
+                .incoming()
+                .is_some()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            dev_b
+                .lookup_peer(&pub_a1)
+                .unwrap()
+                .handshake()
+                .static_static_ready
+        );
+        assert!(dev_b
+            .lookup_peer(&pub_a1)
+            .unwrap()
+            .keypairs()
+            .incoming()
+            .is_some());
+
+        // Rotate dev_a's private key: O(1) invalidation (0 X25519 ops), then
+        // subsequent handshake recomputes lazily and completes.
+        crate::crypto::reset_x25519_op_count();
+        dev_a.set_private_key(priv_a2);
+        assert!(
+            crate::crypto::x25519_op_count() <= 1,
+            "key rotation must not run per-peer X25519 DH"
+        );
+        assert!(
+            !dev_a
+                .lookup_peer(&pub_b)
+                .unwrap()
+                .handshake()
+                .static_static_ready
+        );
+        let pub_a2 = priv_a2.public_key();
+        dev_b.remove_peer(&pub_a1);
+        dev_b.new_peer(pub_a2).unwrap();
+        dev_b.start_peer(&pub_a2);
+
+        // Wait past REKEY_TIMEOUT or reset last_sent_handshake so initiation sends now.
+        dev_a.lookup_peer(&pub_b).unwrap().start(&dev_a.params);
+        dev_a
+            .lookup_peer(&pub_b)
+            .unwrap()
+            .set_last_sent_handshake(Instant::now() - Duration::from_secs(10));
+        dev_a.send_handshake_initiation(&pub_b, false);
+        assert!(
+            dev_a
+                .lookup_peer(&pub_b)
+                .unwrap()
+                .handshake()
+                .static_static_ready
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            dev_b.recv_from_bind(crate::conn::IpFamily::V4);
+            if dev_b
+                .lookup_peer(&pub_a2)
+                .unwrap()
+                .keypairs()
+                .incoming()
+                .is_some()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            dev_b
+                .lookup_peer(&pub_a2)
+                .unwrap()
+                .handshake()
+                .static_static_ready
+        );
+        assert!(dev_b
+            .lookup_peer(&pub_a2)
+            .unwrap()
+            .keypairs()
+            .incoming()
+            .is_some());
     }
 }

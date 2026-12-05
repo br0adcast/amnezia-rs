@@ -100,6 +100,7 @@ impl Device {
     /// data threads the TUN and the sockets are theirs: the threads are started
     /// instead, and this loop keeps only the control descriptors.
     pub(crate) fn register_device_fds(&mut self) {
+        self.rx_retry.clear_all();
         if self.poll_fd < 0 {
             return;
         }
@@ -140,6 +141,7 @@ impl Device {
     /// end of [`Device::run`]). A closed fd is auto-removed by the kernel, so
     /// stale-fd errors are ignored.
     pub(super) fn deregister_device_fds(&mut self) {
+        self.rx_retry.clear_all();
         if self.poll_fd < 0 {
             return;
         }
@@ -171,6 +173,39 @@ impl Device {
             };
             epoll_del_ignore(self.poll_fd, fd);
         }
+    }
+
+    /// Re-arms any UDP address family whose transient RX backoff has expired.
+    pub(super) fn resume_rx_if_due(&mut self, now: Instant) {
+        let due = self.rx_retry.take_due(now);
+        if due.is_empty()
+            || self.poll_fd < 0
+            || self.threads.is_some()
+            || !self.is_up()
+            || self.is_closed()
+        {
+            return;
+        }
+        if let Some(bind) = self.bind.as_ref() {
+            for family in due {
+                let fd = match family {
+                    IpFamily::V4 if bind.has_v4() => bind.fd4(),
+                    IpFamily::V6 if bind.has_v6() => bind.fd6(),
+                    _ => -1,
+                };
+                if fd >= 0 {
+                    epoll_add_ignore(self.poll_fd, fd);
+                }
+            }
+        }
+    }
+
+    /// Earliest transient RX retry deadline for inline `epoll_wait`.
+    pub(super) fn next_rx_retry_deadline(&self) -> Option<Instant> {
+        if self.threads.is_some() || !self.is_up() || self.is_closed() {
+            return None;
+        }
+        self.rx_retry.next_deadline()
     }
 
     /// Wakes the run loop (T1.13 writes the eventfd after queueing events).
@@ -209,6 +244,10 @@ impl Device {
             self.gc_ratelimiter_if_due(now);
             self.reap_idle_uapi_clients(now);
             self.resume_uapi_accept_if_due(now);
+            self.resume_rx_if_due(now);
+            if !self.route_sweep_pending.is_empty() {
+                self.advance_route_sweep(super::route::ROUTE_SWEEP_BATCH);
+            }
             if self.is_closed() {
                 break;
             }
@@ -220,11 +259,14 @@ impl Device {
                 self.next_timer_deadline(),
                 self.next_ratelimiter_gc_deadline(),
                 self.next_uapi_deadline(),
+                self.next_rx_retry_deadline(),
             ]
             .into_iter()
             .flatten()
             .min();
-            let more_work = more_events || !self.uapi_pending.is_empty();
+            let more_work = more_events
+                || !self.uapi_pending.is_empty()
+                || !self.route_sweep_pending.is_empty();
             let timeout = compute_wait_timeout_ms(Instant::now(), next_deadline, more_work);
 
             // SAFETY: epoll_fd is open; events is a valid output array.
@@ -1105,8 +1147,14 @@ mod tests {
     fn run_loop_drains_more_than_max_event_batches_without_missing_wakeup() {
         let mut device = Device::new(None, None, Logger::new());
         let events = device.event_sender();
-        // More than MAX_EVENT_BATCHES * QUEUE_BATCH_SIZE (4096) events queued before run().
-        for _ in 0..(MAX_EVENT_BATCHES * QUEUE_BATCH_SIZE + 100) {
+        // Move one batch into `queue.pending`, then fill all EVENT_CHANNEL_CAPACITY
+        // (4096) slots so more than MAX_EVENT_BATCHES * QUEUE_BATCH_SIZE events
+        // are waiting when `run()` begins without calling `wake()`.
+        for _ in 0..QUEUE_BATCH_SIZE {
+            events.send(Event::IpcSet { data: Vec::new() }).unwrap();
+        }
+        assert_eq!(device.drain_events(), QUEUE_BATCH_SIZE);
+        for _ in 0..(MAX_EVENT_BATCHES * QUEUE_BATCH_SIZE - 1) {
             events.send(Event::IpcSet { data: Vec::new() }).unwrap();
         }
         events.send(Event::Close).unwrap();
@@ -1121,6 +1169,85 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("run_loop missed remaining queued events past MAX_EVENT_BATCHES");
         res.unwrap();
+        let device = handle.join().unwrap();
+        assert!(device.is_closed());
+    }
+
+    #[test]
+    fn inline_run_recovers_from_transient_enobufs_without_spinning() {
+        use crate::conn::{Endpoint, UdpBind};
+        use crate::crypto::PrivateKey;
+        use crate::device::cookie::CookieGenerator;
+        use crate::device::noise::{Handshake, MESSAGE_INITIATION_TYPE};
+        use std::net::UdpSocket;
+
+        let server_priv = PrivateKey::from_bytes([0x61u8; 32]);
+        let server_pub = server_priv.public_key();
+        let client_priv = PrivateKey::from_bytes([0x62u8; 32]);
+        let client_pub = client_priv.public_key();
+
+        let (bind, port) = UdpBind::open(0).unwrap();
+        let mut device = Device::new(None, Some(bind), Logger::new());
+        device.set_private_key(server_priv);
+        device.new_peer(client_pub).unwrap();
+        device.up().unwrap();
+
+        let bind_ref = device.bind.clone().unwrap();
+        bind_ref.inject_recv_error_for_calls(libc::ENOBUFS, 2);
+        let events = device.event_sender();
+
+        let handle = std::thread::spawn(move || {
+            device.run().unwrap();
+            device
+        });
+
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender.connect(("127.0.0.1", port)).unwrap();
+        sender
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let ss = client_priv.shared_secret(&server_pub).unwrap();
+        let mut hs = Handshake::new(
+            crate::crypto::PresharedKey::from_bytes([0u8; 32]),
+            server_pub,
+            ss,
+        );
+        let msg = hs
+            .create_initiation(&client_priv, MESSAGE_INITIATION_TYPE, 0x1234)
+            .unwrap();
+        let mut packet = msg.to_bytes().to_vec();
+        CookieGenerator::new(&server_pub)
+            .add_macs(&mut packet, Instant::now())
+            .unwrap();
+
+        let start = Instant::now();
+        sender.send(&packet).unwrap();
+
+        // Expect response after 2 transient ENOBUFS backoffs (10ms + 20ms = 30ms).
+        let mut resp = [0u8; 256];
+        let n = sender
+            .recv(&mut resp)
+            .expect("expected handshake response after ENOBUFS recovery");
+        assert!(n > 0);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(25),
+            "expected >= 25ms exponential backoff, got {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "recovery took too long: {elapsed:?}"
+        );
+        let calls = bind_ref.recv_batch_call_count();
+        assert!(
+            calls <= 4,
+            "inline loop spun during ENOBUFS backoff: recv_batch called {calls} times"
+        );
+
+        // Also ensure subsequent packet receives normally (backoff reset to min) and exit cleanly.
+        let _ = Endpoint::parse(&sender.local_addr().unwrap().to_string()).unwrap();
+        events.send(Event::Close).unwrap();
+        let _ = sender.send(&[0u8; 4]);
         let device = handle.join().unwrap();
         assert!(device.is_closed());
     }

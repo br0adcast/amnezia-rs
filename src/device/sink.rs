@@ -8,8 +8,9 @@
 //! order, so its behaviour does not change; worker threads implement it by
 //! batching those calls into events for the control thread.
 
+use std::io;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::conn::{Endpoint, IpFamily};
 use crate::crypto::PublicKey;
@@ -18,6 +19,143 @@ use super::device::Device;
 use super::noise::{MESSAGE_COOKIE_REPLY_TYPE, MESSAGE_INITIATION_TYPE, MESSAGE_RESPONSE_TYPE};
 use super::snapshot::Snapshot;
 use super::timers::Activity;
+
+/// Minimum backoff before re-arming a UDP socket after a transient RX error
+/// (`ENOBUFS`/`ENOMEM`).
+pub(super) const RX_RETRY_MIN: Duration = Duration::from_millis(10);
+/// Maximum exponential backoff cap for transient RX socket errors.
+pub(super) const RX_RETRY_MAX: Duration = Duration::from_millis(500);
+
+/// Classification of non-`WouldBlock`/`Interrupted` UDP receive errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecvFailure {
+    /// Transient kernel buffer/memory exhaustion (`ENOBUFS`/`ENOMEM`); pause
+    /// epoll interest briefly with exponential backoff and re-arm later.
+    Transient,
+    /// Permanent per-family socket failure; stop polling this address family.
+    PermanentFamily,
+    /// Dead descriptor (`EBADF`/`ENOTSOCK`); shut the device down.
+    FatalFd,
+}
+
+/// Classifies an OS receive error returned by `recvmmsg(2)` / `recvfrom(2)`.
+pub(super) fn classify_recv_error(err: &io::Error) -> RecvFailure {
+    match err.raw_os_error() {
+        Some(libc::ENOBUFS) | Some(libc::ENOMEM) => RecvFailure::Transient,
+        Some(libc::EBADF) | Some(libc::ENOTSOCK) => RecvFailure::FatalFd,
+        _ => RecvFailure::PermanentFamily,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RxFamilyRetry {
+    paused_until: Option<Instant>,
+    next_delay: Duration,
+}
+
+impl RxFamilyRetry {
+    const fn new() -> Self {
+        Self {
+            paused_until: None,
+            next_delay: RX_RETRY_MIN,
+        }
+    }
+}
+
+/// Per-address-family exponential backoff state for transient UDP RX errors.
+///
+/// While a family is paused (`paused_until.is_some()`), its descriptor is
+/// removed from `epoll` so a level-triggered `EPOLLIN` or error condition does
+/// not busy-spin while kernel buffers recover.
+#[derive(Debug, Clone)]
+pub(super) struct RxBackoffState {
+    entries: [RxFamilyRetry; 2],
+}
+
+impl Default for RxBackoffState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RxBackoffState {
+    const FAMILIES: [IpFamily; 2] = [IpFamily::V4, IpFamily::V6];
+
+    pub(super) const fn new() -> Self {
+        Self {
+            entries: [RxFamilyRetry::new(), RxFamilyRetry::new()],
+        }
+    }
+
+    const fn index(family: IpFamily) -> usize {
+        match family {
+            IpFamily::V4 => 0,
+            IpFamily::V6 => 1,
+        }
+    }
+
+    /// Pauses `family` from `now` for its current backoff delay and doubles the
+    /// delay for consecutive transient failures up to [`RX_RETRY_MAX`].
+    pub(super) fn pause(&mut self, family: IpFamily, now: Instant) {
+        let entry = &mut self.entries[Self::index(family)];
+        let delay = entry.next_delay;
+        entry.paused_until = Some(now + delay);
+        entry.next_delay = delay.saturating_mul(2).min(RX_RETRY_MAX);
+    }
+
+    /// Pops all families whose pause deadline has elapsed by `now`.
+    ///
+    /// Keeps `next_delay` elevated until [`Self::mark_ok`] observes a
+    /// successful receive so repeated failures stay backed off.
+    pub(super) fn take_due(&mut self, now: Instant) -> Vec<IpFamily> {
+        let mut due = Vec::new();
+        for (idx, family) in Self::FAMILIES.into_iter().enumerate() {
+            let entry = &mut self.entries[idx];
+            if entry.paused_until.is_some_and(|until| until <= now) {
+                entry.paused_until = None;
+                due.push(family);
+            }
+        }
+        due
+    }
+
+    /// Earliest pause deadline across both families, if any.
+    pub(super) fn next_deadline(&self) -> Option<Instant> {
+        self.entries
+            .iter()
+            .filter_map(|entry| entry.paused_until)
+            .min()
+    }
+
+    /// Wait timeout in milliseconds for `epoll_wait` (`-1` when nothing is
+    /// paused, `0` when already due, `>= 1` when waiting on a future deadline).
+    pub(super) fn wait_timeout_ms(&self, now: Instant) -> libc::c_int {
+        let Some(deadline) = self.next_deadline() else {
+            return -1;
+        };
+        let left = deadline.saturating_duration_since(now);
+        if left.is_zero() {
+            0
+        } else {
+            left.as_micros().div_ceil(1000).clamp(1, i32::MAX as u128) as libc::c_int
+        }
+    }
+
+    /// Clears any pause on `family` and resets its backoff to [`RX_RETRY_MIN`].
+    pub(super) fn mark_ok(&mut self, family: IpFamily) {
+        self.clear(family);
+    }
+
+    /// Resets backoff state for `family`.
+    pub(super) fn clear(&mut self, family: IpFamily) {
+        self.entries[Self::index(family)] = RxFamilyRetry::new();
+    }
+
+    /// Resets backoff state for all families.
+    pub(super) fn clear_all(&mut self) {
+        self.entries = [RxFamilyRetry::new(), RxFamilyRetry::new()];
+    }
+}
 
 pub(super) trait Sink {
     /// A current view of the routing state. Taken at the start of a batch and
@@ -65,9 +203,13 @@ pub(super) trait Sink {
     /// that were staged waiting for it.
     fn transport_received(&mut self, peer: &PublicKey, now: Instant, data: bool, confirmed: bool);
 
-    /// The UDP socket for `family` failed; `fd_gone` when the descriptor itself
-    /// is dead rather than merely erroring.
-    fn receive_failed(&mut self, family: IpFamily, fd_gone: bool);
+    /// The UDP socket for `family` failed with a classified receive error.
+    fn receive_failed(&mut self, family: IpFamily, failure: RecvFailure);
+
+    /// A UDP receive on `family` succeeded; resets any transient backoff state.
+    fn receive_ok(&mut self, family: IpFamily) {
+        let _ = family;
+    }
 
     /// Whether the device is shutting down; batch loops stop early.
     fn closing(&self) -> bool;
@@ -150,16 +292,25 @@ impl Sink for Device {
         self.after_transport_received(peer, now, data.then_some(now), false, confirmed, false);
     }
 
-    fn receive_failed(&mut self, family: IpFamily, fd_gone: bool) {
+    fn receive_failed(&mut self, family: IpFamily, failure: RecvFailure) {
         // A non-transient error on a level-triggered fd would be reported by
         // epoll on every wait, hot-spinning the loop. A dead descriptor (or an
-        // already-closing device) shuts the loop down; any other error drops the
-        // fd from the interest set, like Go's receive goroutine exiting.
-        if fd_gone || self.is_closed() {
+        // already-closing device) shuts the loop down; a transient ENOBUFS or
+        // ENOMEM removes the fd temporarily with exponential backoff; any other
+        // error drops the fd permanently from the interest set.
+        if failure == RecvFailure::FatalFd || self.is_closed() {
             self.close();
+        } else if failure == RecvFailure::Transient {
+            self.deregister_bind_family(family);
+            self.rx_retry.pause(family, Instant::now());
         } else {
+            self.rx_retry.clear(family);
             self.deregister_bind_family(family);
         }
+    }
+
+    fn receive_ok(&mut self, family: IpFamily) {
+        self.rx_retry.mark_ok(family);
     }
 
     fn closing(&self) -> bool {
@@ -304,5 +455,82 @@ impl Device {
         if let Some(at) = activity.first_data {
             self.timers_data_sent(peer, at);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_recv_error_splits_transient_permanent_and_fatal() {
+        assert_eq!(
+            classify_recv_error(&io::Error::from_raw_os_error(libc::ENOBUFS)),
+            RecvFailure::Transient
+        );
+        assert_eq!(
+            classify_recv_error(&io::Error::from_raw_os_error(libc::ENOMEM)),
+            RecvFailure::Transient
+        );
+        assert_eq!(
+            classify_recv_error(&io::Error::from_raw_os_error(libc::EBADF)),
+            RecvFailure::FatalFd
+        );
+        assert_eq!(
+            classify_recv_error(&io::Error::from_raw_os_error(libc::ENOTSOCK)),
+            RecvFailure::FatalFd
+        );
+        assert_eq!(
+            classify_recv_error(&io::Error::from_raw_os_error(libc::ECONNREFUSED)),
+            RecvFailure::PermanentFamily
+        );
+        assert_eq!(
+            classify_recv_error(&io::Error::from_raw_os_error(libc::EIO)),
+            RecvFailure::PermanentFamily
+        );
+    }
+
+    #[test]
+    fn rx_backoff_state_exponential_cap_reset_and_non_spinning_timeout() {
+        let mut backoff = RxBackoffState::new();
+        let t0 = Instant::now();
+        assert_eq!(backoff.next_deadline(), None);
+        assert_eq!(backoff.wait_timeout_ms(t0), -1);
+
+        let expected_delays_ms = [10u64, 20, 40, 80, 160, 320, 500, 500];
+        let mut now = t0;
+        for delay_ms in expected_delays_ms {
+            backoff.pause(IpFamily::V4, now);
+            let deadline = backoff.next_deadline().expect("V4 should be paused");
+            assert_eq!(
+                deadline.duration_since(now),
+                Duration::from_millis(delay_ms)
+            );
+            // Sub-millisecond remaining wait must round up to >= 1ms (no spin).
+            let almost_due = deadline - Duration::from_micros(100);
+            assert_eq!(backoff.wait_timeout_ms(almost_due), 1);
+            assert!(backoff.take_due(almost_due).is_empty());
+
+            now = deadline;
+            assert_eq!(backoff.wait_timeout_ms(now), 0);
+            assert_eq!(backoff.take_due(now), vec![IpFamily::V4]);
+            assert_eq!(backoff.next_deadline(), None);
+        }
+
+        // V6 remains independent and mark_ok resets V4 back to RX_RETRY_MIN.
+        backoff.mark_ok(IpFamily::V4);
+        backoff.pause(IpFamily::V4, now);
+        assert_eq!(
+            backoff.next_deadline().unwrap().duration_since(now),
+            RX_RETRY_MIN
+        );
+
+        backoff.pause(IpFamily::V6, now);
+        assert_eq!(
+            backoff.take_due(now + RX_RETRY_MIN),
+            vec![IpFamily::V4, IpFamily::V6]
+        );
+        backoff.clear_all();
+        assert_eq!(backoff.next_deadline(), None);
     }
 }

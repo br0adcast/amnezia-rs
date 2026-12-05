@@ -515,6 +515,9 @@ pub struct Handshake {
     pub(crate) remote_ephemeral: PublicKey,
     /// `static_private · remote_static`, supplied by the caller.
     pub(crate) precomputed_static_static: [u8; KEY_SIZE],
+    /// Whether `precomputed_static_static` has been computed for the current
+    /// device static key (false for lazily constructed/invalidated peers).
+    pub(crate) static_static_ready: bool,
     /// Highest TAI64N timestamp accepted from this peer.
     pub(crate) last_timestamp: tai64n::Timestamp,
     /// When the last initiation was consumed (flood protection).
@@ -638,6 +641,31 @@ impl Handshake {
         remote_static: PublicKey,
         precomputed_static_static: [u8; KEY_SIZE],
     ) -> Self {
+        Self::new_with_static_static(
+            preshared_key,
+            remote_static,
+            precomputed_static_static,
+            true,
+        )
+    }
+
+    /// Creates a fresh handshake with `precomputed_static_static` deferred
+    /// until the first handshake for this peer.
+    pub(crate) fn new_lazy(remote_static: PublicKey) -> Self {
+        Self::new_with_static_static(
+            PresharedKey::from_bytes([0u8; KEY_SIZE]),
+            remote_static,
+            [0u8; KEY_SIZE],
+            false,
+        )
+    }
+
+    fn new_with_static_static(
+        preshared_key: PresharedKey,
+        remote_static: PublicKey,
+        precomputed_static_static: [u8; KEY_SIZE],
+        static_static_ready: bool,
+    ) -> Self {
         Self {
             state: HandshakeState::Zeroed,
             hash: initial_hash(),
@@ -649,6 +677,7 @@ impl Handshake {
             remote_static,
             remote_ephemeral: PublicKey::from_bytes([0u8; KEY_SIZE]),
             precomputed_static_static,
+            static_static_ready,
             last_timestamp: tai64n::Timestamp([0u8; tai64n::TIMESTAMP_SIZE]),
             last_initiation_consumption: None,
         }
@@ -741,6 +770,12 @@ impl Handshake {
         self.mix_hash(&static_);
 
         // Encrypt timestamp: KDF2(chainKey, key, chainKey, precomputed ss).
+        if !self.static_static_ready {
+            self.precomputed_static_static = local_static
+                .shared_secret(&self.remote_static)
+                .unwrap_or([0u8; KEY_SIZE]);
+            self.static_static_ready = true;
+        }
         if is_zero_bytes(&self.precomputed_static_static) {
             return Err(HandshakeError::ZeroPrecomputedStatic);
         }
@@ -784,6 +819,12 @@ impl Handshake {
     ) -> Result<ConsumedInitiation, HandshakeError> {
         let local_public = local_static.public_key();
         let prepared = prepare_initiation(local_static, &local_public, msg)?;
+        if !self.static_static_ready {
+            self.precomputed_static_static = local_static
+                .shared_secret(&self.remote_static)
+                .unwrap_or([0u8; KEY_SIZE]);
+            self.static_static_ready = true;
+        }
         self.consume_initiation_prepared(&prepared, msg, now)
     }
 

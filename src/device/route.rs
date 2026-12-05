@@ -27,9 +27,12 @@ use std::net::{IpAddr, SocketAddr};
 use std::os::fd::RawFd;
 
 use super::device::Device;
-use super::peer::ClearSrcReason;
+use super::peer::{ClearSrcReason, Peer};
 use super::run::{epoll_add, epoll_del_ignore};
 use crate::netlink::{self, NLMSG_HDRLEN, RTA_HDRLEN};
+
+/// Maximum number of peers queried per run-loop turn during a netlink route sweep.
+pub(super) const ROUTE_SWEEP_BATCH: usize = 64;
 
 /// Bytes read from a route socket at a time: room for the largest message.
 const NETLINK_READ_BYTES: usize = 1 << 16;
@@ -261,13 +264,15 @@ impl Device {
 
     /// Stops the watch, if one runs.
     pub(super) fn stop_route_watch(&mut self) {
+        self.route_sweep_pending.clear();
         if let Some(watch) = self.route_watch.take() {
             epoll_del_ignore(self.poll_fd, watch.fd());
         }
     }
 
     /// Takes in what the watch has: after route news, the sources whose
-    /// routes now leave elsewhere are dropped. A socket that fails in any
+    /// routes now leave elsewhere are dropped in bounded cursor batches of
+    /// [`ROUTE_SWEEP_BATCH`] peers per loop turn. A socket that fails in any
     /// other way is logged once at `ERROR` and given up, as a
     /// level-triggered `epoll` would keep waking on it; sources then stay
     /// until a timer, a new fwmark or a refused send drops them, as if the
@@ -281,51 +286,107 @@ impl Device {
         };
         match watch.read() {
             Ok(changed) => {
-                if changed {
-                    self.drop_sources_routed_elsewhere(|dst, src, mark| {
-                        watch.route_via(dst, src, mark)
-                    });
-                }
                 self.route_watch = Some(watch);
+                if changed {
+                    self.enqueue_route_sweep();
+                    self.advance_route_sweep(ROUTE_SWEEP_BATCH);
+                }
             }
             Err(err) => {
                 self.logger.errorf(format_args!(
                     "Failed to receive netlink message, no longer following routes: {err}"
                 ));
+                self.route_sweep_pending.clear();
                 epoll_del_ignore(self.poll_fd, watch.fd());
             }
         }
     }
 
+    /// Queues every peer that currently carries a sticky interface source for
+    /// route verification, replacing any earlier unfinished queue so repeated
+    /// route notifications coalesce instead of duplicating work.
+    pub(super) fn enqueue_route_sweep(&mut self) {
+        self.route_sweep_pending.clear();
+        for (&key, peer) in &self.peers {
+            if peer_sticky_route_target(peer).is_some() {
+                self.route_sweep_pending.push_back(key);
+            }
+        }
+    }
+
+    /// Checks up to `budget` pending sticky-source peers against the live
+    /// route watch.
+    pub(super) fn advance_route_sweep(&mut self, budget: usize) {
+        let Some(mut watch) = self.route_watch.take() else {
+            self.route_sweep_pending.clear();
+            return;
+        };
+        self.advance_route_sweep_with(budget, |dst, src, mark| watch.route_via(dst, src, mark));
+        self.route_watch = Some(watch);
+    }
+
+    /// Checks up to `budget` pending sticky-source peers using `route_via` and
+    /// returns how many netlink queries were performed.
+    pub(super) fn advance_route_sweep_with(
+        &mut self,
+        budget: usize,
+        mut route_via: impl FnMut(IpAddr, IpAddr, u32) -> RouteAnswer,
+    ) -> usize {
+        let mark = self.ipc_fwmark();
+        let mut checked = 0usize;
+        while checked < budget {
+            let Some(key) = self.route_sweep_pending.pop_front() else {
+                break;
+            };
+            let Some(peer) = self.peers.get(&key) else {
+                continue;
+            };
+            let Some((dst, src, expected_ifindex)) = peer_sticky_route_target(peer) else {
+                continue;
+            };
+            checked += 1;
+            if let RouteAnswer::Via(ifindex) = route_via(dst, src, mark) {
+                if ifindex != expected_ifindex {
+                    peer.mark_endpoint_src_for_clearing(ClearSrcReason::RouteChanged);
+                }
+            }
+        }
+        checked
+    }
+
     /// Marks for clearing the source of every peer whose route, as
     /// `route_via` tells it, now leaves by another interface than the one the
     /// source names (Go's answer handling, `device/sticky_linux.go:101-124`).
+    #[cfg(test)]
     fn drop_sources_routed_elsewhere(
         &self,
         mut route_via: impl FnMut(IpAddr, IpAddr, u32) -> RouteAnswer,
     ) {
         let mark = self.ipc_fwmark();
         for peer in self.peers.values() {
-            let Some(endpoint) = peer.endpoint() else {
+            let Some((dst, src, expected_ifindex)) = peer_sticky_route_target(peer) else {
                 continue;
             };
-            // Go asks only about a source with an interface (`:147`).
-            let Some(source) = endpoint.src().filter(|source| source.ifindex() != 0) else {
-                continue;
-            };
-            let dst = endpoint.to_socket_addr();
-            if let SocketAddr::V6(dst) = dst {
-                if dst.scope_id() != 0 || dst.ip().is_unicast_link_local() {
-                    continue;
-                }
-            }
-            if let RouteAnswer::Via(ifindex) = route_via(dst.ip(), source.addr(), mark) {
-                if ifindex != source.ifindex() {
+            if let RouteAnswer::Via(ifindex) = route_via(dst, src, mark) {
+                if ifindex != expected_ifindex {
                     peer.mark_endpoint_src_for_clearing(ClearSrcReason::RouteChanged);
                 }
             }
         }
     }
+}
+
+fn peer_sticky_route_target(peer: &Peer) -> Option<(IpAddr, IpAddr, u32)> {
+    let endpoint = peer.endpoint()?;
+    // Go asks only about a source with an interface (`:147`).
+    let source = endpoint.src().filter(|source| source.ifindex() != 0)?;
+    let dst = endpoint.to_socket_addr();
+    if let SocketAddr::V6(dst) = dst {
+        if dst.scope_id() != 0 || dst.ip().is_unicast_link_local() {
+            return None;
+        }
+    }
+    Some((dst.ip(), source.addr(), source.ifindex()))
 }
 
 #[cfg(test)]
@@ -707,5 +768,58 @@ mod tests {
         ));
         assert!(!routes_changed(&added[..added.len() - 1]), "cut short");
         assert!(!routes_changed(&[]));
+    }
+
+    #[test]
+    fn route_sweep_is_bounded_coalesced_and_resilient_to_peer_removal() {
+        let mut device = Device::new(None, None, Logger::new());
+        let mut keys = Vec::with_capacity(200);
+        for i in 0..200u16 {
+            let mut raw = [0u8; 32];
+            raw[..2].copy_from_slice(&i.to_le_bytes());
+            let key = PublicKey::from_bytes(raw);
+            device.new_peer(key).unwrap();
+            let mut endpoint =
+                Endpoint::parse(&format!("192.0.2.{}:51820", (i % 250) + 1)).unwrap();
+            endpoint.set_src(Source::new("10.0.0.2".parse().unwrap(), 2));
+            device.lookup_peer(&key).unwrap().set_endpoint(endpoint);
+            keys.push(key);
+        }
+
+        // Duplicate route news coalesces instead of duplicating the 200 keys.
+        device.enqueue_route_sweep();
+        assert_eq!(device.route_sweep_pending.len(), 200);
+        device.enqueue_route_sweep();
+        assert_eq!(device.route_sweep_pending.len(), 200);
+
+        // First batch processes at most ROUTE_SWEEP_BATCH (64) peers.
+        let mut seen = Vec::new();
+        let checked = device.advance_route_sweep_with(ROUTE_SWEEP_BATCH, |dst, _src, _mark| {
+            seen.push(dst);
+            RouteAnswer::Via(3)
+        });
+        assert_eq!(checked, ROUTE_SWEEP_BATCH);
+        assert_eq!(device.route_sweep_pending.len(), 200 - ROUTE_SWEEP_BATCH);
+
+        // Removing a pending peer mid-sweep skips it cleanly without crashing.
+        let removed_key = device.route_sweep_pending[0];
+        assert!(device.remove_peer(&removed_key));
+
+        let mut total_checked = checked;
+        while !device.route_sweep_pending.is_empty() {
+            let n = device.advance_route_sweep_with(ROUTE_SWEEP_BATCH, |_dst, _src, _mark| {
+                RouteAnswer::Via(3)
+            });
+            assert!(n <= ROUTE_SWEEP_BATCH);
+            total_checked += n;
+        }
+        assert_eq!(total_checked, 199);
+        for key in keys {
+            if key == removed_key {
+                assert!(device.lookup_peer(&key).is_none());
+            } else {
+                assert!(device.lookup_peer(&key).unwrap().clear_src_on_tx());
+            }
+        }
     }
 }

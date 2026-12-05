@@ -9,10 +9,11 @@
 //! [`Device::apply_data_event`], through the same functions the inline path
 //! calls.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::mpsc::TrySendError;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -29,10 +30,11 @@ use super::pool::Pool;
 use super::queue::{DataEvent, Event, EventSender};
 use super::receive::{recv_pipelined, RxIo, RxLine, RxReader, RxWriter, RX_PARK_LIMIT};
 use super::run::{
-    close_raw, drain_eventfd, epoll_add, epoll_create1, epoll_del_ignore, eventfd_create,
+    close_raw, drain_eventfd, epoll_add, epoll_add_ignore, epoll_create1, epoll_del_ignore,
+    eventfd_create,
 };
 use super::send::{read_tun_batch, send_staged, Pipeline, Transmit, TxIo, MAX_MESSAGE_SIZE};
-use super::sink::Sink;
+use super::sink::{RecvFailure, RxBackoffState, Sink};
 use super::snapshot::Snapshot;
 
 /// What the control thread shares with the data threads.
@@ -347,16 +349,70 @@ impl Fold {
     }
 }
 
-fn fold_into(
-    folds: &mut Vec<(PublicKey, Fold)>,
-    peer: &PublicKey,
-    now: Instant,
-    data: bool,
-    flag: bool,
-) {
-    match folds.iter_mut().find(|entry| entry.0 == *peer) {
-        Some(entry) => entry.1.add(now, data, flag),
-        None => folds.push((*peer, Fold::new(now, data, flag))),
+/// Number of distinct peers in a batch above which [`FoldMap`] promotes from
+/// linear scan to a `HashMap` index.
+const FOLD_MAP_PROMOTE_AT: usize = 16;
+
+/// Maximum `KeypairConfirmed` events retained across a congested flush retry.
+const MAX_RETRY_CONFIRMED: usize = 64;
+
+/// Per-peer folded activity map: linear scan for small batches (<= 16 peers),
+/// automatically promoted to a `HashMap` index for larger peer counts.
+struct FoldMap {
+    entries: Vec<(PublicKey, Fold)>,
+    index: Option<HashMap<PublicKey, usize>>,
+}
+
+impl FoldMap {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            index: None,
+        }
+    }
+
+    fn insert(&mut self, peer: &PublicKey, now: Instant, data: bool, flag: bool) {
+        if let Some(index) = self.index.as_mut() {
+            if let Some(&pos) = index.get(peer) {
+                self.entries[pos].1.add(now, data, flag);
+                return;
+            }
+            let pos = self.entries.len();
+            self.entries.push((*peer, Fold::new(now, data, flag)));
+            index.insert(*peer, pos);
+            return;
+        }
+        if let Some((_, fold)) = self.entries.iter_mut().find(|(key, _)| key == peer) {
+            fold.add(now, data, flag);
+            return;
+        }
+        if self.entries.len() == FOLD_MAP_PROMOTE_AT {
+            let mut index = HashMap::with_capacity(FOLD_MAP_PROMOTE_AT + 1);
+            for (pos, (key, _)) in self.entries.iter().enumerate() {
+                index.insert(*key, pos);
+            }
+            let pos = self.entries.len();
+            self.entries.push((*peer, Fold::new(now, data, flag)));
+            index.insert(*peer, pos);
+            self.index = Some(index);
+        } else {
+            self.entries.push((*peer, Fold::new(now, data, flag)));
+        }
+    }
+
+    fn drain(&mut self) -> std::vec::Drain<'_, (PublicKey, Fold)> {
+        self.index = None;
+        self.entries.drain(..)
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
     }
 }
 
@@ -381,13 +437,19 @@ pub(super) struct WorkerSink {
     /// Peers whose `handshake_needed_queued` flag this sink claimed for
     /// entries currently sitting in `pending` (released on failed flush or drop).
     claimed_handshakes: Vec<Arc<Peer>>,
-    received: Vec<(PublicKey, Fold)>,
-    sent: Vec<(PublicKey, Fold)>,
+    received: FoldMap,
+    sent: FoldMap,
     /// When the oldest folded activity not handed over yet came in.
     held_since: Option<Instant>,
-    /// Socket families that failed while their descriptor stayed alive; the
-    /// receive thread stops polling them, as the device's own loop would.
+    /// Socket families that failed permanently while their descriptor stayed
+    /// alive; the receive thread stops polling them, as the device's own loop
+    /// would.
     failed: Vec<IpFamily>,
+    /// Socket families that hit a transient RX error (`ENOBUFS`/`ENOMEM`) and
+    /// should be paused with exponential backoff.
+    transient: Vec<IpFamily>,
+    /// Families that had a successful receive since the last drain.
+    ok_families: [bool; 2],
     /// A failure that ends the device was reported; the thread stops.
     fatal: bool,
     #[cfg(test)]
@@ -411,10 +473,12 @@ impl WorkerSink {
             logger,
             pending: Vec::new(),
             claimed_handshakes: Vec::new(),
-            received: Vec::new(),
-            sent: Vec::new(),
+            received: FoldMap::new(),
+            sent: FoldMap::new(),
             held_since: None,
             failed: Vec::new(),
+            transient: Vec::new(),
+            ok_families: [false; 2],
             fatal: false,
             #[cfg(test)]
             tun_writes: Vec::new(),
@@ -479,30 +543,71 @@ impl WorkerSink {
 
     /// Hands what the batch produced to the control thread: the events in the
     /// order they happened, then one folded entry per peer and direction, then
-    /// a single wake. Returns whether anything was queued.
+    /// a single wake. Uses non-blocking `try_send` so a lagging control thread
+    /// never deadlocks or stalls worker threads. Returns whether anything was
+    /// queued.
     pub(super) fn flush(&mut self) -> bool {
         let mut claimed = std::mem::take(&mut self.claimed_handshakes);
+        let pending = std::mem::take(&mut self.pending);
         let mut queued = false;
-        for event in self.pending.drain(..) {
-            let is_handshake = matches!(event, DataEvent::HandshakeMessage { .. });
-            let handshake_needed_peer = match &event {
-                DataEvent::HandshakeNeeded { peer } => Some(*peer),
-                _ => None,
-            };
-            if self.events.send(Event::Data(event)).is_ok() {
-                queued = true;
-            } else {
-                if is_handshake {
-                    self.shared.handshake_taken();
+        let mut retry_pending = Vec::new();
+        for event in pending {
+            match self.events.try_send(Event::Data(event)) {
+                Ok(()) => {
+                    queued = true;
                 }
-                if let Some(key) = handshake_needed_peer {
-                    if let Some(pos) = claimed.iter().position(|p| p.public_key() == key) {
-                        claimed.swap_remove(pos).clear_handshake_needed();
+                Err(TrySendError::Full(Event::Data(event))) => match event {
+                    DataEvent::HandshakeMessage { .. } => {
+                        self.shared.handshake_taken();
                     }
-                }
+                    DataEvent::HandshakeNeeded { peer } => {
+                        if let Some(pos) = claimed.iter().position(|p| p.public_key() == peer) {
+                            claimed.swap_remove(pos).clear_handshake_needed();
+                        }
+                    }
+                    DataEvent::KeypairConfirmed { .. } => {
+                        if retry_pending.len() < MAX_RETRY_CONFIRMED {
+                            retry_pending.push(event);
+                        }
+                    }
+                    DataEvent::Fatal => {
+                        // Wake the control loop and retry delivering Fatal
+                        // until space opens or the device begins stopping/closing
+                        // (so `stop_data_threads().join()` can never deadlock).
+                        self.waker.wake();
+                        let mut fatal_event = Event::Data(DataEvent::Fatal);
+                        while !self.closing() {
+                            match self.events.try_send(fatal_event) {
+                                Ok(()) => {
+                                    queued = true;
+                                    break;
+                                }
+                                Err(TrySendError::Full(ev)) => {
+                                    fatal_event = ev;
+                                    std::thread::sleep(Duration::from_millis(1));
+                                }
+                                Err(TrySendError::Disconnected(_)) => break,
+                            }
+                        }
+                    }
+                    DataEvent::Received { .. } | DataEvent::Sent { .. } => {}
+                },
+                Err(TrySendError::Disconnected(Event::Data(event))) => match event {
+                    DataEvent::HandshakeMessage { .. } => {
+                        self.shared.handshake_taken();
+                    }
+                    DataEvent::HandshakeNeeded { peer } => {
+                        if let Some(pos) = claimed.iter().position(|p| p.public_key() == peer) {
+                            claimed.swap_remove(pos).clear_handshake_needed();
+                        }
+                    }
+                    _ => {}
+                },
+                Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => unreachable!(),
             }
         }
-        for (peer, fold) in self.received.drain(..) {
+        self.pending = retry_pending;
+        for (peer, fold) in self.received.drain() {
             let event = DataEvent::Received {
                 peer,
                 last: fold.last,
@@ -510,19 +615,27 @@ impl WorkerSink {
                 more_data: fold.more_data,
                 confirmed: fold.flag,
             };
-            queued |= self.events.send(Event::Data(event)).is_ok();
+            if self.events.try_send(Event::Data(event)).is_ok() {
+                queued = true;
+            }
         }
-        for (peer, fold) in self.sent.drain(..) {
+        for (peer, fold) in self.sent.drain() {
             let event = DataEvent::Sent {
                 peer,
                 last: fold.last,
                 first_data: fold.first_data,
                 sent: fold.flag,
             };
-            queued |= self.events.send(Event::Data(event)).is_ok();
+            if self.events.try_send(Event::Data(event)).is_ok() {
+                queued = true;
+            }
         }
-        self.held_since = None;
-        if queued {
+        self.held_since = if self.pending.is_empty() {
+            None
+        } else {
+            Some(Instant::now())
+        };
+        if queued || !self.pending.is_empty() {
             self.waker.wake();
         }
         queued
@@ -550,9 +663,21 @@ impl WorkerSink {
         left.as_micros().div_ceil(1000) as libc::c_int
     }
 
-    /// The socket families that failed since the last call.
+    /// The socket families that failed permanently since the last call.
     pub(super) fn take_failed(&mut self) -> Vec<IpFamily> {
         std::mem::take(&mut self.failed)
+    }
+
+    /// The socket families that failed transiently (`ENOBUFS`/`ENOMEM`) since
+    /// the last call.
+    pub(super) fn take_transient(&mut self) -> Vec<IpFamily> {
+        std::mem::take(&mut self.transient)
+    }
+
+    /// The socket families (`[V4, V6]`) that observed a successful receive
+    /// since the last call.
+    pub(super) fn take_ok_families(&mut self) -> [bool; 2] {
+        std::mem::take(&mut self.ok_families)
     }
 
     /// Reports a failure that ends the device.
@@ -630,19 +755,47 @@ impl Sink for WorkerSink {
     }
 
     fn transport_received(&mut self, peer: &PublicKey, now: Instant, data: bool, confirmed: bool) {
-        fold_into(&mut self.received, peer, now, data, confirmed);
+        self.received.insert(peer, now, data, confirmed);
         self.held_since.get_or_insert(now);
     }
 
-    fn receive_failed(&mut self, family: IpFamily, fd_gone: bool) {
+    fn receive_failed(&mut self, family: IpFamily, failure: RecvFailure) {
         // Same split as the device's own loop: a dead descriptor (or a device
-        // already closing) ends the device, any other error only stops the
-        // polling of that one socket.
-        if fd_gone || self.shared.state() == DeviceState::Closed {
+        // already closing) ends the device; transient ENOBUFS/ENOMEM triggers
+        // backoff; any other error stops polling that family.
+        if failure == RecvFailure::FatalFd || self.shared.state() == DeviceState::Closed {
             self.report_fatal();
-        } else if !self.failed.contains(&family) {
-            self.failed.push(family);
+            return;
         }
+        let idx = match family {
+            IpFamily::V4 => 0,
+            IpFamily::V6 => 1,
+        };
+        match failure {
+            RecvFailure::Transient => {
+                self.ok_families[idx] = false;
+                if !self.failed.contains(&family) && !self.transient.contains(&family) {
+                    self.transient.push(family);
+                }
+            }
+            RecvFailure::PermanentFamily => {
+                self.ok_families[idx] = false;
+                self.transient.retain(|&f| f != family);
+                if !self.failed.contains(&family) {
+                    self.failed.push(family);
+                }
+            }
+            RecvFailure::FatalFd => unreachable!(),
+        }
+    }
+
+    fn receive_ok(&mut self, family: IpFamily) {
+        let idx = match family {
+            IpFamily::V4 => 0,
+            IpFamily::V6 => 1,
+        };
+        self.ok_families[idx] = true;
+        self.transient.retain(|&f| f != family);
     }
 
     fn closing(&self) -> bool {
@@ -679,7 +832,7 @@ impl Sink for WorkerSink {
     }
 
     fn transport_sent(&mut self, peer: &PublicKey, now: Instant, data: bool, sent: bool) {
-        fold_into(&mut self.sent, peer, now, data, sent);
+        self.sent.insert(peer, now, data, sent);
         self.held_since.get_or_insert(now);
     }
 
@@ -757,7 +910,7 @@ impl Device {
     /// Hands the data threads the current routing view if it moved since the
     /// last hand-over. Nothing to do while the data path runs inline.
     pub(crate) fn publish_snapshot(&mut self) {
-        if self.workers <= 1 {
+        if self.threads.is_none() && self.workers <= 1 {
             return;
         }
         let snapshot = self.snapshot();
@@ -814,8 +967,22 @@ impl Poller {
         }
     }
 
+    fn add(&self, fd: RawFd) {
+        epoll_add_ignore(self.fd, fd);
+    }
+
     fn remove(&self, fd: RawFd) {
         epoll_del_ignore(self.fd, fd);
+    }
+}
+
+fn min_wait_timeout_ms(a: libc::c_int, b: libc::c_int) -> libc::c_int {
+    if a < 0 {
+        b
+    } else if b < 0 {
+        a
+    } else {
+        a.min(b)
     }
 }
 
@@ -974,9 +1141,12 @@ fn run_rx(
             None
         },
     ];
+    let mut rx_retry = RxBackoffState::new();
     let mut ready = [libc::epoll_event { events: 0, u64: 0 }; 3];
     loop {
-        let count = match poller.wait(&mut ready, sink.wait_timeout_ms(Instant::now())) {
+        let now = Instant::now();
+        let timeout = min_wait_timeout_ms(sink.wait_timeout_ms(now), rx_retry.wait_timeout_ms(now));
+        let count = match poller.wait(&mut ready, timeout) {
             Ok(count) => count,
             Err(err) => {
                 sink.logger
@@ -989,6 +1159,16 @@ fn run_rx(
         if stop_requested(&ready[..count], stop_fd) || sink.closing() {
             sink.flush();
             return;
+        }
+        let now = Instant::now();
+        for family in rx_retry.take_due(now) {
+            let (idx, fd) = match family {
+                IpFamily::V4 => (0, bind.fd4()),
+                IpFamily::V6 => (1, bind.fd6()),
+            };
+            if incoming[idx].is_some() && fd >= 0 {
+                poller.add(fd);
+            }
         }
         for slot in &ready[..count] {
             if sink.closing() {
@@ -1005,18 +1185,35 @@ fn run_rx(
             };
             recv_pipelined(&mut sink, &mut reader, &bind, logger, family);
         }
-        sink.flush_due(Instant::now());
+        let ok_families = sink.take_ok_families();
+        if ok_families[0] {
+            rx_retry.mark_ok(IpFamily::V4);
+        }
+        if ok_families[1] {
+            rx_retry.mark_ok(IpFamily::V6);
+        }
+        let now = Instant::now();
+        for family in sink.take_transient() {
+            let fd = match family {
+                IpFamily::V4 => bind.fd4(),
+                IpFamily::V6 => bind.fd6(),
+            };
+            poller.remove(fd);
+            rx_retry.pause(family, now);
+        }
         for family in sink.take_failed() {
             poller.remove(match family {
                 IpFamily::V4 => bind.fd4(),
                 IpFamily::V6 => bind.fd6(),
             });
+            rx_retry.clear(family);
             // That family is no longer read: its routine stops.
             match family {
                 IpFamily::V4 => incoming[0] = None,
                 IpFamily::V6 => incoming[1] = None,
             }
         }
+        sink.flush_due(now);
         if sink.failed_for_good() {
             sink.flush();
             return;
@@ -1042,6 +1239,7 @@ fn run_rx_writer(mut sink: WorkerSink, mut writer: RxWriter, tun: Option<Arc<Tun
     let io = RxIo {
         tun: tun.as_deref(),
         logger: sink.logger,
+        wait_on_tun_wouldblock: true,
     };
     loop {
         if writer.finish_ready(&mut sink, io) {
@@ -1474,12 +1672,17 @@ mod tests {
     fn a_socket_error_stops_polling_that_family_and_a_dead_descriptor_closes() {
         let (mut sink, mut queue) = sink_with_queue();
 
-        sink.receive_failed(IpFamily::V6, false);
-        sink.receive_failed(IpFamily::V6, false);
+        sink.receive_failed(IpFamily::V6, RecvFailure::PermanentFamily);
+        sink.receive_failed(IpFamily::V6, RecvFailure::PermanentFamily);
         assert_eq!(sink.take_failed(), vec![IpFamily::V6]);
+        assert!(!sink.flush(), "a permanent error is handled on the worker");
+
+        sink.receive_failed(IpFamily::V4, RecvFailure::Transient);
+        sink.receive_failed(IpFamily::V4, RecvFailure::Transient);
+        assert_eq!(sink.take_transient(), vec![IpFamily::V4]);
         assert!(!sink.flush(), "a transient error is handled on the worker");
 
-        sink.receive_failed(IpFamily::V4, true);
+        sink.receive_failed(IpFamily::V4, RecvFailure::FatalFd);
         assert!(sink.flush());
         assert!(matches!(drained(&mut queue).as_slice(), [DataEvent::Fatal]));
         assert!(sink.take_failed().is_empty());
@@ -1661,6 +1864,7 @@ mod tests {
             let io = RxIo {
                 tun: None,
                 logger: Logger::new(),
+                wait_on_tun_wouldblock: false,
             };
             recv_batched(
                 &mut self.sink,
@@ -3505,5 +3709,365 @@ mod tests {
         assert_eq!(device.workers, MAX_WORKERS);
         device.set_workers(4);
         assert_eq!(device.workers, 4);
+    }
+
+    #[test]
+    fn fold_map_merges_linear_and_promoted_hashmap_paths() {
+        let mut map = FoldMap::new();
+        assert!(map.is_empty());
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+
+        // Linear path (< FOLD_MAP_PROMOTE_AT = 16 peers).
+        for i in 0..8u8 {
+            let p = key(i);
+            map.insert(&p, at(i as u64), false, false);
+            map.insert(&p, at(i as u64 + 10), true, i % 2 == 0);
+            map.insert(&p, at(i as u64 + 20), true, false);
+        }
+        assert_eq!(map.len(), 8);
+        assert!(map.index.is_none());
+
+        // Promoted HashMap path (>= 16, up to 500 distinct peers).
+        for i in 8..500u16 {
+            let mut raw = [0u8; 32];
+            raw[..2].copy_from_slice(&i.to_le_bytes());
+            let p = PublicKey::from_bytes(raw);
+            map.insert(&p, at(1), false, false);
+            map.insert(&p, at(2), true, false);
+            map.insert(&p, at(3), true, true);
+        }
+        assert_eq!(map.len(), 500);
+        assert!(map.index.is_some());
+
+        let drained: Vec<_> = map.drain().collect();
+        assert_eq!(drained.len(), 500);
+        assert!(map.is_empty());
+        assert!(map.index.is_none());
+
+        let (_, first) = drained[0];
+        assert_eq!(first.last, at(20));
+        assert_eq!(first.first_data, Some(at(10)));
+        assert!(first.more_data);
+        assert!(first.flag);
+
+        let (_, promoted) = drained[200];
+        assert_eq!(promoted.last, at(3));
+        assert_eq!(promoted.first_data, Some(at(2)));
+        assert!(promoted.more_data);
+        assert!(promoted.flag);
+    }
+
+    #[test]
+    fn worker_sink_flush_does_not_block_on_full_channel_and_releases_counters() {
+        use crate::device::queue::event_channel_with_capacity;
+
+        let mut device = Device::new(None, None, Logger::new());
+        let peer_a = key(0x41);
+        let peer_b = key(0x42);
+        device.new_peer(peer_a).unwrap();
+        device.new_peer(peer_b).unwrap();
+        device.workers = 2;
+        device.up().unwrap();
+        device.publish_snapshot();
+
+        let (tx, rx) = event_channel_with_capacity(2);
+        let mut queue = EventQueue::new(rx);
+        let mut sink = WorkerSink::new(Arc::clone(&device.data), tx, Waker::none(), Logger::new());
+
+        // Pre-fill the bounded channel to capacity (2).
+        sink.events.try_send(Event::Close).unwrap();
+        sink.events.try_send(Event::Close).unwrap();
+
+        let now = Instant::now();
+        // Queue HandshakeMessage, HandshakeNeeded, KeypairConfirmed, and folded activity.
+        assert!(device.data.admit_handshake());
+        sink.pending.push(DataEvent::HandshakeMessage {
+            msg_type: 1,
+            packet: vec![1, 2, 3],
+            wire_len: 3,
+            endpoint: Endpoint::parse("127.0.0.1:51820").unwrap(),
+            now,
+        });
+        sink.handshake_needed(&peer_a);
+        sink.keypair_confirmed(&peer_b, vec![11], 99);
+        sink.transport_received(&peer_a, now, true, false);
+        sink.transport_sent(&peer_b, now, true, true);
+
+        // Flushing onto a full channel must not block.
+        assert!(!sink.flush());
+        assert_eq!(
+            device.data.handshakes_waiting(),
+            0,
+            "dropped HandshakeMessage must release handshakes_waiting"
+        );
+        // KeypairConfirmed is retained for retry on next flush (without unbounded growth).
+        assert_eq!(sink.pending.len(), 1);
+        assert!(matches!(
+            sink.pending[0],
+            DataEvent::KeypairConfirmed { peer, .. } if peer == peer_b
+        ));
+
+        // HandshakeNeeded flag was released so the next packet can re-claim it.
+        sink.handshake_needed(&peer_a);
+        assert_eq!(sink.pending.len(), 2);
+
+        // Once the control thread drains the 2 pre-filled events, the retained
+        // KeypairConfirmed + newly claimed HandshakeNeeded flush cleanly.
+        assert_eq!(queue.drain_batch(), 2);
+        assert!(matches!(queue.pop(), Some(Event::Close)));
+        assert!(matches!(queue.pop(), Some(Event::Close)));
+        assert!(sink.flush());
+        let events = drained(&mut queue);
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events[0], DataEvent::KeypairConfirmed { peer, .. } if peer == peer_b));
+        assert!(matches!(events[1], DataEvent::HandshakeNeeded { peer } if peer == peer_a));
+    }
+
+    #[test]
+    fn publish_snapshot_continues_while_threads_running_even_after_set_workers_one() {
+        let mut device = Device::new(None, None, Logger::new());
+        device.set_workers(2);
+        device.new_peer(key(1)).unwrap();
+
+        let stop_fd = eventfd_create().unwrap();
+        device.threads = Some(DataThreads {
+            stop_fd,
+            tx_wake_fd: -1,
+            handles: Vec::new(),
+            pool: None,
+            shared: Arc::clone(&device.data),
+        });
+
+        device.set_workers(1);
+        device.new_peer(key(2)).unwrap();
+        device.publish_snapshot();
+        assert!(
+            device.data.snapshot().peer(&key(2)).is_some(),
+            "publish_snapshot must continue updating running threads even after set_workers(1)"
+        );
+
+        device.stop_data_threads();
+    }
+
+    #[test]
+    fn worker_run_rx_recovers_from_transient_enobufs_without_spinning() {
+        let a_priv = PrivateKey::from_bytes([0x51u8; 32]);
+        let b_priv = PrivateKey::from_bytes([0x52u8; 32]);
+        let a_pub = a_priv.public_key();
+        let b_pub = b_priv.public_key();
+
+        let (bind_b, b_port) = UdpBind::open(0).unwrap();
+        let mut b = Device::new(None, Some(bind_b), Logger::new());
+        b.set_private_key(b_priv);
+        b.set_workers(2);
+        b.new_peer(a_pub).unwrap();
+        b.up().unwrap();
+
+        let bind_ref = b.bind.clone().unwrap();
+        bind_ref.inject_recv_error_for_calls(libc::ENOBUFS, 2);
+
+        let control = b.event_sender();
+        let handle = std::thread::spawn(move || {
+            b.run().unwrap();
+            b
+        });
+
+        let mut a = loopback(a_priv);
+        a.new_peer(b_pub).unwrap();
+        a.lookup_peer(&b_pub)
+            .unwrap()
+            .set_endpoint(Endpoint::parse(&format!("127.0.0.1:{b_port}")).unwrap());
+        a.up().unwrap();
+
+        let start = Instant::now();
+        a.send_handshake_initiation(&b_pub, false);
+        assert!(
+            wait_until(|| {
+                a.recv_from_bind(IpFamily::V4);
+                a.lookup_peer(&b_pub)
+                    .unwrap()
+                    .keypairs()
+                    .current()
+                    .is_some()
+            }),
+            "worker run_rx did not recover from ENOBUFS and complete handshake"
+        );
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(25),
+            "expected >= 25ms exponential backoff, got {elapsed:?}"
+        );
+        assert!(
+            bind_ref.recv_batch_call_count() <= 4,
+            "run_rx spun during ENOBUFS backoff: recv_batch called {} times",
+            bind_ref.recv_batch_call_count()
+        );
+
+        control.send(Event::Close).unwrap();
+        let _ = a.bind.as_ref().unwrap().send(
+            &[0u8; 4],
+            &Endpoint::parse(&format!("127.0.0.1:{b_port}")).unwrap(),
+        );
+        let b = handle.join().unwrap();
+        assert!(b.is_closed());
+    }
+
+    #[test]
+    fn down_and_live_rebind_are_bounded_under_tx_wouldblock() {
+        use crate::device::noise::DerivedKeypair;
+        use crate::device::peer::Keypair;
+        use std::net::{TcpListener, TcpStream};
+        use std::os::fd::AsRawFd;
+
+        // Build a saturated non-blocking AF_INET socket whose POLLOUT is unset
+        // so sendmsg returns EAGAIN/WouldBlock and poll(POLLOUT) would stall.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cli = TcpStream::connect(addr).unwrap();
+        let _srv = listener.accept().unwrap();
+        cli.set_nonblocking(true).unwrap();
+        let filler = [0x42u8; 8192];
+        loop {
+            // SAFETY: `cli` is an open non-blocking socket; `filler` is a valid read buffer.
+            let n = unsafe {
+                libc::send(
+                    cli.as_raw_fd(),
+                    filler.as_ptr().cast(),
+                    filler.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if n < 0 {
+                assert_eq!(io::Error::last_os_error().kind(), io::ErrorKind::WouldBlock);
+                break;
+            }
+        }
+
+        let (bind, _port) = UdpBind::open(0).unwrap();
+        // Replace bind's fd4 with a duplicate of the saturated socket so
+        // send_buffers hits WouldBlock.
+        // SAFETY: `cli` and `bind.fd4()` are valid open fds owned by this test.
+        assert_eq!(
+            unsafe { libc::dup2(cli.as_raw_fd(), bind.fd4()) },
+            bind.fd4()
+        );
+
+        let mut device = Device::new(None, Some(bind), Logger::new());
+        let peer_pub = key(0x61);
+        device.new_peer(peer_pub).unwrap();
+        device
+            .lookup_peer(&peer_pub)
+            .unwrap()
+            .set_endpoint(Endpoint::parse(&format!("127.0.0.1:{}", addr.port())).unwrap());
+        let kp = Keypair::from_derived(
+            &DerivedKeypair {
+                send_key: [0x77u8; 32],
+                recv_key: [0x88u8; 32],
+                is_initiator: true,
+            },
+            Instant::now(),
+            0x1111,
+            0xBEEF,
+        );
+        device
+            .lookup_peer(&peer_pub)
+            .unwrap()
+            .keypairs_mut()
+            .rotate(kp, true);
+        device.set_workers(2);
+        device.up().unwrap();
+        device.publish_snapshot();
+
+        // 1. Direct Pipeline::send_all with 24 in-flight containers while
+        //    sink.closing() is true must exit immediately on first WouldBlock.
+        let pool = Arc::new(Pool::new(2).unwrap());
+        let mut pipeline = Pipeline::new(pool);
+        let mut sink = WorkerSink::new(
+            Arc::clone(&device.data),
+            device.event_sender(),
+            Waker::none(),
+            Logger::new(),
+        );
+        let snapshot = device.snapshot();
+        let peer = device.peer_handle(&peer_pub).unwrap();
+        let bind_ref = device.bind.clone().unwrap();
+        let tx_io = TxIo {
+            tun: None,
+            bind: Some(&bind_ref),
+            logger: Logger::new(),
+        };
+        // Keep all 24 containers in one open super-packet batch so setup does
+        // not flush before `set_stopping(true)`.
+        pipeline.start_group(true);
+        for _ in 0..24 {
+            pipeline.transmit(
+                &mut sink,
+                &snapshot,
+                tx_io,
+                &peer_pub,
+                &peer,
+                vec![data_packet([10, 0, 0, 1], [10, 0, 0, 2], 64)],
+            );
+        }
+        pipeline.close_batch();
+        assert!(!pipeline.is_empty());
+        device.data.set_stopping(true);
+        let start = Instant::now();
+        pipeline.send_all(&mut sink, tx_io);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "Pipeline::send_all stalled for {elapsed:?} under WouldBlock during shutdown"
+        );
+        assert!(pipeline.is_empty());
+        device.data.set_stopping(false);
+
+        // 2. Real Device::down() and live listen_port rebind with running
+        //    DataThreads attached must both complete strictly within < 500 ms.
+        let attach_tx_thread = |dev: &mut Device| {
+            let stop_fd = eventfd_create().unwrap();
+            let tx_wake_fd = eventfd_create().unwrap();
+            let pool = Arc::new(Pool::new(2).unwrap());
+            let poller = Poller::new(&[stop_fd, tx_wake_fd]).unwrap();
+            let sink = dev.worker_sink().unwrap();
+            let bind = dev.bind.clone();
+            let pool_t = Arc::clone(&pool);
+            let handle = std::thread::Builder::new()
+                .name("awg-tun-bp-test".to_string())
+                .spawn(move || run_tx(sink, poller, pool_t, None, bind, stop_fd, tx_wake_fd))
+                .unwrap();
+            dev.threads = Some(DataThreads {
+                stop_fd,
+                tx_wake_fd,
+                handles: vec![handle],
+                pool: Some(pool),
+                shared: Arc::clone(&dev.data),
+            });
+        };
+
+        attach_tx_thread(&mut device);
+        let start = Instant::now();
+        device.ipc_set_listen_port(0).unwrap();
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "live listen_port rebind took {:?}",
+            start.elapsed()
+        );
+
+        let rebound_fd4 = device.bind.as_ref().unwrap().fd4();
+        // SAFETY: `cli` and `rebound_fd4` are valid open fds owned by this test.
+        assert_eq!(
+            unsafe { libc::dup2(cli.as_raw_fd(), rebound_fd4) },
+            rebound_fd4
+        );
+        attach_tx_thread(&mut device);
+        let start = Instant::now();
+        device.down().unwrap();
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "Device::down() took {:?}",
+            start.elapsed()
+        );
     }
 }

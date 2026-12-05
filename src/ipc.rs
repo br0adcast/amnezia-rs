@@ -453,10 +453,9 @@ impl Device {
             .map_err(|err| IpcError::invalid(format!("failed to get peer by public key: {err}")))?;
         // Go applies `private_key` immediately, so the dummy test uses the key
         // in effect after this request's `private_key` line (device.go:...).
-        let effective_public = match stage.private_key {
-            Some(private_key) => private_key.public_key(),
-            None => self.device_public_key(),
-        };
+        let effective_public = stage
+            .private_public_key
+            .unwrap_or_else(|| self.device_public_key());
         let dummy = public_key == effective_public;
         // `stage.live_keys` mirrors the device's peer set as prior blocks in
         // this request would leave it (including `replace_peers`/`remove`).
@@ -577,6 +576,7 @@ const REMOVING_NOTE: &str = "UAPI: Removing";
 #[derive(Default)]
 struct Stage {
     private_key: Option<PrivateKey>,
+    private_public_key: Option<PublicKey>,
     listen_port: Option<u16>,
     fwmark: Option<u32>,
     replace_peers: bool,
@@ -831,7 +831,9 @@ impl Stage {
         };
         if let Some(private_key) = self.private_key {
             if private_key != device.ipc_private_key() {
-                sim.remove(&private_key.public_key());
+                if let Some(public_key) = self.private_public_key {
+                    sim.remove(&public_key);
+                }
             }
         }
         let limit = device.max_peers();
@@ -977,6 +979,7 @@ fn stage_device_line(
         "private_key" => {
             let key = PrivateKey::from_maybe_zero_hex(value)
                 .map_err(|err| IpcError::invalid(format!("failed to set private_key: {err}")))?;
+            stage.private_public_key = Some(key.public_key());
             stage.private_key = Some(key);
             stage.note("UAPI: Updating private key");
         }
