@@ -91,6 +91,19 @@ while true; do sleep 0.1; done
 EOF
 chmod +x "$WORK/fake-daemon"
 
+cat > "$WORK/fake-daemon-early-exit" <<'EOF'
+#!/bin/sh
+exit 42
+EOF
+chmod +x "$WORK/fake-daemon-early-exit"
+
+cat > "$WORK/fake-daemon-no-tun" <<'EOF'
+#!/bin/sh
+trap 'exit 0' TERM INT
+while true; do sleep 0.1; done
+EOF
+chmod +x "$WORK/fake-daemon-no-tun"
+
 # Minimal iptables stand-ins so entrypoint.sh runs cleanly inside unshare
 # without needing kernel netfilter modules.
 mkdir -p "$WORK/bin"
@@ -783,5 +796,61 @@ allowed_ip=::/0
 " \
     "10.8.1.2/32 not-a-cidr" \
     check_midsetup_fail_closed
+
+# 16. Issue #65: Early daemon exit before TUN creation in client full-tunnel mode
+#     must leave a surviving sidecar namespace blocked (no underlay fallback).
+reset_netns
+ip link add eth0 type dummy
+ip link set eth0 up
+ip addr add 192.0.2.2/24 dev eth0
+ip -6 addr add 2001:db8:1::2/64 dev eth0
+ip route add default via 192.0.2.1 dev eth0 metric 100
+ip -6 route add default via 2001:db8:1::1 dev eth0 metric 100
+cat > "$WORK/early_exit.conf" <<'EOF'
+private_key=x
+public_key=y
+endpoint=198.51.100.7:51820
+allowed_ip=0.0.0.0/0
+allowed_ip=::/0
+EOF
+early_rc=0
+AWG_BIN="$WORK/fake-daemon-early-exit" AWG_IFACE=awgsc0 AWG_CONF="$WORK/early_exit.conf" \
+    AWG_ADDR="10.8.1.2/32 fd00::2/128" AWG_NAT=off \
+    sh "$entry" > "$WORK/early_exit.log" 2>&1 || early_rc=$?
+if [ "$early_rc" -eq 42 ]; then
+    ok "early_daemon_exit: preserves daemon exit status 42"
+else
+    fail "early_daemon_exit: exit status" "expected 42, got $early_rc (log: $(cat "$WORK/early_exit.log"))"
+fi
+assert_route_dev "early_daemon_exit: endpoint pinned via eth0" "" 198.51.100.7 eth0
+assert_route_blocked "early_daemon_exit: IPv4 blocked (no underlay fallback)" "" 203.0.113.10
+assert_route_blocked "early_daemon_exit: IPv6 blocked (no underlay fallback)" "-6" 2001:db8:2::10
+
+# 17. Issue #65: TUN wait timeout in client full-tunnel mode must kill the
+#     daemon and leave a surviving sidecar namespace blocked (no underlay fallback).
+reset_netns
+ip link add eth0 type dummy
+ip link set eth0 up
+ip addr add 192.0.2.2/24 dev eth0
+ip -6 addr add 2001:db8:1::2/64 dev eth0
+ip route add default via 192.0.2.1 dev eth0 metric 100
+ip -6 route add default via 2001:db8:1::1 dev eth0 metric 100
+timeout_rc=0
+AWG_BIN="$WORK/fake-daemon-no-tun" AWG_IFACE=awgsc0 AWG_CONF="$WORK/early_exit.conf" \
+    AWG_ADDR="10.8.1.2/32 fd00::2/128" AWG_NAT=off AWG_TUN_WAIT_TICKS=3 \
+    sh "$entry" > "$WORK/tun_timeout.log" 2>&1 || timeout_rc=$?
+if [ "$timeout_rc" -eq 1 ]; then
+    ok "tun_wait_timeout: exited with status 1"
+else
+    fail "tun_wait_timeout: exit status" "expected 1, got $timeout_rc (log: $(cat "$WORK/tun_timeout.log"))"
+fi
+if grep -q "FATAL: awgsc0 did not appear" "$WORK/tun_timeout.log"; then
+    ok "tun_wait_timeout: logged FATAL timeout"
+else
+    fail "tun_wait_timeout: FATAL log" "unexpected log: $(cat "$WORK/tun_timeout.log")"
+fi
+assert_route_dev "tun_wait_timeout: endpoint pinned via eth0" "" 198.51.100.7 eth0
+assert_route_blocked "tun_wait_timeout: IPv4 blocked (no underlay fallback)" "" 203.0.113.10
+assert_route_blocked "tun_wait_timeout: IPv6 blocked (no underlay fallback)" "-6" 2001:db8:2::10
 
 exit "$failed"

@@ -44,6 +44,10 @@ cat > "$FLOW_DIR/bin/daemon" <<'EOF'
 echo "WG_MTU=${WG_MTU:-unset} $*" >> "$FLOW_DIR/daemon"
 case "${FLOW_DAEMON_MODE:-normal}" in
     crash42) exit 42 ;;
+    notun)
+        trap 'exit 0' TERM INT
+        while true; do sleep 0.1; done
+        ;;
     sigkill)
         : > "$FLOW_DIR/link.$2"
         (sleep 0.15; kill -KILL $$) &
@@ -977,6 +981,32 @@ for sig_spec in "INT:130" "TERM:143"; do
     wait "$_killer_pid" 2>/dev/null || true
     check_has "startup abort on SIG$sig_name exits $sig_rc" "rc=$sig_rc" "$FLOW_DIR/sig_abort_$sig_name"
 done
+
+# 6. Issue #65: Early daemon exit and TUN wait timeout in client full-tunnel mode
+#    must pin endpoints and block underlay defaults (fail closed, no leak).
+flow_v4=1
+flow_v6=1
+: > "$FLOW_DIR/routes.early_crash_full"
+start early_crash_full AWG_CONF="$FLOW_DIR/v4ep_dual.conf" AWG_ADDR="10.8.1.2/32 fd00::2/128" \
+    FLOW_DAEMON_MODE=crash42 FLOW_ROUTES="$FLOW_DIR/routes.early_crash_full"
+check_has "early crash full-tunnel: FATAL" "FATAL: daemon exited with status 42 before awgflow0 appeared" "$FLOW_DIR/early_crash_full"
+check_has "early crash full-tunnel: preserves rc=42" "rc=42" "$FLOW_DIR/early_crash_full"
+check_has "early crash full-tunnel: pins endpoint" "route replace 198.51.100.7/32 via 172.30.0.1 dev awgflowveth" "$FLOW_DIR/routes.early_crash_full"
+check_has "early crash full-tunnel: flushes IPv4 default" "route del default" "$FLOW_DIR/routes.early_crash_full"
+check_has "early crash full-tunnel: blocks IPv4 default" "route replace unreachable 0.0.0.0/0" "$FLOW_DIR/routes.early_crash_full"
+check_has "early crash full-tunnel: flushes IPv6 default" "-6 route del default" "$FLOW_DIR/routes.early_crash_full"
+check_has "early crash full-tunnel: blocks IPv6 default" "-6 route replace unreachable ::/0" "$FLOW_DIR/routes.early_crash_full"
+
+: > "$FLOW_DIR/routes.tun_timeout_full"
+start tun_timeout_full AWG_CONF="$FLOW_DIR/v4ep_dual.conf" AWG_ADDR="10.8.1.2/32 fd00::2/128" \
+    FLOW_DAEMON_MODE=notun AWG_TUN_WAIT_TICKS=2 FLOW_ROUTES="$FLOW_DIR/routes.tun_timeout_full"
+check_has "TUN timeout full-tunnel: FATAL" "FATAL: awgflow0 did not appear" "$FLOW_DIR/tun_timeout_full"
+check_has "TUN timeout full-tunnel: exit code" "rc=1" "$FLOW_DIR/tun_timeout_full"
+check_has "TUN timeout full-tunnel: pins endpoint" "route replace 198.51.100.7/32 via 172.30.0.1 dev awgflowveth" "$FLOW_DIR/routes.tun_timeout_full"
+check_has "TUN timeout full-tunnel: flushes IPv4 default" "route del default" "$FLOW_DIR/routes.tun_timeout_full"
+check_has "TUN timeout full-tunnel: blocks IPv4 default" "route replace unreachable 0.0.0.0/0" "$FLOW_DIR/routes.tun_timeout_full"
+check_has "TUN timeout full-tunnel: flushes IPv6 default" "-6 route del default" "$FLOW_DIR/routes.tun_timeout_full"
+check_has "TUN timeout full-tunnel: blocks IPv6 default" "-6 route replace unreachable ::/0" "$FLOW_DIR/routes.tun_timeout_full"
 
 rm -rf "$FLOW_DIR"
 exit "$failed"

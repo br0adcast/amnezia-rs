@@ -1375,6 +1375,9 @@ wait_daemon() {
 abort_if_stopping() {
     [ "$stop_requested" = 1 ] || return 0
     log "aborting setup because stop was requested"
+    if [ "${client_full_tunnel:-0}" = 1 ] && command -v block_full_tunnel_defaults >/dev/null 2>&1; then
+        block_full_tunnel_defaults
+    fi
     if [ -n "${daemon_pid:-}" ]; then
         kill -TERM "$daemon_pid" 2>/dev/null
         wait_daemon
@@ -1637,56 +1640,7 @@ if ip link show "$IFACE" >/dev/null 2>&1; then
     exit 1
 fi
 
-abort_if_stopping
-log "mode: $AWG_MODE (nat: $AWG_NAT, block_unrouted_family: $AWG_BLOCK_UNROUTED_FAMILY)"
-log "starting: $BIN -f $IFACE --config $CONF (LOG_LEVEL=$LOG_LEVEL)"
-LOG_LEVEL="$LOG_LEVEL" "$BIN" -f "$IFACE" --config "$CONF" &
-daemon_pid=$!
-log "daemon pid=$daemon_pid"
-abort_if_stopping
-
-# Wait for $IFACE while monitoring daemon liveness and stop signals.
-i=0
-while ! ip link show "$IFACE" >/dev/null 2>&1; do
-    abort_if_stopping
-    if ! kill -0 "$daemon_pid" 2>/dev/null; then
-        wait "$daemon_pid" 2>/dev/null
-        daemon_rc=$?
-        daemon_reaped=1
-        if [ "$daemon_rc" -ne 0 ] || ! ip link show "$IFACE" >/dev/null 2>&1; then
-            log "FATAL: daemon exited with status $daemon_rc before $IFACE appeared"
-            [ "$daemon_rc" -ne 0 ] || daemon_rc=1
-            exit "$daemon_rc"
-        fi
-        break
-    fi
-    i=$((i + 1))
-    if [ "$i" -ge 100 ]; then
-        log "FATAL: $IFACE did not appear after 10s"
-        kill -TERM "$daemon_pid" 2>/dev/null
-        wait "$daemon_pid" 2>/dev/null
-        daemon_reaped=1
-        exit 1
-    fi
-    sleep 0.1
-done
-log "$IFACE is present"
-
-# The daemon reads `--config` before creating $IFACE; remove converted secrets now.
-cleanup_runtime_secrets
-
-# Read actual tunnel MTU before configuring IPv6 addresses or routes (Linux
-# disables IPv6 on interfaces whose MTU is below 1280).
-tun_mtu=$(cat "$SYS_CLASS_NET/$IFACE/mtu" 2>/dev/null)
-case "$tun_mtu" in
-    ''|*[!0-9]*)
-        tun_mtu=$(ip -o link show "$IFACE" 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "mtu") { print $(i + 1); exit } }')
-        ;;
-esac
-case "$tun_mtu" in
-    ''|*[!0-9]*) tun_mtu=$WG_MTU ;;
-    *) tun_mtu=$(dec_int "$tun_mtu" "$WG_MTU") ;;
-esac
+# --- Fail-closed routing helpers (installed BEFORE daemon launch) ---
 
 # Best-effort default flush used during fail-closed teardown on setup errors.
 flush_default_routes_best_effort() {
@@ -1699,84 +1653,38 @@ flush_default_routes_best_effort() {
     done
 }
 
+# Flushes underlay defaults and installs `unreachable` guards for full-tunnel
+# client families so a surviving sidecar namespace never falls back to underlay.
+block_full_tunnel_defaults() {
+    [ "${client_full_tunnel:-0}" = 1 ] || return 0
+    if [ "$full_v4" = 1 ] || [ "$AWG_BLOCK_UNROUTED_FAMILY" = on ]; then
+        flush_default_routes_best_effort ""
+        ip route replace unreachable 0.0.0.0/0 2>/dev/null || true
+    fi
+    if ! ipv6_disabled_in_kernel; then
+        if [ "$full_v6" = 1 ] || [ "$AWG_BLOCK_UNROUTED_FAMILY" = on ]; then
+            flush_default_routes_best_effort "-6"
+            ip -6 route replace unreachable ::/0 2>/dev/null || true
+        fi
+    fi
+}
+
 # Fatal network/routing error handler: in client full-tunnel mode, ensure
 # underlay default routes are flushed and blocked so a shared sidecar netns
 # never fails open after an error, then stop and reap the daemon.
 fail_setup() {
+    _fs_rc=${2:-1}
     log "FATAL: $1"
-    if [ "$client_full_tunnel" = 1 ]; then
-        if [ "$full_v4" = 1 ] || [ "$AWG_BLOCK_UNROUTED_FAMILY" = on ]; then
-            flush_default_routes_best_effort ""
-            ip route replace unreachable 0.0.0.0/0 2>/dev/null || true
-        fi
-        if ! ipv6_disabled_in_kernel; then
-            if [ "$full_v6" = 1 ] || [ "$AWG_BLOCK_UNROUTED_FAMILY" = on ]; then
-                flush_default_routes_best_effort "-6"
-                ip -6 route replace unreachable ::/0 2>/dev/null || true
-            fi
-        fi
-    fi
+    block_full_tunnel_defaults
     if [ -n "${daemon_pid:-}" ] && [ "$daemon_reaped" = 0 ]; then
         kill -TERM "$daemon_pid" 2>/dev/null
         wait "$daemon_pid" 2>/dev/null
         daemon_reaped=1
     fi
-    exit 1
+    exit "$_fs_rc"
 }
 
 fail_route() { fail_setup "$1"; }
-
-abort_if_stopping
-if ! _up_err=$(ip link set "$IFACE" up 2>&1); then
-    fail_setup "could not set $IFACE up: $_up_err"
-fi
-[ -z "$_up_err" ] || log "$_up_err"
-ip -o link show "$IFACE"
-ip -o addr show "$IFACE"
-
-set -f
-for a in $addrs; do
-    [ -n "$a" ] || continue
-    if is_ipv6 "$a" && ipv6_disabled_on_iface; then
-        if ipv6_disabled_in_kernel; then
-            log "WARN: skipping IPv6 address $a: kernel IPv6 is disabled"
-        elif [ "$tun_mtu" -lt 1280 ]; then
-            log "WARN: skipping IPv6 address $a: $IFACE MTU ($tun_mtu) is below IPv6 minimum 1280"
-        else
-            log "WARN: skipping IPv6 address $a: IPv6 is disabled on $IFACE"
-        fi
-        continue
-    fi
-    log "addr: $a dev $IFACE"
-    if _addr_err=$(ip addr add "$a" dev "$IFACE" 2>&1); then
-        [ -z "$_addr_err" ] || log "$_addr_err"
-    else
-        case "$_addr_err" in
-            *"File exists"*|*"Address already assigned"*|*"address already assigned"*)
-                log "addr: $a already present on $IFACE"
-                ;;
-            *)
-                set +f
-                fail_setup "could not add addr $a on $IFACE: $_addr_err"
-                ;;
-        esac
-    fi
-done
-set +f
-ip -o addr show "$IFACE"
-
-have_v4=0
-if ip -4 addr show dev "$IFACE" scope global 2>/dev/null | grep -q "inet "; then
-    have_v4=1
-fi
-have_v6=0
-if ! ipv6_disabled_on_iface && ip -6 addr show dev "$IFACE" scope global 2>/dev/null | grep -q "inet6"; then
-    have_v6=1
-fi
-log "tunnel IPv4: $([ "$have_v4" = 1 ] && echo "address present" || echo "no IPv4 address in this profile")"
-log "tunnel IPv6: $([ "$have_v6" = 1 ] && echo "address present" || echo "no global address in this profile")"
-
-# --- Routing helpers ---
 
 # Extracts "<gw>|<dev>|<onlink>" from the first default route for family `$1`
 # ("" or "-6"). Filters `$1 == "default"` because BusyBox `ip route show default`
@@ -1989,10 +1897,10 @@ EOF
     esac
 }
 
-# --- Phase 1 of routing (BEFORE NAT, MSS, and ip_forward):
+# --- Phase 1 of routing (BEFORE daemon launch, TUN wait, NAT, MSS, and ip_forward):
 # Pin covered/required peer endpoints and flush underlay defaults in client
-# full-tunnel mode so neither sidecar processes nor forwarding can leak during
-# firewall setup.
+# full-tunnel mode so neither early daemon failure, TUN wait timeouts, nor
+# sidecar processes during startup can leak traffic to the underlay.
 block_or_replace_v4=0
 block_or_replace_v6=0
 if [ "$client_full_tunnel" = 1 ]; then
@@ -2043,6 +1951,111 @@ fi
 if [ "$block_or_replace_v6" = 1 ]; then
     flush_default_routes "-6"
 fi
+
+abort_if_stopping
+log "mode: $AWG_MODE (nat: $AWG_NAT, block_unrouted_family: $AWG_BLOCK_UNROUTED_FAMILY)"
+log "starting: $BIN -f $IFACE --config $CONF (LOG_LEVEL=$LOG_LEVEL)"
+LOG_LEVEL="$LOG_LEVEL" "$BIN" -f "$IFACE" --config "$CONF" &
+daemon_pid=$!
+log "daemon pid=$daemon_pid"
+abort_if_stopping
+
+# Wait for $IFACE while monitoring daemon liveness and stop signals.
+tun_wait_ticks="${AWG_TUN_WAIT_TICKS:-100}"
+case "$tun_wait_ticks" in
+    ''|*[!0-9]*) tun_wait_ticks=100 ;;
+    *)
+        tun_wait_ticks=$(dec_int "$tun_wait_ticks" 100)
+        [ "$tun_wait_ticks" -ge 1 ] || tun_wait_ticks=100
+        ;;
+esac
+i=0
+while ! ip link show "$IFACE" >/dev/null 2>&1; do
+    abort_if_stopping
+    if ! kill -0 "$daemon_pid" 2>/dev/null; then
+        wait "$daemon_pid" 2>/dev/null
+        daemon_rc=$?
+        daemon_reaped=1
+        if [ "$daemon_rc" -ne 0 ] || ! ip link show "$IFACE" >/dev/null 2>&1; then
+            _early_rc=$daemon_rc
+            [ "$_early_rc" -ne 0 ] || _early_rc=1
+            fail_setup "daemon exited with status $daemon_rc before $IFACE appeared" "$_early_rc"
+        fi
+        break
+    fi
+    i=$((i + 1))
+    if [ "$i" -ge "$tun_wait_ticks" ]; then
+        fail_setup "$IFACE did not appear (timed out after ${tun_wait_ticks}x0.1s)" 1
+    fi
+    sleep 0.1
+done
+log "$IFACE is present"
+
+# The daemon reads `--config` before creating $IFACE; remove converted secrets now.
+cleanup_runtime_secrets
+
+# Read actual tunnel MTU before configuring IPv6 addresses or routes (Linux
+# disables IPv6 on interfaces whose MTU is below 1280).
+tun_mtu=$(cat "$SYS_CLASS_NET/$IFACE/mtu" 2>/dev/null)
+case "$tun_mtu" in
+    ''|*[!0-9]*)
+        tun_mtu=$(ip -o link show "$IFACE" 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "mtu") { print $(i + 1); exit } }')
+        ;;
+esac
+case "$tun_mtu" in
+    ''|*[!0-9]*) tun_mtu=$WG_MTU ;;
+    *) tun_mtu=$(dec_int "$tun_mtu" "$WG_MTU") ;;
+esac
+
+abort_if_stopping
+if ! _up_err=$(ip link set "$IFACE" up 2>&1); then
+    fail_setup "could not set $IFACE up: $_up_err"
+fi
+[ -z "$_up_err" ] || log "$_up_err"
+ip -o link show "$IFACE"
+ip -o addr show "$IFACE"
+
+set -f
+for a in $addrs; do
+    [ -n "$a" ] || continue
+    if is_ipv6 "$a" && ipv6_disabled_on_iface; then
+        if ipv6_disabled_in_kernel; then
+            log "WARN: skipping IPv6 address $a: kernel IPv6 is disabled"
+        elif [ "$tun_mtu" -lt 1280 ]; then
+            log "WARN: skipping IPv6 address $a: $IFACE MTU ($tun_mtu) is below IPv6 minimum 1280"
+        else
+            log "WARN: skipping IPv6 address $a: IPv6 is disabled on $IFACE"
+        fi
+        continue
+    fi
+    log "addr: $a dev $IFACE"
+    if _addr_err=$(ip addr add "$a" dev "$IFACE" 2>&1); then
+        [ -z "$_addr_err" ] || log "$_addr_err"
+    else
+        case "$_addr_err" in
+            *"File exists"*|*"Address already assigned"*|*"address already assigned"*)
+                log "addr: $a already present on $IFACE"
+                ;;
+            *)
+                set +f
+                fail_setup "could not add addr $a on $IFACE: $_addr_err"
+                ;;
+        esac
+    fi
+done
+set +f
+ip -o addr show "$IFACE"
+
+have_v4=0
+if ip -4 addr show dev "$IFACE" scope global 2>/dev/null | grep -q "inet "; then
+    have_v4=1
+fi
+have_v6=0
+if ! ipv6_disabled_on_iface && ip -6 addr show dev "$IFACE" scope global 2>/dev/null | grep -q "inet6"; then
+    have_v6=1
+fi
+log "tunnel IPv4: $([ "$have_v4" = 1 ] && echo "address present" || echo "no IPv4 address in this profile")"
+log "tunnel IPv6: $([ "$have_v6" = 1 ] && echo "address present" || echo "no global address in this profile")"
 
 # --- Firewall: probe -t nat and -t mangle independently ---
 probe_ipt_table() {
