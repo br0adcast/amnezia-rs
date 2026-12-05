@@ -12,6 +12,28 @@ export LC_ALL=C
 here=$(cd "$(dirname "$0")" && pwd)
 entry="$here/../../docker/entrypoint.sh"
 
+resolve_container_bin() {
+    if [ -n "${AWG_CONTAINER_BIN:-}" ]; then
+        printf '%s\n' "$AWG_CONTAINER_BIN"
+        return 0
+    fi
+    for _cand in \
+        "$here/../../target/debug/amnezia-rs" \
+        "$here/../../target/release/amnezia-rs" \
+        /usr/local/bin/amnezia-rs \
+        /amnezia-rs
+    do
+        if [ -x "$_cand" ]; then
+            printf '%s\n' "$_cand"
+            return 0
+        fi
+    done
+    echo "FAIL: amnezia-rs binary not found" >&2
+    return 1
+}
+AWG_CONTAINER_BIN=$(resolve_container_bin) || exit 1
+export AWG_CONTAINER_BIN
+
 if [ "${AWG_SIDECAR_NETNS_INNER:-0}" != 1 ]; then
     self="$here/$(basename "$0")"
     require_netns=0
@@ -27,19 +49,19 @@ if [ "${AWG_SIDECAR_NETNS_INNER:-0}" != 1 ]; then
         exit 0
     fi
     if unshare -Urmnp --fork --mount-proc --map-root-user test -r "$self" 2>/dev/null; then
-        exec env AWG_SIDECAR_NETNS_INNER=1 \
+        exec env AWG_SIDECAR_NETNS_INNER=1 AWG_CONTAINER_BIN="$AWG_CONTAINER_BIN" \
             unshare -Urmnp --fork --mount-proc --map-root-user \
             sh "$self"
     elif [ "$(id -u)" = 0 ] && unshare -mnp --fork --mount-proc test -r "$self" 2>/dev/null; then
-        exec env AWG_SIDECAR_NETNS_INNER=1 \
+        exec env AWG_SIDECAR_NETNS_INNER=1 AWG_CONTAINER_BIN="$AWG_CONTAINER_BIN" \
             unshare -mnp --fork --mount-proc \
             sh "$self"
     elif command -v sudo >/dev/null 2>&1 && sudo -n unshare -mnp --fork --mount-proc test -r "$self" 2>/dev/null; then
         exec sudo -n unshare -mnp --fork --mount-proc \
-            env AWG_SIDECAR_NETNS_INNER=1 sh "$self"
+            env AWG_SIDECAR_NETNS_INNER=1 AWG_CONTAINER_BIN="$AWG_CONTAINER_BIN" sh "$self"
     elif command -v sudo >/dev/null 2>&1 && sudo -n unshare -rmnp --fork --mount-proc test -r "$self" 2>/dev/null; then
         exec sudo -n unshare -rmnp --fork --mount-proc \
-            env AWG_SIDECAR_NETNS_INNER=1 sh "$self"
+            env AWG_SIDECAR_NETNS_INNER=1 AWG_CONTAINER_BIN="$AWG_CONTAINER_BIN" sh "$self"
     fi
     if [ "$require_netns" = 1 ]; then
         echo "FAIL: cannot create isolated net namespace (unprivileged unshare and sudo -n unshare unavailable)" >&2
@@ -48,6 +70,24 @@ if [ "${AWG_SIDECAR_NETNS_INNER:-0}" != 1 ]; then
     echo "skip: unprivileged user+net namespaces unavailable"
     exit 0
 fi
+
+# Inside the isolated mount+net namespace: provide a writable /var/run/amneziawg
+# and /dev/net/tun so real-daemon `amnezia-rs container` tests can create TUNs
+# and UAPI sockets without touching host state.
+mount -t tmpfs tmpfs /run
+if [ ! -L /var/run ]; then
+    mount -t tmpfs tmpfs /var/run
+fi
+mkdir -p /var/run/amneziawg
+if [ ! -e /dev/net/tun ]; then
+    mkdir -p /dev/net 2>/dev/null || true
+    mknod /dev/net/tun c 10 200 2>/dev/null || true
+fi
+
+K_PRIV="000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+K_P1="202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+K_P2="d0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeef"
+K_P3="e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"
 
 failed=0
 ok()   { echo "ok   $1"; }
@@ -77,6 +117,7 @@ assert_route_blocked() { # label, ip_args, dst
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$WORK/empty_config"
 
 # Fake daemon: creates a real dummy interface named after the iface arg (and
 # applies WG_MTU so low-MTU kernel behavior is exercised faithfully), then waits
@@ -121,10 +162,10 @@ PATH="$WORK/bin:$PATH"
 
 reset_netns() {
     { echo 0 > /proc/sys/net/ipv6/conf/default/disable_ipv6; } 2>/dev/null || true
-    ip link del awgsc0 2>/dev/null || true
-    ip link del eth0 2>/dev/null || true
-    ip link del ppp0 2>/dev/null || true
-    ip link del onl0 2>/dev/null || true
+    for _if in awgsc0 eth0 ppp0 onl0 awgreal0 awgmid0 awghold0 awgport0 awgsrv0; do
+        ip link del "$_if" 2>/dev/null || true
+    done
+    rm -f /var/run/amneziawg/*.sock 2>/dev/null || true
     # Flush any surviving default / unreachable default routes between cases.
     for _t in 1 2 3 4; do ip route del default 2>/dev/null || break; done
     for _t in 1 2 3 4; do ip -6 route del default 2>/dev/null || break; done
@@ -140,6 +181,20 @@ wait_entrypoint_ready() { # ep_pid, logf
             return 0
         fi
         _we_i=$((_we_i + 1))
+        sleep 0.05
+    done
+}
+
+wait_real_ready() { # ep_pid, logf, iface
+    _wr_i=0
+    while [ "$_wr_i" -lt 100 ]; do
+        if grep -q "ready: $3 up and policy installed" "$2" 2>/dev/null; then
+            return 0
+        fi
+        if ! kill -0 "$1" 2>/dev/null; then
+            return 0
+        fi
+        _wr_i=$((_wr_i + 1))
         sleep 0.05
     done
 }
@@ -164,6 +219,7 @@ run_case() { # name, conf_body, addrs, check_fn, [extra_env...]
         AWG_BIN="$WORK/fake-daemon" \
         AWG_IFACE=awgsc0 \
         AWG_CONF="$conf" \
+        AWG_CONFIG_DIR="$WORK/empty_config" \
         AWG_ADDR="$caddrs" \
         AWG_NAT=off \
         sh "$entry" > "$logf" 2>&1 &
@@ -224,7 +280,7 @@ check_rejects_invalid_cidr() { # name, ep_pid, logf
     else
         ok "$1: entrypoint exited non-zero"
     fi
-    if grep -q "FATAL:.*invalid allowed_ip syntax at line 5" "$3"; then
+    if grep -q "FATAL:.*failed to set allowed ip on line 5" "$3"; then
         ok "$1: logged FATAL line number"
     else
         fail "$1: FATAL message" "unexpected log: $(cat "$3")"
@@ -254,8 +310,8 @@ else
 fi
 
 run_case dual_v4ep \
-    "private_key=x
-public_key=y
+    "private_key=$K_PRIV
+public_key=$K_P1
 endpoint=198.51.100.7:51820
 allowed_ip=0.0.0.0/0
 allowed_ip=::/0
@@ -264,8 +320,8 @@ allowed_ip=::/0
     check_dual_v4ep
 
 run_case v6only_dual_allowed \
-    "private_key=x
-public_key=y
+    "private_key=$K_PRIV
+public_key=$K_P1
 endpoint=[2001:db8:9::1]:51820
 allowed_ip=0.0.0.0/0
 allowed_ip=::/0
@@ -274,8 +330,8 @@ allowed_ip=::/0
     check_v6only_dual_allowed
 
 run_case v4only_dual_allowed \
-    "private_key=x
-public_key=y
+    "private_key=$K_PRIV
+public_key=$K_P1
 endpoint=198.51.100.7:51820
 allowed_ip=0.0.0.0/0
 allowed_ip=::/0
@@ -284,8 +340,8 @@ allowed_ip=::/0
     check_v4only_dual_allowed
 
 run_case dual_v4ep_expanded_v6def \
-    "private_key=x
-public_key=y
+    "private_key=$K_PRIV
+public_key=$K_P1
 endpoint=198.51.100.7:51820
 allowed_ip=0.0.0.0/0
 allowed_ip=0:0:0:0:0:0:0:0/0
@@ -294,8 +350,8 @@ allowed_ip=0:0:0:0:0:0:0:0/0
     check_dual_v4ep
 
 run_case v4only_expanded_v6def \
-    "private_key=x
-public_key=y
+    "private_key=$K_PRIV
+public_key=$K_P1
 endpoint=198.51.100.7:51820
 allowed_ip=0.0.0.0/0
 allowed_ip=0:0:0:0:0:0:0:0/0
@@ -304,8 +360,8 @@ allowed_ip=0:0:0:0:0:0:0:0/0
     check_v4only_dual_allowed
 
 run_case reject_signed_v6def \
-    "private_key=x
-public_key=y
+    "private_key=$K_PRIV
+public_key=$K_P1
 endpoint=198.51.100.7:51820
 allowed_ip=0.0.0.0/0
 allowed_ip=::/+0
@@ -330,8 +386,8 @@ check_single_v4_blocks_v6() {
     assert_route_blocked "$1: IPv6 stays blocked after tunnel loss" "-6" 2001:db8:2::10
 }
 run_case single_v4_blocks_v6 \
-    "private_key=x
-public_key=y
+    "private_key=$K_PRIV
+public_key=$K_P1
 endpoint=198.51.100.7:51820
 allowed_ip=0.0.0.0/0
 " \
@@ -348,8 +404,8 @@ check_single_v4_v6ep_blocks_v6() {
     assert_route_blocked "$1: other IPv6 internet blocked" "-6" 2001:db8:2::10
 }
 run_case single_v4_v6ep_blocks_v6 \
-    "private_key=x
-public_key=y
+    "private_key=$K_PRIV
+public_key=$K_P1
 endpoint=[2001:db8:9::1]:51820
 allowed_ip=0.0.0.0/0
 " \
@@ -367,8 +423,8 @@ check_single_v4_optout_v6() {
     assert_route_dev "$1: unrouted IPv6 stays on eth0 with opt-out" "-6" 2001:db8:2::10 eth0
 }
 run_case single_v4_optout_v6 \
-    "private_key=x
-public_key=y
+    "private_key=$K_PRIV
+public_key=$K_P1
 endpoint=198.51.100.7:51820
 allowed_ip=0.0.0.0/0
 " \
@@ -392,8 +448,8 @@ check_split_default_v4() {
     assert_route_blocked "$1: upper half fails closed after tunnel loss" "" 203.0.113.10
 }
 run_case split_default_v4 \
-    "private_key=x
-public_key=y
+    "private_key=$K_PRIV
+public_key=$K_P1
 endpoint=198.51.100.7:51820
 allowed_ip=0.0.0.0/1
 allowed_ip=128.0.0.0/1
@@ -413,8 +469,8 @@ check_overlap_split() {
     assert_route_dev "$1: unrelated internet stays on eth0" "" 203.0.113.10 eth0
 }
 run_case overlap_split \
-    "private_key=x
-public_key=y
+    "private_key=$K_PRIV
+public_key=$K_P1
 endpoint=198.51.100.7:51820
 allowed_ip=198.51.100.0/24
 " \
@@ -433,16 +489,16 @@ check_multi_peer() {
     assert_route_dev "$1: internet goes via awgsc0" "" 203.0.113.50 awgsc0
 }
 run_case multi_peer \
-    "private_key=x
-public_key=p1
+    "private_key=$K_PRIV
+public_key=$K_P1
 endpoint=198.51.100.7:51820
 allowed_ip=0.0.0.0/1
-public_key=p2
+public_key=$K_P2
 endpoint=203.0.113.9:51820
 allowed_ip=128.0.0.0/1
-public_key=p3
+public_key=$K_P3
 endpoint=198.18.9.9:51820
-public_key=p3
+public_key=$K_P3
 remove=true
 " \
     "10.8.1.2/32" \
@@ -454,13 +510,13 @@ ip link add ppp0 type dummy
 ip link set ppp0 up
 ip addr add 198.18.1.2/32 dev ppp0
 ip route add default dev ppp0
-printf '%s' "private_key=x
-public_key=y
+printf '%s' "private_key=$K_PRIV
+public_key=$K_P1
 endpoint=198.51.100.7:51820
 allowed_ip=0.0.0.0/0
 " > "$WORK/p2p.conf"
 AWG_BIN="$WORK/fake-daemon" AWG_IFACE=awgsc0 AWG_CONF="$WORK/p2p.conf" \
-    AWG_ADDR="10.8.1.2/32" AWG_NAT=off \
+    AWG_CONFIG_DIR="$WORK/empty_config" AWG_ADDR="10.8.1.2/32" AWG_NAT=off \
     sh "$entry" > "$WORK/p2p.log" 2>&1 &
 ep_pid=$!
 wait_entrypoint_ready "$ep_pid" "$WORK/p2p.log"
@@ -484,16 +540,16 @@ ip addr add 198.18.0.2/32 dev onl0
 ip -6 addr add 2001:db8:2::2/128 dev onl0
 ip route replace default via 198.18.0.1 dev onl0 onlink
 ip -6 route replace default via 2001:db8:99::1 dev onl0 onlink
-printf '%s' "private_key=x
-public_key=p1
+printf '%s' "private_key=$K_PRIV
+public_key=$K_P1
 endpoint=198.51.100.7:51820
 allowed_ip=0.0.0.0/0
-public_key=p2
+public_key=$K_P2
 endpoint=[2001:db8:9::1]:51820
 allowed_ip=::/0
 " > "$WORK/onlink.conf"
 AWG_BIN="$WORK/fake-daemon" AWG_IFACE=awgsc0 AWG_CONF="$WORK/onlink.conf" \
-    AWG_ADDR="10.8.1.2/32 fd00::2/128" AWG_NAT=off \
+    AWG_CONFIG_DIR="$WORK/empty_config" AWG_ADDR="10.8.1.2/32 fd00::2/128" AWG_NAT=off \
     sh "$entry" > "$WORK/onlink.log" 2>&1 &
 ep_pid=$!
 wait_entrypoint_ready "$ep_pid" "$WORK/onlink.log"
@@ -522,14 +578,14 @@ ip addr add 192.0.2.2/24 dev eth0
 ip -6 addr add 2001:db8:1::2/64 dev eth0
 ip route add default via 192.0.2.1 dev eth0 metric 100
 ip -6 route add default via 2001:db8:1::1 dev eth0 metric 100
-printf '%s' "private_key=x
-public_key=y
+printf '%s' "private_key=$K_PRIV
+public_key=$K_P1
 endpoint=198.51.100.7:51820
 allowed_ip=0.0.0.0/0
 " > "$WORK/restart.conf"
 # Run 1
 AWG_BIN="$WORK/fake-daemon" AWG_IFACE=awgsc0 AWG_CONF="$WORK/restart.conf" \
-    AWG_ADDR="10.8.1.2/32" AWG_NAT=off \
+    AWG_CONFIG_DIR="$WORK/empty_config" AWG_ADDR="10.8.1.2/32" AWG_NAT=off \
     sh "$entry" > "$WORK/restart1.log" 2>&1 &
 ep_pid=$!
 wait_entrypoint_ready "$ep_pid" "$WORK/restart1.log"
@@ -541,7 +597,7 @@ assert_route_blocked "sidecar_restart: fail-closed between restarts" "" 203.0.11
 assert_route_dev "sidecar_restart: endpoint pin survived between restarts" "" 198.51.100.7 eth0
 # Run 2 in the SAME surviving netns
 AWG_BIN="$WORK/fake-daemon" AWG_IFACE=awgsc0 AWG_CONF="$WORK/restart.conf" \
-    AWG_ADDR="10.8.1.2/32" AWG_NAT=off \
+    AWG_CONFIG_DIR="$WORK/empty_config" AWG_ADDR="10.8.1.2/32" AWG_NAT=off \
     sh "$entry" > "$WORK/restart2.log" 2>&1 &
 ep_pid=$!
 wait_entrypoint_ready "$ep_pid" "$WORK/restart2.log"
@@ -562,7 +618,7 @@ ip link del awgsc0 2>/dev/null || true
 reset_netns
 ip link add awgsc0 type dummy
 if AWG_BIN="$WORK/fake-daemon" AWG_IFACE=awgsc0 AWG_CONF="$WORK/restart.conf" \
-        AWG_ADDR="10.8.1.2/32" AWG_NAT=off \
+        AWG_CONFIG_DIR="$WORK/empty_config" AWG_ADDR="10.8.1.2/32" AWG_NAT=off \
         sh "$entry" > "$WORK/preexist.log" 2>&1; then
     fail "preexist_iface" "expected non-zero exit when awgsc0 pre-exists"
 elif grep -q "FATAL: awgsc0 already exists before daemon start" "$WORK/preexist.log"; then
@@ -582,8 +638,8 @@ check_ipv6_disabled_netns() {
     assert_route_dev "$1: IPv4 endpoint pinned via eth0" "" 198.51.100.7 eth0
 }
 run_case ipv6_disabled_netns \
-    "private_key=x
-public_key=y
+    "private_key=$K_PRIV
+public_key=$K_P1
 endpoint=198.51.100.7:51820
 allowed_ip=0.0.0.0/0
 allowed_ip=::/0
@@ -621,8 +677,8 @@ check_dual_low_mtu() {
     assert_route_blocked "$1: IPv6 stays blocked after tunnel loss" "-6" 2001:db8:2::10
 }
 run_case dual_low_mtu \
-    "private_key=x
-public_key=y
+    "private_key=$K_PRIV
+public_key=$K_P1
 endpoint=198.51.100.7:51820
 allowed_ip=0.0.0.0/0
 allowed_ip=::/0
@@ -643,8 +699,8 @@ ip addr add 192.0.2.2/24 dev eth0
 ip -6 addr add 2001:db8:1::2/64 dev eth0
 ip route add default via 192.0.2.1 dev eth0 metric 100
 ip -6 route add default via 2001:db8:1::1 dev eth0 metric 100
-printf '%s' "private_key=x
-public_key=y
+printf '%s' "private_key=$K_PRIV
+public_key=$K_P1
 endpoint=198.51.100.7:51820
 allowed_ip=0.0.0.0/0
 allowed_ip=::/0
@@ -663,7 +719,7 @@ else
 fi
 env ${defdis_env:+$defdis_env} \
     AWG_BIN="$WORK/fake-daemon" AWG_IFACE=awgsc0 AWG_CONF="$WORK/defdis.conf" \
-    AWG_ADDR="10.8.1.2/32 fd00::2/128" AWG_NAT=off \
+    AWG_CONFIG_DIR="$WORK/empty_config" AWG_ADDR="10.8.1.2/32 fd00::2/128" AWG_NAT=off \
     sh "$entry" > "$WORK/defdis.log" 2>&1 &
 ep_pid=$!
 wait_entrypoint_ready "$ep_pid" "$WORK/defdis.log"
@@ -720,8 +776,8 @@ check_mapped_v4_endpoint() {
     assert_route_blocked "$1: unrouted IPv6 blocked" "-6" 2001:db8:2::10
 }
 run_case mapped_v4_endpoint \
-    "private_key=x
-public_key=y
+    "private_key=$K_PRIV
+public_key=$K_P1
 endpoint=[::ffff:198.51.100.7]:51820
 allowed_ip=0.0.0.0/0
 " \
@@ -745,8 +801,8 @@ check_scoped_v6_endpoint() {
     assert_route_blocked "$1: unrouted IPv4 blocked" "" 203.0.113.10
 }
 run_case scoped_v6_name \
-    "private_key=x
-public_key=y
+    "private_key=$K_PRIV
+public_key=$K_P1
 endpoint=[fe80::1%eth0]:51820
 allowed_ip=::/0
 " \
@@ -761,13 +817,13 @@ ip -6 addr add 2001:db8:1::2/64 dev eth0
 ip route add default via 192.0.2.1 dev eth0 metric 100
 ip -6 route add default via 2001:db8:1::1 dev eth0 metric 100
 eth0_idx=$(ip -o link show eth0 | awk -F: '{ gsub(/ /, "", $1); print $1; exit }')
-printf '%s' "private_key=x
-public_key=y
+printf '%s' "private_key=$K_PRIV
+public_key=$K_P1
 endpoint=[fe80::2%${eth0_idx}]:51820
 allowed_ip=::/0
 " > "$WORK/scoped_num.conf"
 AWG_BIN="$WORK/fake-daemon" AWG_IFACE=awgsc0 AWG_CONF="$WORK/scoped_num.conf" \
-    AWG_ADDR="fd00::2/128" AWG_NAT=off \
+    AWG_CONFIG_DIR="$WORK/empty_config" AWG_ADDR="fd00::2/128" AWG_NAT=off \
     sh "$entry" > "$WORK/scoped_num.log" 2>&1 &
 ep_pid=$!
 wait_entrypoint_ready "$ep_pid" "$WORK/scoped_num.log"
@@ -804,8 +860,8 @@ check_midsetup_fail_closed() {
     fi
 }
 run_case midsetup_fail_closed \
-    "private_key=x
-public_key=y
+    "private_key=$K_PRIV
+public_key=$K_P1
 endpoint=198.51.100.7:51820
 allowed_ip=0.0.0.0/0
 allowed_ip=::/0
@@ -822,16 +878,16 @@ ip addr add 192.0.2.2/24 dev eth0
 ip -6 addr add 2001:db8:1::2/64 dev eth0
 ip route add default via 192.0.2.1 dev eth0 metric 100
 ip -6 route add default via 2001:db8:1::1 dev eth0 metric 100
-cat > "$WORK/early_exit.conf" <<'EOF'
-private_key=x
-public_key=y
+cat > "$WORK/early_exit.conf" <<EOF
+private_key=$K_PRIV
+public_key=$K_P1
 endpoint=198.51.100.7:51820
 allowed_ip=0.0.0.0/0
 allowed_ip=::/0
 EOF
 early_rc=0
 AWG_BIN="$WORK/fake-daemon-early-exit" AWG_IFACE=awgsc0 AWG_CONF="$WORK/early_exit.conf" \
-    AWG_ADDR="10.8.1.2/32 fd00::2/128" AWG_NAT=off \
+    AWG_CONFIG_DIR="$WORK/empty_config" AWG_ADDR="10.8.1.2/32 fd00::2/128" AWG_NAT=off \
     sh "$entry" > "$WORK/early_exit.log" 2>&1 || early_rc=$?
 if [ "$early_rc" -eq 42 ]; then
     ok "early_daemon_exit: preserves daemon exit status 42"
@@ -853,7 +909,7 @@ ip route add default via 192.0.2.1 dev eth0 metric 100
 ip -6 route add default via 2001:db8:1::1 dev eth0 metric 100
 timeout_rc=0
 AWG_BIN="$WORK/fake-daemon-no-tun" AWG_IFACE=awgsc0 AWG_CONF="$WORK/early_exit.conf" \
-    AWG_ADDR="10.8.1.2/32 fd00::2/128" AWG_NAT=off AWG_TUN_WAIT_TICKS=3 \
+    AWG_CONFIG_DIR="$WORK/empty_config" AWG_ADDR="10.8.1.2/32 fd00::2/128" AWG_NAT=off AWG_TUN_WAIT_TICKS=3 \
     sh "$entry" > "$WORK/tun_timeout.log" 2>&1 || timeout_rc=$?
 if [ "$timeout_rc" -eq 1 ]; then
     ok "tun_wait_timeout: exited with status 1"
@@ -878,15 +934,15 @@ ip addr add 192.0.2.2/24 dev eth0
 ip -6 addr add 2001:db8:1::2/64 dev eth0
 ip route add default via 192.0.2.1 dev eth0 metric 100
 ip -6 route add default via 2001:db8:1::1 dev eth0 metric 100
-cat > "$WORK/invalid_mtu_v4.conf" <<'EOF'
-private_key=x
-public_key=y
+cat > "$WORK/invalid_mtu_v4.conf" <<EOF
+private_key=$K_PRIV
+public_key=$K_P1
 endpoint=198.51.100.7:51820
 allowed_ip=0.0.0.0/0
 EOF
 inv_mtu_rc=0
 AWG_BIN="$WORK/fake-daemon" AWG_IFACE=awgsc0 AWG_CONF="$WORK/invalid_mtu_v4.conf" \
-    AWG_ADDR="10.8.1.2/32" AWG_NAT=off WG_MTU=abc \
+    AWG_CONFIG_DIR="$WORK/empty_config" AWG_ADDR="10.8.1.2/32" AWG_NAT=off WG_MTU=abc \
     sh "$entry" > "$WORK/invalid_wg_mtu.log" 2>&1 || inv_mtu_rc=$?
 if [ "$inv_mtu_rc" -eq 1 ]; then
     ok "invalid_wg_mtu: exited with status 1"
@@ -910,16 +966,16 @@ ip addr add 192.0.2.2/24 dev eth0
 ip -6 addr add 2001:db8:1::2/64 dev eth0
 ip route add default via 192.0.2.1 dev eth0 metric 100
 ip -6 route add default via 2001:db8:1::1 dev eth0 metric 100
-cat > "$WORK/bad_prof_mtu.conf" <<'EOF'
+cat > "$WORK/bad_prof_mtu.conf" <<EOF
 mtu=bogus
-private_key=x
-public_key=y
+private_key=$K_PRIV
+public_key=$K_P1
 endpoint=198.51.100.7:51820
 allowed_ip=0.0.0.0/0
 EOF
 bad_prof_rc=0
 AWG_BIN="$WORK/fake-daemon" AWG_IFACE=awgsc0 AWG_CONF="$WORK/bad_prof_mtu.conf" \
-    AWG_ADDR="10.8.1.2/32" AWG_NAT=off \
+    AWG_CONFIG_DIR="$WORK/empty_config" AWG_ADDR="10.8.1.2/32" AWG_NAT=off \
     sh "$entry" > "$WORK/bad_prof_mtu.log" 2>&1 || bad_prof_rc=$?
 if [ "$bad_prof_rc" -eq 1 ] && grep -q "starts with mtu=bogus, which is not an MTU" "$WORK/bad_prof_mtu.log"; then
     ok "invalid_profile_mtu: exited 1 with original FATAL error"
@@ -936,16 +992,16 @@ ip addr add 192.0.2.2/24 dev eth0
 ip -6 addr add 2001:db8:1::2/64 dev eth0
 ip route add default via 192.0.2.1 dev eth0 metric 100
 ip -6 route add default via 2001:db8:1::1 dev eth0 metric 100
-cat > "$WORK/late_mtu.conf" <<'EOF'
-private_key=x
+cat > "$WORK/late_mtu.conf" <<EOF
+private_key=$K_PRIV
 mtu=1400
-public_key=y
+public_key=$K_P1
 endpoint=198.51.100.7:51820
 allowed_ip=0.0.0.0/0
 EOF
 late_mtu_rc=0
 AWG_BIN="$WORK/fake-daemon" AWG_IFACE=awgsc0 AWG_CONF="$WORK/late_mtu.conf" \
-    AWG_ADDR="10.8.1.2/32" AWG_NAT=off \
+    AWG_CONFIG_DIR="$WORK/empty_config" AWG_ADDR="10.8.1.2/32" AWG_NAT=off \
     sh "$entry" > "$WORK/late_mtu.log" 2>&1 || late_mtu_rc=$?
 if [ "$late_mtu_rc" -eq 1 ] && grep -q "FATAL: mtu=1400 is not the first line" "$WORK/late_mtu.log"; then
     ok "late_profile_mtu: exited 1 with original FATAL error"
@@ -968,7 +1024,7 @@ ip addr add 10.8.1.2/32 dev awgsc0
 ip route replace 0.0.0.0/0 dev awgsc0
 preexist_rc=0
 AWG_BIN="$WORK/fake-daemon" AWG_IFACE=awgsc0 AWG_CONF="$WORK/invalid_mtu_v4.conf" \
-    AWG_ADDR="10.8.1.2/32" AWG_NAT=off \
+    AWG_CONFIG_DIR="$WORK/empty_config" AWG_ADDR="10.8.1.2/32" AWG_NAT=off \
     sh "$entry" > "$WORK/preexist_live.log" 2>&1 || preexist_rc=$?
 if [ "$preexist_rc" -eq 1 ] && grep -q "FATAL: awgsc0 already exists before daemon start" "$WORK/preexist_live.log"; then
     ok "preexist_live_tunnel: duplicate start exits 1 with expected FATAL"
@@ -979,7 +1035,7 @@ assert_route_dev "preexist_live_tunnel: live tunnel route preserved on duplicate
 
 preexist_mtu_rc=0
 AWG_BIN="$WORK/fake-daemon" AWG_IFACE=awgsc0 AWG_CONF="$WORK/invalid_mtu_v4.conf" \
-    AWG_ADDR="10.8.1.2/32" AWG_NAT=off WG_MTU=abc \
+    AWG_CONFIG_DIR="$WORK/empty_config" AWG_ADDR="10.8.1.2/32" AWG_NAT=off WG_MTU=abc \
     sh "$entry" > "$WORK/preexist_live_mtu.log" 2>&1 || preexist_mtu_rc=$?
 if [ "$preexist_mtu_rc" -eq 1 ] && grep -q "FATAL: WG_MTU=abc is not an MTU" "$WORK/preexist_live_mtu.log"; then
     ok "preexist_live_tunnel: invalid WG_MTU preserves original FATAL error"
@@ -988,5 +1044,265 @@ else
 fi
 assert_route_dev "preexist_live_tunnel: live tunnel route preserved on invalid WG_MTU" "" 203.0.113.10 awgsc0
 ip link del awgsc0 2>/dev/null || true
+
+# --- Real-daemon (`AWG_BIN` unset) netns tests using `amnezia-rs` directly ---
+
+# 21. Real full-tunnel `amnezia-rs container` (`memfd` + UAPI readiness +
+#     `SIGTERM` ownership teardown including ip_forward restore).
+reset_netns
+ip link add eth0 type dummy
+ip link set eth0 up
+ip addr add 192.0.2.2/24 dev eth0
+ip -6 addr add 2001:db8:1::2/64 dev eth0
+ip route add default via 192.0.2.1 dev eth0 metric 100
+ip -6 route add default via 2001:db8:1::1 dev eth0 metric 100
+echo 0 > /proc/sys/net/ipv4/ip_forward
+mkdir -p "$WORK/real_rt"
+cat > "$WORK/real_full.conf" <<EOF
+private_key=$K_PRIV
+public_key=$K_P1
+endpoint=198.51.100.7:51820
+allowed_ip=0.0.0.0/0
+EOF
+(
+    unset AWG_BIN
+    AWG_CONF="$WORK/real_full.conf" \
+        AWG_CONFIG_DIR="$WORK/empty_config" \
+        AWG_RUNTIME_DIR="$WORK/real_rt" \
+        AWG_NAT=off \
+        AWG_ADDR="10.8.1.2/32" \
+        sh "$entry" awgreal0
+) > "$WORK/real_full.log" 2>&1 &
+ep_pid=$!
+wait_real_ready "$ep_pid" "$WORK/real_full.log" awgreal0
+if grep -q "ready: awgreal0 up and policy installed" "$WORK/real_full.log"; then
+    ok "real_full: ready logged"
+    if grep -q "WG_CONFIG_FD" "$WORK/real_full.log"; then
+        ok "real_full: used WG_CONFIG_FD memfd handoff"
+    else
+        fail "real_full: memfd handoff" "missing WG_CONFIG_FD in: $(cat "$WORK/real_full.log")"
+    fi
+    if grep -q "uapi: /var/run/amneziawg/awgreal0.sock ready" "$WORK/real_full.log"; then
+        ok "real_full: UAPI socket readiness probed"
+    else
+        fail "real_full: UAPI readiness" "missing uapi ready in: $(cat "$WORK/real_full.log")"
+    fi
+    if [ -z "$(ls -A "$WORK/real_rt" 2>/dev/null)" ]; then
+        ok "real_full: zero files written in AWG_RUNTIME_DIR"
+    else
+        fail "real_full: AWG_RUNTIME_DIR" "unexpected files: $(ls -la "$WORK/real_rt")"
+    fi
+    assert_route_dev "real_full: IPv4 internet via awgreal0" "" 203.0.113.10 awgreal0
+    assert_route_dev "real_full: IPv4 endpoint pinned via eth0" "" 198.51.100.7 eth0
+    assert_route_blocked "real_full: unrouted IPv6 blocked" "-6" 2001:db8:2::10
+    if [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ]; then
+        ok "real_full: ip_forward enabled while running"
+    else
+        fail "real_full: ip_forward while running" "expected 1, got $(cat /proc/sys/net/ipv4/ip_forward)"
+    fi
+else
+    fail "real_full: setup" "did not reach ready: $(cat "$WORK/real_full.log")"
+fi
+kill -TERM "$ep_pid" 2>/dev/null || true
+real_rc=0
+wait "$ep_pid" 2>/dev/null || real_rc=$?
+if [ "$real_rc" -eq 0 ]; then
+    ok "real_full: SIGTERM exited cleanly (rc=0)"
+else
+    fail "real_full: SIGTERM exit" "expected 0, got $real_rc (log: $(cat "$WORK/real_full.log"))"
+fi
+if [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 0 ]; then
+    ok "real_full: ip_forward restored to 0 on teardown"
+else
+    fail "real_full: ip_forward teardown" "expected 0, got $(cat /proc/sys/net/ipv4/ip_forward)"
+fi
+assert_route_blocked "real_full: IPv4 fails closed after SIGTERM" "" 203.0.113.10
+assert_route_dev "real_full: endpoint pin preserved after SIGTERM" "" 198.51.100.7 eth0
+
+# 22a. Real mid-setup failure (`AWG_ADDR` invalid) with real `amnezia-rs`
+#      (`AWG_BIN` unset): fails closed, stops daemon, cleans up TUN, and blocks
+#      both IPv4 and IPv6 underlay traffic.
+reset_netns
+ip link add eth0 type dummy
+ip link set eth0 up
+ip addr add 192.0.2.2/24 dev eth0
+ip -6 addr add 2001:db8:1::2/64 dev eth0
+ip route add default via 192.0.2.1 dev eth0 metric 100
+ip -6 route add default via 2001:db8:1::1 dev eth0 metric 100
+cat > "$WORK/real_midfail.conf" <<EOF
+private_key=$K_PRIV
+public_key=$K_P1
+endpoint=198.51.100.7:51820
+allowed_ip=0.0.0.0/0
+EOF
+midfail_rc=0
+(
+    unset AWG_BIN
+    AWG_CONF="$WORK/real_midfail.conf" \
+        AWG_CONFIG_DIR="$WORK/empty_config" \
+        AWG_NAT=off \
+        AWG_ADDR="10.8.1.2/32 not-a-cidr" \
+        sh "$entry" awgmid0
+) > "$WORK/real_midfail.log" 2>&1 || midfail_rc=$?
+if [ "$midfail_rc" -ne 0 ]; then
+    ok "real_midfail: exited non-zero ($midfail_rc)"
+else
+    fail "real_midfail: exit code" "expected non-zero, got 0"
+fi
+if grep -q "FATAL:" "$WORK/real_midfail.log"; then
+    ok "real_midfail: FATAL logged"
+else
+    fail "real_midfail: FATAL" "missing FATAL in: $(cat "$WORK/real_midfail.log")"
+fi
+if ! grep -q "ready:" "$WORK/real_midfail.log"; then
+    ok "real_midfail: no ready line logged"
+else
+    fail "real_midfail: ready line" "unexpected ready in: $(cat "$WORK/real_midfail.log")"
+fi
+if ip link show awgmid0 >/dev/null 2>&1; then
+    fail "real_midfail: daemon cleanup" "awgmid0 still exists after fail_setup"
+else
+    ok "real_midfail: real daemon stopped and awgmid0 removed"
+fi
+assert_route_blocked "real_midfail: IPv4 blocked (fail closed)" "" 203.0.113.10
+assert_route_blocked "real_midfail: IPv6 blocked (fail closed)" "-6" 2001:db8:2::10
+
+# 22b. Real occupied UDP listen_port fail-closed test (runs whenever python3
+#      is available; silently omitted in minimal Alpine BusyBox without python3).
+if command -v python3 >/dev/null 2>&1; then
+    reset_netns
+    ip link add eth0 type dummy
+    ip link set eth0 up
+    ip addr add 192.0.2.2/24 dev eth0
+    ip -6 addr add 2001:db8:1::2/64 dev eth0
+    ip route add default via 192.0.2.1 dev eth0 metric 100
+    ip -6 route add default via 2001:db8:1::1 dev eth0 metric 100
+    rm -f "$WORK/py_hold.ready"
+    python3 - "$WORK/py_hold.ready" <<'PYEOF' &
+import os, signal, socket, sys, time
+
+ready_path = sys.argv[1]
+s4 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s4.bind(("0.0.0.0", 54321))
+s6 = None
+try:
+    s6 = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    s6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+    s6.bind(("::", 54321))
+except OSError:
+    pass
+
+with open(ready_path, "w") as f:
+    f.write("ready\n")
+
+stop = False
+def _stop(_sig, _frm):
+    global stop
+    stop = True
+signal.signal(signal.SIGTERM, _stop)
+signal.signal(signal.SIGINT, _stop)
+while not stop:
+    time.sleep(0.05)
+PYEOF
+    hold_pid=$!
+    _hi=0
+    while [ "$_hi" -lt 80 ]; do
+        [ -f "$WORK/py_hold.ready" ] && break
+        kill -0 "$hold_pid" 2>/dev/null || break
+        _hi=$((_hi + 1))
+        sleep 0.05
+    done
+    if [ ! -f "$WORK/py_hold.ready" ]; then
+        fail "real_port_conflict: holder" "python3 UDP holder did not bind port 54321"
+    else
+        cat > "$WORK/port_conflict.conf" <<EOF
+private_key=$K_PRIV
+listen_port=54321
+public_key=$K_P1
+endpoint=198.51.100.7:51820
+allowed_ip=0.0.0.0/0
+EOF
+        port_rc=0
+        (
+            unset AWG_BIN
+            AWG_CONF="$WORK/port_conflict.conf" \
+                AWG_CONFIG_DIR="$WORK/empty_config" \
+                AWG_NAT=off \
+                AWG_ADDR="10.8.1.2/32" \
+                AWG_TUN_WAIT_TICKS=20 \
+                sh "$entry" awgport0
+        ) > "$WORK/port_conflict.log" 2>&1 || port_rc=$?
+        if [ "$port_rc" -ne 0 ]; then
+            ok "real_port_conflict: exited non-zero ($port_rc)"
+        else
+            fail "real_port_conflict: exit code" "expected non-zero, got 0"
+        fi
+        if ! grep -q "ready:" "$WORK/port_conflict.log"; then
+            ok "real_port_conflict: no ready line logged"
+        else
+            fail "real_port_conflict: ready line" "unexpected ready in: $(cat "$WORK/port_conflict.log")"
+        fi
+        if grep -q "FATAL:" "$WORK/port_conflict.log" \
+                && grep -q "Address already in use" "$WORK/port_conflict.log"; then
+            ok "real_port_conflict: FATAL and Address already in use logged"
+        else
+            fail "real_port_conflict: error log" "expected FATAL + Address already in use in: $(cat "$WORK/port_conflict.log")"
+        fi
+        assert_route_blocked "real_port_conflict: IPv4 blocked (fail closed)" "" 203.0.113.10
+        assert_route_blocked "real_port_conflict: IPv6 blocked (fail closed)" "-6" 2001:db8:2::10
+    fi
+    kill -TERM "$hold_pid" 2>/dev/null || true
+    wait "$hold_pid" 2>/dev/null || true
+    ip link del awgport0 2>/dev/null || true
+fi
+
+# 23. Real server-mode `amnezia-rs container` (`memfd` + UAPI readiness +
+#     `SIGTERM` teardown; accidental 0.0.0.0/0 ignored without hijacking default).
+reset_netns
+ip link add eth0 type dummy
+ip link set eth0 up
+ip addr add 192.0.2.2/24 dev eth0
+ip -6 addr add 2001:db8:1::2/64 dev eth0
+ip route add default via 192.0.2.1 dev eth0 metric 100
+ip -6 route add default via 2001:db8:1::1 dev eth0 metric 100
+cat > "$WORK/real_srv.conf" <<EOF
+private_key=$K_PRIV
+listen_port=51822
+public_key=$K_P1
+allowed_ip=10.8.0.2/32
+allowed_ip=0.0.0.0/0
+EOF
+(
+    unset AWG_BIN
+    AWG_MODE=server \
+        AWG_NAT=off \
+        AWG_ADDR="10.8.0.1/24" \
+        AWG_CONF="$WORK/real_srv.conf" \
+        AWG_CONFIG_DIR="$WORK/empty_config" \
+        sh "$entry" awgsrv0
+) > "$WORK/real_srv.log" 2>&1 &
+ep_pid=$!
+wait_real_ready "$ep_pid" "$WORK/real_srv.log" awgsrv0
+if grep -q "ready: awgsrv0 up and policy installed" "$WORK/real_srv.log"; then
+    ok "real_server: ready logged"
+    if grep -q "WARN: server mode ignoring default allowed_ip 0.0.0.0/0" "$WORK/real_srv.log"; then
+        ok "real_server: warned ignoring default allowed_ip 0.0.0.0/0"
+    else
+        fail "real_server: default warn" "missing WARN in: $(cat "$WORK/real_srv.log")"
+    fi
+    assert_route_dev "real_server: peer 10.8.0.2 via awgsrv0" "" 10.8.0.2 awgsrv0
+    assert_route_dev "real_server: default internet stays on eth0" "" 203.0.113.10 eth0
+else
+    fail "real_server: setup" "did not reach ready: $(cat "$WORK/real_srv.log")"
+fi
+kill -TERM "$ep_pid" 2>/dev/null || true
+srv_rc=0
+wait "$ep_pid" 2>/dev/null || srv_rc=$?
+if [ "$srv_rc" -eq 0 ]; then
+    ok "real_server: SIGTERM exited cleanly (rc=0)"
+else
+    fail "real_server: SIGTERM exit" "expected 0, got $srv_rc (log: $(cat "$WORK/real_srv.log"))"
+fi
+ip link del awgsrv0 2>/dev/null || true
 
 exit "$failed"

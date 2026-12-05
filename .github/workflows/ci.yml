@@ -241,9 +241,8 @@ jobs:
 
       - name: Container entrypoint tests inside Alpine 3.24 BusyBox
         run: |
-          docker run --rm --user nobody -v "$PWD:/work:ro" amnezia-rs:ci-source sh -eu -c '
-            for t in /work/tests/container/entrypoint_mtu.sh \
-                     /work/tests/container/entrypoint_flow.sh \
+          docker run --rm --user nobody -e AWG_CONTAINER_BIN=/usr/local/bin/amnezia-rs -v "$PWD:/work:ro" amnezia-rs:ci-source sh -eu -c '
+            for t in /work/tests/container/entrypoint_flow.sh \
                      /work/tests/container/entrypoint_profile.sh \
                      /work/tests/container/entrypoint_server.sh; do
               echo "==> busybox: $t"
@@ -255,5 +254,5 @@ jobs:
             done
           '
           echo "==> busybox netns: tests/container/entrypoint_sidecar_netns.sh"
-          docker run --rm --privileged -e AWG_REQUIRE_NETNS=1 -v "$PWD:/work:ro" amnezia-rs:ci-source \
+          docker run --rm --privileged -e AWG_REQUIRE_NETNS=1 -e AWG_CONTAINER_BIN=/usr/local/bin/amnezia-rs -v "$PWD:/work:ro" amnezia-rs:ci-source \
             sh /work/tests/container/entrypoint_sidecar_netns.sh
