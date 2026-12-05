@@ -204,6 +204,8 @@ def verify_layer_blob(
 
 def apply_layer(layer_fh, fs: dict, layer_label: str) -> None:
     with tarfile.open(fileobj=layer_fh, mode="r:*") as layer:
+        whiteouts: list[tuple[str, str]] = []
+        entries: list[tuple[str, tarfile.TarInfo]] = []
         for member in layer.getmembers():
             rel = validate_rel_path(
                 member.name,
@@ -216,19 +218,31 @@ def apply_layer(layer_fh, fs: dict, layer_label: str) -> None:
                     sys.exit(f"{layer_label}: non-directory root entry: {member.name!r}")
                 continue
             parent, base = posixpath.split(rel)
+            if base == ".wh..wh..opq" or base.startswith(".wh."):
+                whiteouts.append((parent, base))
+            else:
+                entries.append((rel, member))
+
+        # Per the OCI image layer specification, whiteouts apply only to lower
+        # layers; apply all whiteouts before adding this layer's own entries so
+        # same-layer replacements survive regardless of tar member ordering.
+        for parent, base in whiteouts:
             if base == ".wh..wh..opq":
                 prefix = f"{parent}/" if parent else ""
                 for existing in list(fs.keys()):
                     if not prefix or existing.startswith(prefix):
                         del fs[existing]
-                continue
-            if base.startswith(".wh."):
-                target = posixpath.join(parent, base[4:]) if parent else base[4:]
+            else:
+                name = base[4:]
+                if not name:
+                    sys.exit(f"{layer_label}: malformed whiteout entry in {parent or '.'}")
+                target = posixpath.join(parent, name) if parent else name
                 prefix = f"{target}/"
                 for existing in list(fs.keys()):
                     if existing == target or existing.startswith(prefix):
                         del fs[existing]
-                continue
+
+        for rel, member in entries:
             if member.issym():
                 fs[rel] = ("symlink", member.mode, 0, member.linkname)
             elif member.islnk():
