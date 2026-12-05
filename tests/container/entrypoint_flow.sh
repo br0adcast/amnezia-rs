@@ -79,6 +79,16 @@ ip() {
     case "$*" in
         "route show default") [ -n "$flow_gw4" ] && echo "$flow_gw4" ;;
         "-6 route show default") [ -n "$flow_gw6" ] && echo "$flow_gw6" ;;
+        "route del default")
+            if [ -n "${FLOW_ROUTES:-}" ]; then echo "$*" >> "$FLOW_ROUTES"; fi
+            [ -n "$flow_gw4" ] || return 1
+            flow_gw4=""
+            ;;
+        "-6 route del default")
+            if [ -n "${FLOW_ROUTES:-}" ]; then echo "$*" >> "$FLOW_ROUTES"; fi
+            [ -n "$flow_gw6" ] || return 1
+            flow_gw6=""
+            ;;
         "-4 addr show dev "*" scope global") [ "$flow_v4" = 0 ] || echo "inet 10.8.1.2/32 scope global awgflow0" ;;
         "-6 addr show dev "*" scope global") [ "$flow_v6" = 0 ] || echo "inet6 fd00::2/128 scope global" ;;
         *"addr show dev "*" scope global") [ "$flow_v6" = 0 ] || echo "inet6 fd00::2/128" ;;
@@ -184,15 +194,18 @@ check_has "v6ep + v4 full: exit code" "rc=0" "$FLOW_DIR/v6ep_v4full"
 check_has "v6ep + v4 full: installs 0.0.0.0/0" "route replace 0.0.0.0/0 dev awgflow0" "$FLOW_DIR/routes.v6ep_v4full"
 check "v6ep + v4 full: no IPv4 endpoint pin" 0 "$(grep -c '/32 via ' "$FLOW_DIR/routes.v6ep_v4full" || true)"
 
-# 2. Dual-stack full-tunnel with IPv6 endpoint: pins IPv6 endpoint, installs both defaults.
+# 2. Dual-stack full-tunnel with IPv6 endpoint: pins IPv6 endpoint, flushes
+#    underlay defaults, and installs both tunnel defaults.
 flow_v4=1
 flow_v6=1
 : > "$FLOW_DIR/routes.v6ep_dual"
 start v6ep_dual AWG_CONF="$FLOW_DIR/v6ep_dual.conf" AWG_ADDR="10.8.1.2/32 fd00::2/128" FLOW_ROUTES="$FLOW_DIR/routes.v6ep_dual"
 check_has "v6ep dual: exit code" "rc=0" "$FLOW_DIR/v6ep_dual"
-check_has "v6ep dual: pins IPv6 endpoint" "-6 route replace 2001:db8::1/128 via fe80::1" "$FLOW_DIR/routes.v6ep_dual"
+check_has "v6ep dual: pins IPv6 endpoint" "-6 route replace 2001:db8::1/128 via fe80::1 dev awgflowveth" "$FLOW_DIR/routes.v6ep_dual"
+check_has "v6ep dual: flushes IPv4 default" "route del default" "$FLOW_DIR/routes.v6ep_dual"
+check_has "v6ep dual: flushes IPv6 default" "-6 route del default" "$FLOW_DIR/routes.v6ep_dual"
 check_has "v6ep dual: installs 0.0.0.0/0" "route replace 0.0.0.0/0 dev awgflow0" "$FLOW_DIR/routes.v6ep_dual"
-check_has "v6ep dual: installs ::/0" "route replace ::/0 dev awgflow0" "$FLOW_DIR/routes.v6ep_dual"
+check_has "v6ep dual: installs ::/0" "-6 route replace ::/0 dev awgflow0" "$FLOW_DIR/routes.v6ep_dual"
 
 # 3. IPv4 endpoint + dual-stack full-tunnel: pins IPv4 endpoint, installs both defaults.
 flow_v4=1
@@ -200,9 +213,9 @@ flow_v6=1
 : > "$FLOW_DIR/routes.v4ep_dual"
 start v4ep_dual AWG_CONF="$FLOW_DIR/v4ep_dual.conf" AWG_ADDR="10.8.1.2/32 fd00::2/128" FLOW_ROUTES="$FLOW_DIR/routes.v4ep_dual"
 check_has "v4ep dual: exit code" "rc=0" "$FLOW_DIR/v4ep_dual"
-check_has "v4ep dual: pins IPv4 endpoint" "route replace 198.51.100.7/32 via 172.30.0.1" "$FLOW_DIR/routes.v4ep_dual"
+check_has "v4ep dual: pins IPv4 endpoint" "route replace 198.51.100.7/32 via 172.30.0.1 dev awgflowveth" "$FLOW_DIR/routes.v4ep_dual"
 check_has "v4ep dual: installs 0.0.0.0/0" "route replace 0.0.0.0/0 dev awgflow0" "$FLOW_DIR/routes.v4ep_dual"
-check_has "v4ep dual: installs ::/0" "route replace ::/0 dev awgflow0" "$FLOW_DIR/routes.v4ep_dual"
+check_has "v4ep dual: installs ::/0" "-6 route replace ::/0 dev awgflow0" "$FLOW_DIR/routes.v4ep_dual"
 
 # 4. Fail-closed when IPv4 endpoint cannot be pinned (no IPv4 default gateway).
 flow_v4=1
@@ -231,14 +244,24 @@ start noep_v4full AWG_CONF="$FLOW_DIR/noep_v4full.conf"
 check_has "no endpoint + 0.0.0.0/0: FATAL" "FATAL:" "$FLOW_DIR/noep_v4full"
 check_has "no endpoint + 0.0.0.0/0: exit code" "rc=1" "$FLOW_DIR/noep_v4full"
 
-# 7. IPv6-only tunnel skips 0.0.0.0/0 cleanly while still installing ::/0.
+# 7. IPv6-only tunnel with dual default AllowedIPs flushes underlay IPv4
+#    default and installs unreachable 0.0.0.0/0 while installing ::/0 on tunnel.
 flow_v4=0
 flow_v6=1
 : > "$FLOW_DIR/routes.v6only"
 start v6only AWG_CONF="$FLOW_DIR/v6ep_dual.conf" AWG_ADDR="fd00::2/128" FLOW_ROUTES="$FLOW_DIR/routes.v6only"
 check_has "v6-only tunnel: exit code" "rc=0" "$FLOW_DIR/v6only"
-check "v6-only tunnel: skips 0.0.0.0/0" 0 "$(grep -c '0.0.0.0/0' "$FLOW_DIR/routes.v6only" || true)"
-check_has "v6-only tunnel: installs ::/0" "route replace ::/0 dev awgflow0" "$FLOW_DIR/routes.v6only"
+check_has "v6-only tunnel: flushes IPv4 default" "route del default" "$FLOW_DIR/routes.v6only"
+check_has "v6-only tunnel: blocks IPv4 default" "route replace unreachable 0.0.0.0/0" "$FLOW_DIR/routes.v6only"
+check_has "v6-only tunnel: installs ::/0" "-6 route replace ::/0 dev awgflow0" "$FLOW_DIR/routes.v6only"
+
+# 8. IPv6-only tunnel requesting ONLY 0.0.0.0/0 has zero active default
+#    families and must fail closed at startup.
+flow_v4=0
+flow_v6=1
+start v6only_v4only_req AWG_CONF="$FLOW_DIR/v6ep_v4full.conf" AWG_ADDR="fd00::2/128"
+check_has "v6-only tunnel + only 0.0.0.0/0: FATAL" "FATAL:" "$FLOW_DIR/v6only_v4only_req"
+check_has "v6-only tunnel + only 0.0.0.0/0: exit code" "rc=1" "$FLOW_DIR/v6only_v4only_req"
 
 # Issue #6: Raw UAPI blank-line framing must match daemon UAPI (stops at first
 # blank line). Trailing empty terminator lines are valid; non-empty lines after

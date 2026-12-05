@@ -463,8 +463,9 @@ fi
 endpoint_ip=$(endpoint_host "$(uapi_active_lines "$CONF" | sed -n 's/^endpoint=//p' | head -n1)")
 
 # Read the underlay interfaces before the daemon or routes modify the routing table.
-underlay_if=$(ip route show default | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
-underlay6_if=$(ip -6 route show default 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
+# Match `$1 == "default"` because BusyBox `ip route show default` prints all routes.
+underlay_if=$(ip route show default 2>/dev/null | awk '$1 == "default" {for (i = 2; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
+underlay6_if=$(ip -6 route show default 2>/dev/null | awk '$1 == "default" {for (i = 2; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
 [ -n "$underlay6_if" ] || underlay6_if="$underlay_if"
 underlay=$(cat "/sys/class/net/${underlay_if:-none}/mtu" 2>/dev/null)
 case "$underlay" in ''|*[!0-9]*) underlay=1500 ;; esac
@@ -690,53 +691,143 @@ fail_route() {
     exit 1
 }
 
-# Full-tunnel (default) allowed_ip in client mode: evaluate tunnel address
-# family and endpoint pinning independently. If the tunnel has no address in
-# the requested family, skip that family's default route with a warning; if it
-# does and the endpoint belongs to that family, pin the endpoint to the current
-# default gateway or fail closed so traffic never silently falls back to the
-# underlay.
-pin_default() {
-    case "$1" in
-        0.0.0.0/0)
-            if [ "$have_v4" != 1 ]; then
-                log "WARN: 0.0.0.0/0 requested but $IFACE has no IPv4 address, so the"
-                log "      server would drop forwarded IPv4; leaving 0.0.0.0/0 off the tunnel."
-                log "      Add the profile's IPv4 address to /etc/amneziawg/${IFACE}.addr (or AWG_ADDR) to enable it."
-                return 1
-            fi
-            if is_ipv4 "$endpoint_ip"; then
-                gw=$(ip route show default | awk '{for (i = 1; i < NF; i++) if ($i == "via") { print $(i + 1); exit } }')
-                [ -n "$gw" ] || fail_route "no IPv4 default gateway to pin endpoint $endpoint_ip for 0.0.0.0/0"
-                log "default $1: pinning endpoint $endpoint_ip via $gw"
+# Extracts "<gw> <dev>" from the first default route for family `$1` ("" or "-6").
+# Filters `$1 == "default"` because BusyBox `ip route show default` prints all routes.
+default_route_nexthop() {
+    ip $1 route show default 2>/dev/null | awk '
+        $1 == "default" {
+            gw = ""; dev = ""
+            for (i = 2; i < NF; i++) {
+                if ($i == "via") gw = $(i + 1)
+                if ($i == "dev") dev = $(i + 1)
+            }
+            if (gw != "" || dev != "") {
+                print gw, dev
+                exit
+            }
+        }
+    '
+}
+
+# Removes all existing default routes for family `$1` ("" or "-6"), regardless
+# of metric, so higher-metric underlay defaults cannot remain as fallback routes
+# while the tunnel is up or after the tunnel interface disappears.
+flush_default_routes() {
+    tries=0
+    while [ "$tries" -lt 32 ]; do
+        has_def=$(ip $1 route show default 2>/dev/null | awk '$1 == "default" { print 1; exit }')
+        [ "$has_def" = 1 ] || break
+        ip $1 route del default 2>/dev/null || break
+        tries=$((tries + 1))
+    done
+    still_def=$(ip $1 route show default 2>/dev/null | awk '$1 == "default" { print 1; exit }')
+    if [ "$still_def" = 1 ]; then
+        fail_route "could not remove existing ${1:-IPv4} underlay default route"
+    fi
+}
+
+# Pins the peer endpoint to the underlay default gateway when it belongs to
+# family `$1` (v4|v6), before removing default routes for that family.
+pin_endpoint_for_family() {
+    fam=$1 prefix=$2
+    case "$fam" in
+        v4)
+            is_ipv4 "$endpoint_ip" || return 0
+            read -r gw dev <<EOF
+$(default_route_nexthop "")
+EOF
+            if [ -n "$gw" ] && [ -n "$dev" ]; then
+                log "default $prefix: pinning endpoint $endpoint_ip via $gw dev $dev"
+                ip route replace "$endpoint_ip/32" via "$gw" dev "$dev" || fail_route "could not pin endpoint $endpoint_ip"
+            elif [ -n "$gw" ]; then
+                log "default $prefix: pinning endpoint $endpoint_ip via $gw"
                 ip route replace "$endpoint_ip/32" via "$gw" || fail_route "could not pin endpoint $endpoint_ip"
-            elif is_ipv6 "$endpoint_ip"; then
-                log "default $1: endpoint $endpoint_ip is IPv6; the underlay needs no IPv4 pin"
+            elif [ -n "$dev" ]; then
+                log "default $prefix: pinning endpoint $endpoint_ip dev $dev"
+                ip route replace "$endpoint_ip/32" dev "$dev" || fail_route "could not pin endpoint $endpoint_ip"
             else
-                fail_route "0.0.0.0/0 requires a numeric peer endpoint (got ${endpoint_ip:-none})"
+                fail_route "no IPv4 default gateway to pin endpoint $endpoint_ip for $prefix"
             fi
             ;;
-        ::/0)
-            if [ "$have_v6" != 1 ]; then
-                log "WARN: ::/0 requested but $IFACE has no global IPv6 address, so the"
-                log "      server would drop forwarded IPv6; leaving ::/0 off the tunnel."
-                log "      Add the profile's IPv6 address to /etc/amneziawg/${IFACE}.addr (or AWG_ADDR) to enable it."
-                return 1
-            fi
-            if is_ipv6 "$endpoint_ip"; then
-                gw=$(ip -6 route show default | awk '{for (i = 1; i < NF; i++) if ($i == "via") { print $(i + 1); exit } }')
-                [ -n "$gw" ] || fail_route "no IPv6 default gateway to pin endpoint $endpoint_ip for ::/0"
-                log "default $1: pinning endpoint $endpoint_ip via $gw"
+        v6)
+            is_ipv6 "$endpoint_ip" || return 0
+            read -r gw dev <<EOF
+$(default_route_nexthop "-6")
+EOF
+            if [ -n "$gw" ] && [ -n "$dev" ]; then
+                log "default $prefix: pinning endpoint $endpoint_ip via $gw dev $dev"
+                ip -6 route replace "$endpoint_ip/128" via "$gw" dev "$dev" || fail_route "could not pin endpoint $endpoint_ip"
+            elif [ -n "$gw" ]; then
+                log "default $prefix: pinning endpoint $endpoint_ip via $gw"
                 ip -6 route replace "$endpoint_ip/128" via "$gw" || fail_route "could not pin endpoint $endpoint_ip"
-            elif is_ipv4 "$endpoint_ip"; then
-                log "default $1: endpoint $endpoint_ip is IPv4; the underlay needs no IPv6 pin"
+            elif [ -n "$dev" ]; then
+                log "default $prefix: pinning endpoint $endpoint_ip dev $dev"
+                ip -6 route replace "$endpoint_ip/128" dev "$dev" || fail_route "could not pin endpoint $endpoint_ip"
             else
-                fail_route "::/0 requires a numeric peer endpoint (got ${endpoint_ip:-none})"
+                fail_route "no IPv6 default gateway to pin endpoint $endpoint_ip for $prefix"
             fi
             ;;
     esac
 }
 
+# Full-tunnel (default) allowed_ip in client mode:
+# 1. Require a numeric peer endpoint so outer UDP family is unambiguous.
+# 2. Pin any same-family endpoint via the underlay default gateway.
+# 3. Flush ALL underlay default routes in that family (including higher-metric
+#    defaults) so traffic cannot fall back to the underlay during setup or if
+#    $IFACE later disappears in a surviving sidecar namespace.
+# 4. Install the default via $IFACE if the tunnel carries that family, or
+#    install `unreachable <default>` if the tunnel lacks an address in that
+#    family (and fail closed if no requested default family is active).
+install_default_route() {
+    prefix=$1
+    if ! is_ipv4 "$endpoint_ip" && ! is_ipv6 "$endpoint_ip"; then
+        fail_route "$prefix requires a numeric peer endpoint (got ${endpoint_ip:-none})"
+    fi
+    requested_default=1
+    case "$prefix" in
+        0.0.0.0/0)
+            pin_endpoint_for_family v4 "$prefix"
+            if is_ipv6 "$endpoint_ip"; then
+                log "default $prefix: endpoint $endpoint_ip is IPv6; the underlay needs no IPv4 pin"
+            fi
+            flush_default_routes ""
+            if [ "$have_v4" = 1 ]; then
+                log "route: $prefix dev $IFACE"
+                ip route replace 0.0.0.0/0 dev "$IFACE" || fail_route "could not install route $prefix dev $IFACE"
+                installed_default=1
+            else
+                log "WARN: $prefix requested but $IFACE has no IPv4 address; blocking IPv4 default (unreachable) to prevent underlay fallback"
+                ip route replace unreachable 0.0.0.0/0 || fail_route "could not block IPv4 default route (unreachable 0.0.0.0/0)"
+            fi
+            ;;
+        ::/0)
+            if [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null)" = 1 ]; then
+                if [ "$have_v6" = 1 ]; then
+                    fail_route "::/0 requested with IPv6 disabled in kernel"
+                fi
+                log "default $prefix: kernel IPv6 is disabled; no IPv6 underlay leak possible"
+                return 0
+            fi
+            pin_endpoint_for_family v6 "$prefix"
+            if is_ipv4 "$endpoint_ip"; then
+                log "default $prefix: endpoint $endpoint_ip is IPv4; the underlay needs no IPv6 pin"
+            fi
+            flush_default_routes "-6"
+            if [ "$have_v6" = 1 ]; then
+                log "route: $prefix dev $IFACE"
+                ip -6 route replace ::/0 dev "$IFACE" || fail_route "could not install route $prefix dev $IFACE"
+                installed_default=1
+            else
+                log "WARN: $prefix requested but $IFACE has no global IPv6 address; blocking IPv6 default (unreachable) to prevent underlay fallback"
+                ip -6 route replace unreachable ::/0 || fail_route "could not block IPv6 default route (unreachable ::/0)"
+            fi
+            ;;
+    esac
+}
+
+requested_default=0
+installed_default=0
 allowed_ips=$(uapi_active_allowed_ips "$CONF")
 for prefix in $allowed_ips; do
     [ -n "$prefix" ] || continue
@@ -747,12 +838,16 @@ for prefix in $allowed_ips; do
                 log "WARN: server mode ignoring default allowed_ip $prefix (would break underlay)"
                 continue
             fi
-            pin_default "$prefix" || continue
+            install_default_route "$prefix"
+            continue
             ;;
     esac
     log "route: $prefix dev $IFACE"
     ip route replace "$prefix" dev "$IFACE" || fail_route "could not install route $prefix dev $IFACE"
 done
+if [ "$AWG_MODE" != server ] && [ "$requested_default" = 1 ] && [ "$installed_default" = 0 ]; then
+    fail_route "full-tunnel default route(s) requested, but $IFACE has no matching tunnel address family"
+fi
 
 log "state after setup:"
 ip route show
