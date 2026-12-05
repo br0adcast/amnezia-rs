@@ -1332,6 +1332,31 @@ fn drain_fd(fd: RawFd) {
     while unsafe { libc::read(fd, buffer.as_mut_ptr() as *mut libc::c_void, buffer.len()) } > 0 {}
 }
 
+fn getsockopt_int(fd: RawFd, opt: libc::c_int) -> io::Result<libc::c_int> {
+    let mut val: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `val` is a valid `c_int` buffer whose byte size is passed in `len`.
+    if unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            opt,
+            (&mut val as *mut libc::c_int).cast(),
+            &mut len,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if len as usize != std::mem::size_of::<libc::c_int>() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unexpected getsockopt option length",
+        ));
+    }
+    Ok(val)
+}
+
 impl UapiListener {
     /// The UAPI socket path for `iface` under `dir` (`sockPath`, `uapi_unix.go:31`).
     pub fn socket_path(iface: &str, dir: &Path) -> PathBuf {
@@ -1340,7 +1365,8 @@ impl UapiListener {
 
     /// Wraps an already-listening UAPI socket fd (T1.14 `WG_UAPI_FD`, fd 4 after
     /// re-exec), analogous to Go's `UAPIListen(name, file)` wrapping
-    /// `net.FileListener`. No `bind`/`listen` is performed, but the fd is set
+    /// `net.FileListener`. No `bind`/`listen` is performed, but the fd is
+    /// validated as a listening `AF_UNIX` `SOCK_STREAM` socket and set
     /// close-on-exec and non-blocking; the run loop's `accept_uapi_clients`
     /// depends on `EAGAIN` to stop draining. The path and socket identity
     /// `(st_dev, st_ino)` are remembered so `Drop` unlinks it only while it
@@ -1352,9 +1378,9 @@ impl UapiListener {
                 format!("from_fd: negative file descriptor {fd}"),
             ));
         }
-        // Verify that `fd` is actually a socket (not a pipe or regular file)
-        // so an invalid `WG_UAPI_FD` fails cleanly at startup instead of
-        // spinning `accept4` with `ENOTSOCK` in the epoll loop.
+        // Verify that `fd` is a listening `AF_UNIX` `SOCK_STREAM` socket so an
+        // invalid `WG_UAPI_FD` (pipe, regular file, UDP socket, or non-listening
+        // Unix socket) fails cleanly at startup instead of spinning `accept4`.
         // SAFETY: `libc::stat` is plain C data initialized by `fstat`.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: `fd` is non-negative and `st` is a valid output buffer.
@@ -1363,6 +1389,24 @@ impl UapiListener {
         }
         if (st.st_mode & libc::S_IFMT) != libc::S_IFSOCK {
             return Err(io::Error::from_raw_os_error(libc::ENOTSOCK));
+        }
+        if getsockopt_int(fd, libc::SO_DOMAIN)? != libc::AF_UNIX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "from_fd: expected an AF_UNIX socket",
+            ));
+        }
+        if getsockopt_int(fd, libc::SO_TYPE)? != libc::SOCK_STREAM {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "from_fd: expected a SOCK_STREAM socket",
+            ));
+        }
+        if getsockopt_int(fd, libc::SO_ACCEPTCONN)? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "from_fd: expected a listening socket",
+            ));
         }
         set_cloexec(fd)?;
         set_nonblocking(fd)?;
@@ -4935,6 +4979,83 @@ mod tests {
             "regular file fd must fail with ENOTSOCK, got: {file_err}"
         );
         drop(file);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uapi_listener_from_fd_requires_listening_unix_stream_socket() {
+        use std::net::{TcpListener, UdpSocket};
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
+
+        let dir = temp_dir("from-fd-sock-kind");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("uapi.sock");
+
+        // 1. UDP socket must be rejected (wrong domain + type + not listening).
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let err = UapiListener::from_fd(udp.as_raw_fd(), sock_path.clone())
+            .err()
+            .expect("UDP socket must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("AF_UNIX"), "got: {err}");
+        drop(udp);
+
+        // 2. Listening TCP socket must be rejected (wrong domain).
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let err = UapiListener::from_fd(tcp.as_raw_fd(), sock_path.clone())
+            .err()
+            .expect("TCP listener must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("AF_UNIX"), "got: {err}");
+        drop(tcp);
+
+        // 3. Unix datagram socket must be rejected (wrong type).
+        let udgram = UnixDatagram::unbound().unwrap();
+        let err = UapiListener::from_fd(udgram.as_raw_fd(), sock_path.clone())
+            .err()
+            .expect("Unix datagram socket must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("SOCK_STREAM"), "got: {err}");
+        drop(udgram);
+
+        // 4. Non-listening Unix stream sockets (unbound and connected) must be rejected.
+        // SAFETY: valid socket(2) call; fd is closed below.
+        let unbound =
+            unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        assert!(unbound >= 0);
+        let err = UapiListener::from_fd(unbound, sock_path.clone())
+            .err()
+            .expect("unbound Unix stream socket must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("listening"), "got: {err}");
+        // SAFETY: `unbound` is owned by this test and not taken by `from_fd`.
+        unsafe {
+            libc::close(unbound);
+        }
+
+        let (stream_a, stream_b) = UnixStream::pair().unwrap();
+        let err = UapiListener::from_fd(stream_a.as_raw_fd(), sock_path.clone())
+            .err()
+            .expect("connected non-listening Unix stream socket must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("listening"), "got: {err}");
+        drop(stream_a);
+        drop(stream_b);
+
+        // 5. Valid inherited listening Unix stream socket succeeds and accepts clients.
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let uapi = UapiListener::from_fd(listener.into_raw_fd(), sock_path.clone())
+            .expect("listening Unix stream socket must be accepted");
+        let client = UnixStream::connect(&sock_path).unwrap();
+        let accepted = uapi
+            .accept()
+            .expect("inherited UapiListener must accept client");
+        drop(accepted);
+        drop(client);
+        drop(uapi);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
