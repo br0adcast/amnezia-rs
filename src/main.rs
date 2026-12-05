@@ -17,7 +17,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,7 @@ use std::process::{Command, Stdio};
 
 use amnezia_rs::config::{parse_mtu, ConfigFile};
 use amnezia_rs::conn::{IpFamily, UdpBind};
+use amnezia_rs::container::runtime::{reserve_low_fds_through, run_container, stage_config_memfd};
 use amnezia_rs::convert::{convert_with_options, ConvertOptions, MAX_INPUT_BYTES};
 use amnezia_rs::device::device::{Device, LogLevel, Logger, DEFAULT_MTU};
 use amnezia_rs::ipc::UapiListener;
@@ -93,6 +94,12 @@ struct ConvertCli {
     no_dns: bool,
 }
 
+/// Parsed `container` subcommand.
+#[derive(Debug, PartialEq, Eq)]
+struct ContainerCli {
+    iface: Option<String>,
+}
+
 /// The outcome of parsing `argv`.
 #[derive(Debug, PartialEq, Eq)]
 enum Parsed {
@@ -110,6 +117,12 @@ enum Parsed {
     ConvertError(String),
     /// Run the `convert` subcommand and exit.
     Convert(ConvertCli),
+    /// `container --help`/`-h`: print the subcommand usage and exit 0.
+    ContainerHelp,
+    /// Bad `container` arguments: print the message + usage and exit 1.
+    ContainerError(String),
+    /// Run the `container` subcommand and exit.
+    Container(ContainerCli),
 }
 
 /// Parses `argv` (including `argv[0]`).
@@ -136,6 +149,11 @@ fn parse_args(argv: &[OsString]) -> Parsed {
     // Rust-only subcommand: `amnezia-rs convert <file.json> [--out FILE]`.
     if rest[0] == "convert" {
         return parse_convert(&rest[1..]);
+    }
+
+    // Rust-only subcommand: `amnezia-rs container [IFACE]`.
+    if rest[0] == "container" {
+        return parse_container(&rest[1..]);
     }
 
     let mut index = 0;
@@ -273,6 +291,39 @@ fn parse_convert(args: &[OsString]) -> Parsed {
     Parsed::Convert(cli)
 }
 
+/// Parses the arguments after `container`: `[IFACE]`.
+fn parse_container(args: &[OsString]) -> Parsed {
+    if args.is_empty() {
+        return Parsed::Container(ContainerCli { iface: None });
+    }
+    if args.len() > 1 {
+        return Parsed::ContainerError(format!(
+            "container: unexpected extra argument {:?}",
+            args[1].to_string_lossy()
+        ));
+    }
+    let arg = &args[0];
+    if arg == "-h" || arg == "--help" {
+        return Parsed::ContainerHelp;
+    }
+    let bytes = arg.as_os_str().as_bytes();
+    if bytes.starts_with(b"-") {
+        return Parsed::ContainerError(format!(
+            "container: unexpected option {:?}",
+            arg.to_string_lossy()
+        ));
+    }
+    match arg.to_str() {
+        Some(s) => Parsed::Container(ContainerCli {
+            iface: Some(s.to_string()),
+        }),
+        None => Parsed::ContainerError(format!(
+            "container: interface name {:?} is not valid UTF-8",
+            arg.to_string_lossy()
+        )),
+    }
+}
+
 /// Parses a non-negative decimal `RawFd` (`0..=i32::MAX`) from an environment
 /// variable, rejecting signs (`+`/`-`) and values that would wrap negative.
 fn parse_fd(value: &str) -> Result<RawFd, String> {
@@ -354,15 +405,27 @@ fn real_main(argv: &[OsString]) -> i32 {
             EXIT_SETUP_FAILED
         }
         Parsed::Convert(cli) => run_convert(&cli),
+        Parsed::ContainerHelp => {
+            print_container_usage(program());
+            EXIT_SETUP_SUCCESS
+        }
+        Parsed::ContainerError(message) => {
+            eprintln!("amnezia-rs: {message}");
+            eprintln!("{}", container_usage(program()));
+            EXIT_SETUP_FAILED
+        }
+        Parsed::Container(cli) => run_container(cli.iface.as_deref()),
     }
 }
 
 // Kept for parity with Go's `printUsage` (`main.go:35-37`), extended with
-// `--config`, `--version`/`-h`/`--help`, and the Rust-only `convert` subcommand.
+// `--config`, `--version`/`-h`/`--help`, and the Rust-only `convert` and
+// `container` subcommands.
 fn format_usage(program: &OsStr) -> String {
     let prog = program.to_string_lossy();
     format!(
         "Usage: {prog} [-f/--foreground] INTERFACE-NAME [--config FILE]\n\
+         \x20      {prog} container [IFACE]\n\
          \x20      {prog} convert <INPUT|-> [--out FILE] [--address-out FILE] [--no-mtu] [--no-dns]\n\
          \x20      {prog} --version | -h | --help\n"
     )
@@ -370,6 +433,35 @@ fn format_usage(program: &OsStr) -> String {
 
 fn print_usage(program: &OsStr) {
     print!("{}", format_usage(program));
+}
+
+/// Usage text for the `container` subcommand.
+fn container_usage(program: &OsStr) -> String {
+    format!(
+        "Usage: {0} container [IFACE]\n\n\
+         Runs the container entrypoint: selects and validates the profile, derives\n\
+         MTU, installs fail-closed routes/NAT/MSS rules, supervises {0} -f IFACE,\n\
+         and tears down container-owned state on exit.\n\n\
+         Environment variables:\n\
+         \x20 AWG_IFACE                 Interface name fallback when IFACE is omitted (default: awg0)\n\
+         \x20 AWG_MODE                  client (default) or server\n\
+         \x20 AWG_NAT                   auto (default), on, or off\n\
+         \x20 AWG_BLOCK_UNROUTED_FAMILY on (default) or off\n\
+         \x20 AWG_CONFIG_DIR            Profile directory (default: /config)\n\
+         \x20 AWG_CONF                  Baked profile fallback (default: /etc/amneziawg/<iface>.conf)\n\
+         \x20 AWG_KEY                   Inline vpn://, JSON, or .conf profile (overrides AWG_CONFIG_DIR)\n\
+         \x20 AWG_ADDR                  Comma/space-separated tunnel CIDRs override\n\
+         \x20 AWG_TUN_WAIT_TICKS        Readiness poll ticks of 0.1s (default: 100)\n\
+         \x20 AWG_BIN                   Override daemon binary path\n\
+         \x20 AWG_RUNTIME_DIR           Fallback temp config dir (default: /dev/shm/amnezia-rs)\n\
+         \x20 WG_MTU                    Explicit tunnel MTU override (68..65535)\n\
+         \x20 LOG_LEVEL                 Daemon log level (default: info)",
+        program.to_string_lossy()
+    )
+}
+
+fn print_container_usage(program: &OsStr) {
+    println!("{}", container_usage(program));
 }
 
 /// Usage text for the `convert` subcommand.
@@ -886,7 +978,7 @@ fn run(cli: Cli) -> i32 {
     // already-loaded config to the child via a private memfd (`WG_CONFIG_FD=5`)
     // so FIFOs, process substitutions (`<(...)`), and parent/child TOCTOU are
     // handled safely.
-    let mut config = match &cli.config {
+    let mut config: Option<(PathBuf, ConfigFile)> = match &cli.config {
         Some(path) => {
             let loaded = if is_reexec_child {
                 match read_fd_env(ENV_WG_CONFIG_FD) {
@@ -898,13 +990,27 @@ fn run(cli: Cli) -> i32 {
                 load_config(path)
             };
             match loaded {
-                Ok(config) => Some((path, config)),
+                Ok(config) => Some((path.clone(), config)),
                 Err(err) => {
                     eprintln!("amnezia-rs: {err} ({})", path.display());
                     return EXIT_SETUP_FAILED;
                 }
             }
         }
+        None if foreground => match read_fd_env(ENV_WG_CONFIG_FD) {
+            Ok(Some(fd)) => match load_config_fd(fd) {
+                Ok(config) => Some((PathBuf::from("<WG_CONFIG_FD>"), config)),
+                Err(err) => {
+                    eprintln!("amnezia-rs: {err} (<WG_CONFIG_FD>)");
+                    return EXIT_SETUP_FAILED;
+                }
+            },
+            Ok(None) => None,
+            Err(err) => {
+                eprintln!("amnezia-rs: {err}");
+                return EXIT_SETUP_FAILED;
+            }
+        },
         None => None,
     };
 
@@ -1170,24 +1276,6 @@ fn load_config_fd(fd: RawFd) -> Result<ConfigFile, amnezia_rs::config::ConfigErr
     Ok(config)
 }
 
-/// Writes an already-validated [`ConfigFile`] into an anonymous in-memory file
-/// (`memfd_create`, `MFD_CLOEXEC`) rewound to offset 0 for hand-off to the
-/// daemonized child.
-fn stage_config_memfd(config: &ConfigFile) -> io::Result<OwnedFd> {
-    use std::io::{Seek, SeekFrom};
-    // SAFETY: static NUL-terminated name; `MFD_CLOEXEC` keeps the fd out of
-    // unrelated execs until `dup_child_fds` places it on fd 5.
-    let fd = unsafe { libc::memfd_create(c"amnezia-rs-config".as_ptr(), libc::MFD_CLOEXEC) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `fd` was just returned open and exclusively owned by `memfd_create`.
-    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-    config.write_to(&mut file)?;
-    file.seek(SeekFrom::Start(0))?;
-    Ok(OwnedFd::from(file))
-}
-
 /// Whether `Tun::create_vnet` should fall back to `Tun::create` (no `IFF_VNET_HDR`).
 fn should_fallback_no_vnet(err: &io::Error) -> bool {
     matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP))
@@ -1370,33 +1458,6 @@ fn daemonize(
     drop(child);
     drop(staged_config);
     Ok(())
-}
-
-/// Occupies any closed descriptors `<= max_fd` with `/dev/null` (`O_CLOEXEC`)
-/// while spawning so `std::process::Command`'s internal exec-error pipe never
-/// lands on fds 3..=5 that `dup_child_fds` overwrites in `pre_exec`.
-fn reserve_low_fds_through(max_fd: RawFd) -> io::Result<Vec<OwnedFd>> {
-    let mut reserved = Vec::new();
-    loop {
-        let fd = loop {
-            // SAFETY: static C-string path; `O_CLOEXEC` keeps placeholder fds out of exec.
-            let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-            if fd >= 0 {
-                break fd;
-            }
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::EINTR) {
-                return Err(err);
-            }
-        };
-        // SAFETY: `fd` was just returned open and exclusively owned by `libc::open`.
-        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-        if fd > max_fd {
-            break;
-        }
-        reserved.push(owned);
-    }
-    Ok(reserved)
 }
 
 fn spawn_with_reserved_fds(command: &mut Command) -> io::Result<std::process::Child> {
@@ -1592,6 +1653,7 @@ fn dup_child_fds(tun_fd: RawFd, uapi_fd: RawFd, config_fd: Option<RawFd>) -> io:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::OwnedFd;
 
     fn argv(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
@@ -1813,6 +1875,7 @@ mod tests {
     #[test]
     fn usage_and_warning_banner_text_are_accurate() {
         let usage = format_usage(OsStr::new("amnezia-rs"));
+        assert!(usage.contains("container [IFACE]"), "{usage}");
         assert!(usage.contains("--version"), "{usage}");
         assert!(usage.contains("-h"), "{usage}");
         assert!(usage.contains("--help"), "{usage}");
@@ -2596,5 +2659,76 @@ mod tests {
         assert!(err.contains("not UTF-8"), "got: {err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn container_subcommand_parsing_and_iface_disambiguation() {
+        use std::os::unix::ffi::OsStringExt;
+
+        assert_eq!(
+            parse_args(&argv(&["amnezia-rs", "container"])),
+            Parsed::Container(ContainerCli { iface: None })
+        );
+        assert_eq!(
+            parse_args(&argv(&["amnezia-rs", "container", "awg1"])),
+            Parsed::Container(ContainerCli {
+                iface: Some("awg1".to_string())
+            })
+        );
+        assert_eq!(
+            parse_args(&argv(&["amnezia-rs", "container", ""])),
+            Parsed::Container(ContainerCli {
+                iface: Some(String::new())
+            })
+        );
+        assert_eq!(
+            parse_args(&argv(&["amnezia-rs", "container", "--help"])),
+            Parsed::ContainerHelp
+        );
+        assert_eq!(
+            parse_args(&argv(&["amnezia-rs", "container", "-h"])),
+            Parsed::ContainerHelp
+        );
+        assert!(matches!(
+            parse_args(&argv(&["amnezia-rs", "container", "--bad"])),
+            Parsed::ContainerError(_)
+        ));
+        assert!(matches!(
+            parse_args(&argv(&["amnezia-rs", "container", "a", "b"])),
+            Parsed::ContainerError(_)
+        ));
+
+        let non_utf8 = OsString::from_vec(b"awg\xff".to_vec());
+        assert!(matches!(
+            parse_args(&[
+                OsString::from("amnezia-rs"),
+                OsString::from("container"),
+                non_utf8,
+            ]),
+            Parsed::ContainerError(_)
+        ));
+
+        // `-- container` and `-f container` start an interface named `container`.
+        assert_eq!(
+            parse_args(&argv(&["amnezia-rs", "--", "container"])),
+            Parsed::Run(Cli {
+                foreground: false,
+                iface: "container".to_string(),
+                config: None,
+            })
+        );
+        assert_eq!(
+            parse_args(&argv(&["amnezia-rs", "-f", "container"])),
+            Parsed::Run(Cli {
+                foreground: true,
+                iface: "container".to_string(),
+                config: None,
+            })
+        );
+
+        let cusage = container_usage(OsStr::new("amnezia-rs"));
+        assert!(cusage.contains("AWG_MODE"), "{cusage}");
+        assert!(cusage.contains("WG_MTU"), "{cusage}");
+        assert!(cusage.contains("LOG_LEVEL"), "{cusage}");
     }
 }

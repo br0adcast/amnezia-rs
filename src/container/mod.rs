@@ -11,6 +11,7 @@ pub mod firewall;
 pub mod mtu;
 pub mod profile;
 pub mod route;
+pub mod runtime;
 
 use std::fmt;
 use std::path::PathBuf;
@@ -86,6 +87,7 @@ pub enum ContainerError {
     InvalidMtu(String),
     Route(String),
     Firewall(String),
+    Daemon(String),
 }
 
 impl fmt::Display for ContainerError {
@@ -96,7 +98,8 @@ impl fmt::Display for ContainerError {
             | ContainerError::Uapi(msg)
             | ContainerError::InvalidMtu(msg)
             | ContainerError::Route(msg)
-            | ContainerError::Firewall(msg) => f.write_str(msg),
+            | ContainerError::Firewall(msg)
+            | ContainerError::Daemon(msg) => f.write_str(msg),
             ContainerError::ExactEndpointConflict {
                 prefix,
                 endpoint,
