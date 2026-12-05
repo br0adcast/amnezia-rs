@@ -193,11 +193,15 @@ stop_daemons() {
     done
 }
 
+ping_zero_loss() { # stdin -> returns 0 iff ping received >=1 packet and reported 0% loss
+    grep -Eq '[1-9][0-9]* (packets )?received, 0(\.0+)?% packet loss'
+}
+
 ping_dir() { # ns dev dst -> prints output, returns 0 on 0% loss
     local ns="$1" dev="$2" dst="$3" out
     out="$(ip netns exec "$ns" ping -I "$dev" -c 5 -W 2 "$dst" 2>&1)"
     printf '%s\n' "$out"
-    printf '%s' "$out" | grep -q '0% packet loss'
+    printf '%s' "$out" | ping_zero_loss
 }
 
 # --- transport + namespace setup -------------------------------------------

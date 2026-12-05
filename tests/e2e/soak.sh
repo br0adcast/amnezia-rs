@@ -350,13 +350,17 @@ warmup_ping() {
     sleep 0.3
 }
 
+ping_zero_loss() { # stdin -> returns 0 iff ping received >=1 packet and reported 0% loss
+    grep -Eq '[1-9][0-9]* (packets )?received, 0(\.0+)?% packet loss'
+}
+
 ping_check() { # ns sid dst count -> prints output, rc 0 on 0% loss
     local ns="$1" sid="$2" dst="$3" count="$4" out
     ip netns exec "$ns" ping -c 2 -W 2 -I "$sid" "$dst" >/dev/null 2>&1
     sleep 0.3
     out="$(ip netns exec "$ns" ping -c "$count" -W 2 -q -I "$sid" "$dst" 2>&1)"
     printf '%s\n' "$out"
-    printf '%s' "$out" | grep -q '0% packet loss'
+    printf '%s' "$out" | ping_zero_loss
 }
 
 iperf_parse() { # json -> "loss mbps"
@@ -404,7 +408,7 @@ scenario_keepalive() {
     ok "handshake: server=$(hs_sec awgsrv) client=$(hs_sec awgcli)"
     local pre
     pre="$(ping_check "$NS_B" awgcli "$WG_A" 3)"; printf '%s\n' "$pre" >"$ev/pre-idle-ping.log"
-    if printf '%s' "$pre" | grep -q '0% packet loss'; then
+    if printf '%s' "$pre" | ping_zero_loss; then
         ok "pre-idle ping $WG_A: 0% loss"
     else
         bad "pre-idle ping failed"; return 1
@@ -428,7 +432,7 @@ scenario_keepalive() {
     else ok "handshake timestamp moved during idle ($hs0 -> $hs1; keepalive session may rekey but tunnel stayed up)"; fi
     local out
     out="$(ping_check "$NS_B" awgcli "$WG_A" 5)"; printf '%s\n' "$out" >>"$ev/idle.log"
-    if printf '%s' "$out" | grep -q '0% packet loss'; then ok "post-idle ping $WG_A: 0% loss"
+    if printf '%s' "$out" | ping_zero_loss; then ok "post-idle ping $WG_A: 0% loss"
     else bad "post-idle ping failed"; fi
     return 0
 }
@@ -465,7 +469,7 @@ scenario_rekey() {
     else bad "no rekey observed under load ($n distinct handshakes)"; fi
     if [ "$server_hs_count" -ge 2 ]; then ok "server log shows $server_hs_count rekey initiations"
     else bad "server log shows only $server_hs_count handshake initiations"; fi
-    if printf '%s' "$(cat "$ping_log")" | grep -q '0% packet loss'; then ok "rekey ping ${REKEY_SECS}s: 0% packet loss"
+    if ping_zero_loss <"$ping_log"; then ok "rekey ping ${REKEY_SECS}s: 0% packet loss"
     else bad "rekey ping lost packets"; fi
     return 0
 }
@@ -477,7 +481,7 @@ scenario_rebind() {
     # client promptly; client keepalive off.
     bring_up 5 0 || { dump_logs; return 1; }
     ok "handshake: server=$(hs_sec awgsrv) client=$(hs_sec awgcli)"
-    if ping_check "$NS_B" awgcli "$WG_A" 3 | tail -2 | grep -q '0% packet loss'; then
+    if ping_check "$NS_B" awgcli "$WG_A" 3 | tail -2 | ping_zero_loss; then
         ok "pre-rebind ping $WG_A: 0% loss"
     else
         bad "pre-rebind ping failed"; return 1
@@ -503,7 +507,7 @@ scenario_rebind() {
     local i t0=$SECONDS recovered=0 pout
     for i in $(seq 1 "$REBIND_WINDOW"); do
         pout="$(ip netns exec "$NS_B" ping -c 1 -W 1 -I awgcli "$WG_A" 2>&1)"
-        if printf '%s' "$pout" | grep -q ' 0% packet loss'; then recovered=1; break; fi
+        if printf '%s' "$pout" | ping_zero_loss; then recovered=1; break; fi
         sleep 1
     done
     local elapsed=$((SECONDS - t0))
@@ -521,7 +525,7 @@ scenario_rebind() {
     else bad "no inbound traffic from the roamed server (rx $rx0 -> $rx1)"; fi
     local post
     post="$(ping_check "$NS_B" awgcli "$WG_A" 5)"; printf '%s\n' "$post" >>"$ev/rebind.log"
-    if printf '%s' "$post" | grep -q '0% packet loss'; then
+    if printf '%s' "$post" | ping_zero_loss; then
         ok "post-rebind ping $WG_A: 5/5, 0% loss"
     else bad "post-rebind ping failed"; fi
     return 0
