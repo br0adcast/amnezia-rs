@@ -173,12 +173,12 @@ case "$*" in
             *'*'*|*'?'*|*,*) echo "Error: invalid prefix $3" >&2; exit 1 ;;
         esac
         ;;
-    "route show exact "*) [ -n "${FLOW_EXACT4:-}" ] && printf '%s\n' "$FLOW_EXACT4" ;;
-    "-6 route show exact "*) [ -n "${FLOW_EXACT6:-}" ] && printf '%s\n' "$FLOW_EXACT6" ;;
-    "route show default") [ -s "$FLOW_DIR/state.gw4" ] && cat "$FLOW_DIR/state.gw4" ;;
-    "-6 route show default") [ -s "$FLOW_DIR/state.gw6" ] && cat "$FLOW_DIR/state.gw6" ;;
-    "route show") [ -s "$FLOW_DIR/state.gw4" ] && cat "$FLOW_DIR/state.gw4" ;;
-    "-6 route show") [ -s "$FLOW_DIR/state.gw6" ] && cat "$FLOW_DIR/state.gw6" ;;
+    "route show exact "*) if [ -n "${FLOW_EXACT4:-}" ]; then printf '%s\n' "$FLOW_EXACT4"; fi ;;
+    "-6 route show exact "*) if [ -n "${FLOW_EXACT6:-}" ]; then printf '%s\n' "$FLOW_EXACT6"; fi ;;
+    "route show default") if [ -s "$FLOW_DIR/state.gw4" ]; then cat "$FLOW_DIR/state.gw4"; fi ;;
+    "-6 route show default") if [ -s "$FLOW_DIR/state.gw6" ]; then cat "$FLOW_DIR/state.gw6"; fi ;;
+    "route show") if [ -s "$FLOW_DIR/state.gw4" ]; then cat "$FLOW_DIR/state.gw4"; fi ;;
+    "-6 route show") if [ -s "$FLOW_DIR/state.gw6" ]; then cat "$FLOW_DIR/state.gw6"; fi ;;
     "route del default")
         if [ -n "${FLOW_ROUTES:-}" ]; then echo "$*" >> "$FLOW_ROUTES"; fi
         [ -s "$FLOW_DIR/state.gw4" ] || exit 1

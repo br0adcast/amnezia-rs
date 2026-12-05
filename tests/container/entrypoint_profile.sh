@@ -104,7 +104,7 @@ case "$*" in
     "link show "*) [ -f "$T/link.$3" ] ;;
     "-o link show "*) [ -f "$T/link.$4" ] ;;
     "link set "*" up") [ -f "$T/link.$3" ] ;;
-    "route show default") [ -s "$T/state.gw4" ] && cat "$T/state.gw4" ;;
+    "route show default") if [ -s "$T/state.gw4" ]; then cat "$T/state.gw4"; fi ;;
     "-6 route show default") ;;
     "route del default")
         [ -s "$T/state.gw4" ] || exit 1

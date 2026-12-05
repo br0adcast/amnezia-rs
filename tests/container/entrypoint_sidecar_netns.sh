@@ -162,7 +162,7 @@ PATH="$WORK/bin:$PATH"
 
 reset_netns() {
     { echo 0 > /proc/sys/net/ipv6/conf/default/disable_ipv6; } 2>/dev/null || true
-    for _if in awgsc0 eth0 ppp0 onl0 awgreal0 awgmid0 awghold0 awgport0 awgsrv0; do
+    for _if in awgsc0 eth0 ppp0 onl0 awgreal0 awgmid0 awghold0 awgport0 awgsrv0 awgsplit0; do
         ip link del "$_if" 2>/dev/null || true
     done
     rm -f /var/run/amneziawg/*.sock 2>/dev/null || true
@@ -1304,5 +1304,50 @@ else
     fail "real_server: SIGTERM exit" "expected 0, got $srv_rc (log: $(cat "$WORK/real_srv.log"))"
 fi
 ip link del awgsrv0 2>/dev/null || true
+
+# 24. Real split-tunnel pre-existing operator route conflict: fails closed,
+#     preserves pre-existing operator route, and rolls back owned first prefix.
+reset_netns
+ip link add eth0 type dummy
+ip link set eth0 up
+ip addr add 192.0.2.2/24 dev eth0
+ip route add default via 192.0.2.1 dev eth0 metric 100
+ip route add 203.0.113.0/24 via 192.0.2.1 dev eth0
+cat > "$WORK/split_conflict.conf" <<EOF
+private_key=$K_PRIV
+public_key=$K_P1
+endpoint=198.18.0.7:51820
+allowed_ip=198.51.100.0/24
+allowed_ip=203.0.113.0/24
+EOF
+split_rc=0
+(
+    unset AWG_BIN
+    AWG_CONF="$WORK/split_conflict.conf" \
+        AWG_CONFIG_DIR="$WORK/empty_config" \
+        AWG_ADDR="10.8.1.2/32" \
+        AWG_NAT=off \
+        sh "$entry" awgsplit0
+) > "$WORK/split_conflict.log" 2>&1 || split_rc=$?
+if [ "$split_rc" -ne 0 ]; then
+    ok "real_split_conflict: exited non-zero ($split_rc)"
+else
+    fail "real_split_conflict: exit code" "expected non-zero, got 0 (log: $(cat "$WORK/split_conflict.log"))"
+fi
+if grep -q "FATAL: refusing to overwrite pre-existing IPv4 route for 203.0.113.0/24" "$WORK/split_conflict.log"; then
+    ok "real_split_conflict: logged FATAL pre-existing route conflict"
+else
+    fail "real_split_conflict: FATAL log" "unexpected log: $(cat "$WORK/split_conflict.log")"
+fi
+route_dump=$(ip route show)
+case "$route_dump" in
+    *"203.0.113.0/24 via 192.0.2.1 dev eth0"*) ok "real_split_conflict: pre-existing operator route intact" ;;
+    *) fail "real_split_conflict: operator route" "missing 203.0.113.0/24 via 192.0.2.1 dev eth0 in: $route_dump" ;;
+esac
+case "$route_dump" in
+    *"198.51.100.0/24"*) fail "real_split_conflict: rollback" "198.51.100.0/24 remained in: $route_dump" ;;
+    *) ok "real_split_conflict: first owned route 198.51.100.0/24 rolled back" ;;
+esac
+ip link del awgsplit0 2>/dev/null || true
 
 exit "$failed"
