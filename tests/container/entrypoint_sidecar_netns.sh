@@ -160,6 +160,29 @@ check_v4only_dual_allowed() { # name, ep_pid, logf
     assert_route_blocked "$1: IPv6 stays blocked after tunnel loss" "-6" 2001:db8:2::10
 }
 
+check_rejects_invalid_cidr() { # name, ep_pid, logf
+    if wait "$2"; then
+        fail "$1: exit status" "expected non-zero exit for invalid CIDR, got 0"
+    else
+        ok "$1: entrypoint exited non-zero"
+    fi
+    if grep -q "FATAL:.*invalid allowed_ip syntax at line 5" "$3"; then
+        ok "$1: logged FATAL line number"
+    else
+        fail "$1: FATAL message" "unexpected log: $(cat "$3")"
+    fi
+    if grep -q "::/+0" "$3"; then
+        fail "$1: value redaction" "raw invalid CIDR echoed in log: $(cat "$3")"
+    else
+        ok "$1: raw invalid CIDR not logged"
+    fi
+    if ip link show awgsc0 >/dev/null 2>&1; then
+        fail "$1: daemon not started" "awgsc0 was created despite invalid CIDR"
+    else
+        ok "$1: daemon did not start"
+    fi
+}
+
 run_case dual_v4ep \
     "private_key=x
 public_key=y
@@ -209,5 +232,15 @@ allowed_ip=0:0:0:0:0:0:0:0/0
 " \
     "10.8.1.2/32" \
     check_v4only_dual_allowed
+
+run_case reject_signed_v6def \
+    "private_key=x
+public_key=y
+endpoint=198.51.100.7:51820
+allowed_ip=0.0.0.0/0
+allowed_ip=::/+0
+" \
+    "10.8.1.2/32 fd00::2/128" \
+    check_rejects_invalid_cidr
 
 exit "$failed"

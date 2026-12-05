@@ -152,11 +152,13 @@ uapi_trailing_content() {
 
 # Prints effective allowed_ip values from the active UAPI block (before the
 # first blank line), mirroring src/ipc.rs apply_peer semantics in encounter
-# order: canonicalizes IPv4/IPv6 CIDR prefixes (masking host bits and RFC 5952
+# order: validates and canonicalizes IPv4/IPv6 CIDR prefixes (unsigned decimal
+# prefix length without signs or leading zeros, host-bit masking, and RFC 5952
 # IPv6 compression), tracks per-peer ownership across repeated public_key=
 # blocks, and applies allowed_ip=<prefix>, allowed_ip=-<prefix>,
 # replace_allowed_ips=true, remove=true, replace_peers=true, and
-# update_only=true.
+# update_only=true. Exits 2 and prints only the 1-based line number on invalid
+# allowed_ip syntax.
 uapi_active_allowed_ips() {
     awk '
         function hex16(s,    i, c, v, pos) {
@@ -183,6 +185,7 @@ uapi_active_allowed_ips() {
         }
         function norm_ipv4(addr, plen_s,    oct, plen, rem, i, step, k) {
             if (plen_s !~ /^[0-9]+$/) return ""
+            if (length(plen_s) > 1 && substr(plen_s, 1, 1) == "0") return ""
             plen = plen_s + 0
             if (plen < 0 || plen > 32) return ""
             if (!parse_v4_octets(addr, oct)) return ""
@@ -203,6 +206,7 @@ uapi_active_allowed_ips() {
         }
         function norm_ipv6(addr, plen_s,    plen, last_c, i, prefix, v4part, oct, hi, lo, dbl, left, right, lg, rg, ln, rn, w, v, rem, step, k, best_s, best_l, cur_s, cur_l, out) {
             if (plen_s !~ /^[0-9]+$/) return ""
+            if (length(plen_s) > 1 && substr(plen_s, 1, 1) == "0") return ""
             plen = plen_s + 0
             if (plen < 0 || plen > 128) return ""
             addr = tolower(addr)
@@ -291,14 +295,12 @@ uapi_active_allowed_ips() {
             }
             return out "/" plen
         }
-        function norm_cidr(s,    parts, res) {
-            if (split(s, parts, "/") != 2) return s
+        function norm_cidr(s,    parts) {
+            if (split(s, parts, "/") != 2) return ""
             if (index(parts[1], ":") > 0) {
-                res = norm_ipv6(parts[1], parts[2])
-            } else {
-                res = norm_ipv4(parts[1], parts[2])
+                return norm_ipv6(parts[1], parts[2])
             }
-            return (res != "" ? res : s)
+            return norm_ipv4(parts[1], parts[2])
         }
         function clear_peer_prefixes(pk,    pfx) {
             for (pfx in owner) {
@@ -370,22 +372,29 @@ uapi_active_allowed_ips() {
         }
         /^allowed_ip=/ {
             val = substr($0, 12)
-            if (val == "") next
+            if (val == "") { bad_line = NR; exit 2 }
             if (!has_block) { cur = "__default__"; has_block = 1 }
             if (substr(val, 1, 1) == "-") {
                 val = substr(val, 2)
-                if (val == "") next
+                norm = norm_cidr(val)
+                if (norm == "") { bad_line = NR; exit 2 }
                 b_ops_n++
                 b_op_kind[b_ops_n] = "remove"
-                b_op_val[b_ops_n] = norm_cidr(val)
+                b_op_val[b_ops_n] = norm
             } else {
+                norm = norm_cidr(val)
+                if (norm == "") { bad_line = NR; exit 2 }
                 b_ops_n++
                 b_op_kind[b_ops_n] = "add"
-                b_op_val[b_ops_n] = norm_cidr(val)
+                b_op_val[b_ops_n] = norm
             }
             next
         }
         END {
+            if (bad_line > 0) {
+                print bad_line
+                exit 2
+            }
             flush_block()
             for (i = 1; i <= ord_n; i++) {
                 if (order[i] in owner) print order[i]
@@ -665,6 +674,11 @@ done
 trailing_line_num=$(uapi_trailing_content "$CONF")
 if [ -n "$trailing_line_num" ]; then
     log "FATAL: $CONF has non-empty content after a blank line (at line $trailing_line_num); UAPI stops at the first blank line, so trailing settings/peers would be ignored by the daemon"
+    exit 1
+fi
+
+if ! allowed_ips=$(uapi_active_allowed_ips "$CONF"); then
+    log "FATAL: $CONF has invalid allowed_ip syntax at line ${allowed_ips:-unknown}; refusing to start"
     exit 1
 fi
 
@@ -1036,7 +1050,6 @@ install_default_route() {
 
 requested_default=0
 installed_default=0
-allowed_ips=$(uapi_active_allowed_ips "$CONF")
 for prefix in $allowed_ips; do
     [ -n "$prefix" ] || continue
     case "$prefix" in

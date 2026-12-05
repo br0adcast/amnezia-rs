@@ -1075,14 +1075,30 @@ fn parse_bool(value: &str) -> Option<bool> {
     }
 }
 
-/// `netip.ParsePrefix`: `addr/len`, numeric, in range.
+/// Parses a decimal CIDR prefix length (`0` or `[1-9][0-9]*`, in `0..=max`),
+/// rejecting signs (`+0`, `-1`) and leading zeros (`00`, `08`).
+pub(crate) fn parse_prefix_len(text: &str, max: u8) -> Option<u8> {
+    if text.is_empty()
+        || !text.bytes().all(|b| b.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
+        return None;
+    }
+    text.parse::<u8>().ok().filter(|len| *len <= max)
+}
+
+/// Parses `addr/len` with an unsigned canonical decimal prefix length in range.
 fn parse_prefix(value: &str) -> Result<IpPrefix, ()> {
     let (addr, cidr) = value.split_once('/').ok_or(())?;
-    let cidr: u8 = cidr.parse().map_err(|_| ())?;
     match addr.parse::<IpAddr>().map_err(|_| ())? {
-        IpAddr::V4(addr) if cidr <= 32 => Ok(IpPrefix::V4(addr, cidr)),
-        IpAddr::V6(addr) if cidr <= 128 => Ok(IpPrefix::V6(addr, cidr)),
-        _ => Err(()),
+        IpAddr::V4(addr) => {
+            let cidr = parse_prefix_len(cidr, 32).ok_or(())?;
+            Ok(IpPrefix::V4(addr, cidr))
+        }
+        IpAddr::V6(addr) => {
+            let cidr = parse_prefix_len(cidr, 128).ok_or(())?;
+            Ok(IpPrefix::V6(addr, cidr))
+        }
     }
 }
 
@@ -2330,6 +2346,52 @@ mod tests {
         let text = device.ipc_get().unwrap();
         assert!(text.contains("allowed_ip=10.1.0.0/16\n"));
         assert!(!text.contains("allowed_ip=10.0.0.0/8\n"));
+    }
+
+    #[test]
+    fn parse_prefix_rejects_signed_and_leading_zero_prefix_lengths() {
+        for bad in [
+            "::/+0",
+            "2001:db8::/+64",
+            "0.0.0.0/+0",
+            "192.0.2.0/+24",
+            "::/00",
+            "0.0.0.0/00",
+            "192.0.2.0/08",
+            "2001:db8::/064",
+            "::/0x0",
+            "10.0.0.0/-8",
+            "::/129",
+            "10.0.0.0/33",
+            "10.0.0.0/",
+        ] {
+            assert!(
+                parse_prefix(bad).is_err(),
+                "expected parse_prefix to reject {bad:?}"
+            );
+            let mut dev = device();
+            let err = dev
+                .ipc_set(&body(&[
+                    &format!("public_key={PUBLIC_HEX}"),
+                    &format!("allowed_ip={bad}"),
+                ]))
+                .unwrap_err();
+            assert_eq!(err.code(), IpcError::INVALID, "for {bad:?}");
+        }
+
+        for good in [
+            "::/0",
+            "0:0:0:0:0:0:0:0/0",
+            "2001:0db8:0:0::/64",
+            "0.0.0.0/0",
+            "192.0.2.5/24",
+            "::ffff:192.0.2.1/120",
+        ] {
+            assert!(
+                parse_prefix(good).is_ok(),
+                "expected parse_prefix to accept {good:?}"
+            );
+        }
     }
 
     #[test]
