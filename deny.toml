@@ -14,21 +14,28 @@ allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib"]
 ignore = false
 
 [bans]
-multiple-versions = "warn"
+multiple-versions = "deny"
 multiple-versions-include-dev = true
-wildcards = "warn"
+wildcards = "deny"
 deny = [
   { crate = "cc", reason = "pure-Rust policy forbids C/C++ build helpers" },
+  { crate = "gcc", reason = "pure-Rust policy forbids legacy C/C++ build helpers" },
   { crate = "cmake", reason = "pure-Rust policy forbids native build helpers" },
   { crate = "pkg-config", reason = "pure-Rust policy forbids native library discovery" },
   { crate = "bindgen", reason = "pure-Rust policy forbids C/C++ FFI codegen" },
+  { crate = "cbindgen", reason = "pure-Rust policy forbids C/C++ header codegen helpers" },
   { crate = "cxx", reason = "pure-Rust policy forbids C++ FFI crates" },
   { crate = "cxx-build", reason = "pure-Rust policy forbids C++ build helpers" },
+  { crate = "autocxx", reason = "pure-Rust policy forbids C++ FFI crates" },
+  { crate = "autocxx-build", reason = "pure-Rust policy forbids C++ build helpers" },
   { crate = "autotools", reason = "pure-Rust policy forbids native build helpers" },
   { crate = "meson", reason = "pure-Rust policy forbids native build helpers" },
   { crate = "nasm-rs", reason = "pure-Rust policy forbids external assembler build helpers" },
   { crate = "clang-sys", reason = "pure-Rust policy forbids libclang native dependencies" },
   { crate = "vcpkg", reason = "pure-Rust policy forbids native package discovery" },
+  { crate = "system-deps", reason = "pure-Rust policy forbids native library discovery" },
+  { crate = "link-cplusplus", reason = "pure-Rust policy forbids C++ runtime linking" },
+  { crate = "libloading", reason = "pure-Rust policy forbids dynamic native library loading" },
 ]
 
 [sources]

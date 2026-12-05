@@ -12,17 +12,40 @@ here=$(cd "$(dirname "$0")" && pwd)
 entry="$here/../../docker/entrypoint.sh"
 
 if [ "${AWG_SIDECAR_NETNS_INNER:-0}" != 1 ]; then
+    self="$here/$(basename "$0")"
+    require_netns=0
+    if [ "${CI:-}" = true ] || [ "${AWG_REQUIRE_NETNS:-0}" = 1 ]; then
+        require_netns=1
+    fi
     if ! command -v unshare >/dev/null 2>&1; then
+        if [ "$require_netns" = 1 ]; then
+            echo "FAIL: unshare not available (required by CI / AWG_REQUIRE_NETNS)" >&2
+            exit 1
+        fi
         echo "skip: unshare not available"
         exit 0
     fi
-    if ! unshare -Urmnp --fork --mount-proc --map-root-user true 2>/dev/null; then
-        echo "skip: unprivileged user+net namespaces unavailable"
-        exit 0
+    if unshare -Urmnp --fork --mount-proc --map-root-user test -r "$self" 2>/dev/null; then
+        exec env AWG_SIDECAR_NETNS_INNER=1 \
+            unshare -Urmnp --fork --mount-proc --map-root-user \
+            sh "$self"
+    elif [ "$(id -u)" = 0 ] && unshare -mnp --fork --mount-proc test -r "$self" 2>/dev/null; then
+        exec env AWG_SIDECAR_NETNS_INNER=1 \
+            unshare -mnp --fork --mount-proc \
+            sh "$self"
+    elif command -v sudo >/dev/null 2>&1 && sudo -n unshare -mnp --fork --mount-proc test -r "$self" 2>/dev/null; then
+        exec sudo -n unshare -mnp --fork --mount-proc \
+            env AWG_SIDECAR_NETNS_INNER=1 sh "$self"
+    elif command -v sudo >/dev/null 2>&1 && sudo -n unshare -rmnp --fork --mount-proc test -r "$self" 2>/dev/null; then
+        exec sudo -n unshare -rmnp --fork --mount-proc \
+            env AWG_SIDECAR_NETNS_INNER=1 sh "$self"
     fi
-    exec env AWG_SIDECAR_NETNS_INNER=1 \
-        unshare -Urmnp --fork --mount-proc --map-root-user \
-        sh "$0"
+    if [ "$require_netns" = 1 ]; then
+        echo "FAIL: cannot create isolated net namespace (unprivileged unshare and sudo -n unshare unavailable)" >&2
+        exit 1
+    fi
+    echo "skip: unprivileged user+net namespaces unavailable"
+    exit 0
 fi
 
 failed=0

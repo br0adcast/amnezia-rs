@@ -10,8 +10,14 @@
 
 ARG BASE_IMAGE=alpine:3.24@sha256:28bd5fe8b56d1bd048e5babf5b10710ebe0bae67db86916198a6eec434943f8b
 ARG RUST_IMAGE=rust:1.100.1-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915
+ARG VERSION=0.1.1
+ARG REVISION=unknown
+ARG IMAGE_SOURCE=https://github.com/br0adcast/amnezia-rs
 
 FROM ${BASE_IMAGE} AS runtime-base
+# Base image is digest-pinned; apk packages are left unpinned within alpine:3.24
+# so security rebuilds do not break builds, and exact installed package versions
+# are recorded below in /usr/share/doc/amnezia-rs/THIRD-PARTY-NOTICES.
 RUN apk add --no-cache iptables iptables-legacy
 COPY --chmod=0755 docker/entrypoint.sh /entrypoint.sh
 COPY docker/config-README.txt /config/README.txt
@@ -22,9 +28,9 @@ RUN { echo; echo "Alpine packages in this image (package-version, architecture, 
 
 FROM runtime-base AS prebuilt
 ARG PREBUILT_BIN=amnezia-rs
-ARG VERSION=0.1.1
-ARG REVISION=unknown
-ARG IMAGE_SOURCE=https://github.com/br0adcast/amnezia-rs
+ARG VERSION
+ARG REVISION
+ARG IMAGE_SOURCE
 COPY --chmod=0755 ${PREBUILT_BIN} /usr/local/bin/amnezia-rs
 RUN ln -s /usr/local/bin/amnezia-rs /amnezia-rs
 LABEL org.opencontainers.image.title="amnezia-rs" \
@@ -46,9 +52,9 @@ RUN set -eu; \
     cp "target/$host_target/release/amnezia-rs" /amnezia-rs
 
 FROM runtime-base AS release
-ARG VERSION=0.1.1
-ARG REVISION=unknown
-ARG IMAGE_SOURCE=https://github.com/br0adcast/amnezia-rs
+ARG VERSION
+ARG REVISION
+ARG IMAGE_SOURCE
 COPY --from=builder --chmod=0755 /amnezia-rs /usr/local/bin/amnezia-rs
 RUN ln -s /usr/local/bin/amnezia-rs /amnezia-rs
 LABEL org.opencontainers.image.title="amnezia-rs" \

@@ -13,7 +13,7 @@ from pathlib import Path
 
 
 def extract_section(changelog_text: str, version: str) -> str:
-    clean_version = version.lstrip("v")
+    clean_version = version.removeprefix("v")
     heading_re = re.compile(rf"^## \[{re.escape(clean_version)}\](?:\s|$)")
     lines = changelog_text.splitlines()
     collecting = False
@@ -41,15 +41,21 @@ def build_notes(
     ghcr_repo: str,
     dockerhub_repo: str = "",
 ) -> str:
-    clean_version = version.lstrip("v")
-    parts = clean_version.split(".")
-    minor_tag = f"{parts[0]}.{parts[1]}" if len(parts) >= 2 else clean_version
+    clean_version = version.removeprefix("v")
+    is_prerelease = "-" in clean_version
+    base_version = clean_version.split("-", 1)[0]
+    parts = base_version.split(".")
+    minor_tag = f"{parts[0]}.{parts[1]}" if len(parts) >= 2 else base_version
 
     section = extract_section(changelog_text, clean_version)
+    if is_prerelease:
+        ghcr_line = f"- GHCR: `{ghcr_repo}:{clean_version}` (prerelease tag only)"
+    else:
+        ghcr_line = f"- GHCR: `{ghcr_repo}:{clean_version}` (also `:{minor_tag}` and `:latest`)"
     footer_lines = [
         "### Container images",
         "",
-        f"- GHCR: `{ghcr_repo}:{clean_version}` (also `:{minor_tag}` and `:latest`)",
+        ghcr_line,
     ]
     if dockerhub_repo:
         footer_lines.append(
@@ -67,6 +73,8 @@ def build_notes(
 def run_self_test() -> None:
     sample = (
         "# Changelog\n\n"
+        "## [0.2.0-rc.1] - 2026-12-06\n\n"
+        "### Added\n- Release candidate\n\n"
         "## [0.1.2] - 2026-12-05\n\n"
         "### Fixed\n- Fix A\n\n"
         "## [0.1.1] - 2026-12-04\n\n"
@@ -77,13 +85,25 @@ def run_self_test() -> None:
     assert extract_section(sample, "v0.1.2") == "### Fixed\n- Fix A"
     assert extract_section(sample, "0.1.1") == "### Fixed\n- Fix B"
     assert extract_section(sample, "v0.1.0") == "### Added\n- Initial release"
+    assert extract_section(sample, "v0.2.0-rc.1") == "### Added\n- Release candidate"
 
     notes = build_notes(sample, "v0.1.2", "ghcr.io/br0adcast/amnezia-rs", "example/amnezia-rs")
     assert "### Fixed\n- Fix A" in notes
     assert "`ghcr.io/br0adcast/amnezia-rs:0.1.2` (also `:0.1` and `:latest`)" in notes
     assert "`docker.io/example/amnezia-rs:0.1.2`" in notes
 
-    for bad_ver, text in [("0.9.9", sample), ("0.2.0", "## [0.2.0] - 2026-12-06\n\n## [0.1.0]\n- x\n")]:
+    pre_notes = build_notes(sample, "v0.2.0-rc.1", "ghcr.io/br0adcast/amnezia-rs", "example/amnezia-rs")
+    assert "### Added\n- Release candidate" in pre_notes
+    assert "`ghcr.io/br0adcast/amnezia-rs:0.2.0-rc.1` (prerelease tag only)" in pre_notes
+    assert ":latest" not in pre_notes
+    assert ":0.2`" not in pre_notes
+    assert ":0.2.0-rc`" not in pre_notes
+
+    for bad_ver, text in [
+        ("0.9.9", sample),
+        ("vv0.1.1", sample),
+        ("0.2.0", "## [0.2.0] - 2026-12-06\n\n## [0.1.0]\n- x\n"),
+    ]:
         try:
             extract_section(text, bad_ver)
         except ValueError:

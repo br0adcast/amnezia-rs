@@ -18,8 +18,8 @@ clone() {
         exit 1
     fi
     # NOTE: `git clone --branch <sha>` fails on GitHub (it only accepts ref names),
-    # so clone the default branch and then fetch the pinned SHA explicitly.
-    git clone "$url" "$dest"
+    # so clone with `--no-checkout` and then fetch and detach at the pinned SHA.
+    git clone --no-checkout "$url" "$dest"
     git -C "$dest" fetch origin "$ref"
     git -C "$dest" checkout --detach "$ref"
     local head

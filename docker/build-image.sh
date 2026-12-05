@@ -37,12 +37,16 @@ bin="$repo/target/$target/release/amnezia-rs"
 tag="${AWG_IMAGE_TAG:-amnezia-rs:local}"
 tar="${AWG_IMAGE_TAR:-$here/amnezia-rs-image.tar}"
 meta="${AWG_IMAGE_META:-$here/amnezia-rs-image.meta}"
-ctx="$here/.image-context"
+ctx=""
 conf="${AWG_CONF:-}"
 addr_file="${AWG_ADDR_FILE:-}"
 version="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo/Cargo.toml" | head -n 1)"
 revision="$(git -C "$repo" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 image_source="${AWG_IMAGE_SOURCE:-https://github.com/br0adcast/amnezia-rs}"
+
+case "$tag" in
+    *$'\n'*|*$'\r'*) echo "ERROR: invalid AWG_IMAGE_TAG" >&2; exit 2 ;;
+esac
 
 if [ -n "$addr_file" ] && [ -z "$conf" ]; then
     echo "ERROR: AWG_ADDR_FILE needs AWG_CONF" >&2
@@ -64,7 +68,12 @@ else
     docker_cmd=(docker)
 fi
 
-trap 'rm -rf "$ctx"' EXIT
+cleanup() {
+    if [ -n "$ctx" ]; then
+        rm -rf "$ctx"
+    fi
+}
+trap cleanup EXIT
 
 echo "==> building static musl daemon ($target)"
 cargo build --release --locked --target "$target" --manifest-path "$repo/Cargo.toml"
@@ -78,8 +87,15 @@ if [ -n "$conf" ] && [ ! -r "$conf" ]; then
     exit 1
 fi
 
+if [ -n "$conf" ]; then
+    # Protect baked private keys in the staging directory and resulting tarball.
+    umask 077
+fi
+
+ctx="$(mktemp -d "${TMPDIR:-/tmp}/amnezia-rs-image-ctx.XXXXXX")"
+chmod 700 "$ctx"
+
 echo "==> staging minimal context in $ctx"
-rm -rf "$ctx"
 mkdir -p "$ctx/docker"
 cp "$bin" "$ctx/amnezia-rs"
 cp "$here/entrypoint.sh" "$ctx/docker/entrypoint.sh"
@@ -92,12 +108,13 @@ if [ -n "$conf" ]; then
 fi
 
 extra_build_flags=()
-if "${docker_cmd[@]}" build --help 2>&1 | grep -q -- '--provenance'; then
-    extra_build_flags+=(--provenance=false)
-fi
-if "${docker_cmd[@]}" build --help 2>&1 | grep -q -- '--sbom'; then
-    extra_build_flags+=(--sbom=false)
-fi
+build_help="$("${docker_cmd[@]}" build --help 2>&1 || true)"
+case "$build_help" in
+    *--provenance*) extra_build_flags+=(--provenance=false) ;;
+esac
+case "$build_help" in
+    *--sbom*) extra_build_flags+=(--sbom=false) ;;
+esac
 
 echo "==> docker build --platform $platform --target prebuilt -t $build_tag"
 "${docker_cmd[@]}" build \
@@ -115,8 +132,10 @@ echo "==> docker build --platform $platform --target prebuilt -t $build_tag"
 if [ -n "$conf" ]; then
     echo "==> baking the profile $conf (private build)"
     mkdir -p "$ctx/bake"
+    chmod 700 "$ctx/bake"
     cp "$conf" "$ctx/bake/awg0.conf"
     if [ -n "$addr_file" ]; then cp "$addr_file" "$ctx/bake/awg0.addr"; else : > "$ctx/bake/awg0.addr"; fi
+    chmod 600 "$ctx/bake/awg0.conf" "$ctx/bake/awg0.addr"
     cat > "$ctx/bake/Dockerfile" <<EOF
 FROM $build_tag
 COPY --chmod=0600 awg0.conf awg0.addr /etc/amneziawg/
@@ -127,8 +146,15 @@ EOF
 fi
 
 mkdir -p "$(dirname "$tar")"
+if [ -n "$conf" ]; then
+    # Remove any pre-existing 0644 archive so redirection creates a fresh 0600 file.
+    rm -f "$tar"
+fi
 echo "==> docker save -> $tar"
 "${docker_cmd[@]}" save "$tag" > "$tar"
+if [ -n "$conf" ]; then
+    chmod 600 "$tar"
+fi
 
 size="$(stat -c%s "$tar")"
 sha="$(sha256sum "$tar" | awk '{print $1}')"

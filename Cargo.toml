@@ -27,7 +27,7 @@ chacha20poly1305 = "=0.11.0"
 chacha20 = "=0.10.2"
 blake2 = "=0.11.0"
 getrandom = "=0.4.3"
-dlmalloc = { version = "0.2.14", features = ["global"] }
+dlmalloc = { version = "=0.2.14", features = ["global"] }
 # zlib for `vpn://` keys (Qt's qCompress), used only by `convert`.
 miniz_oxide = "=0.9.1"
 
