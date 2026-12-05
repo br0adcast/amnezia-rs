@@ -383,7 +383,11 @@ fn offload_text(sends: bool, receives: bool, note: Option<&str>) -> String {
 /// that use segmented sends (`sends`) and coalesced receives (`receives`):
 /// when receives are off because of the kernel, it says why.
 pub fn offload_line(sends: bool, receives: bool) -> String {
-    let note = gro_note(kernel_release(), UDP_OFFLOAD.load(Ordering::Relaxed));
+    let note = if receives {
+        None
+    } else {
+        gro_note(kernel_release(), UDP_OFFLOAD.load(Ordering::Relaxed))
+    };
     offload_text(sends, receives, note.as_deref())
 }
 
@@ -418,13 +422,23 @@ impl RecvBatch {
     /// Build a batch of `slots` receive slots.
     pub fn new(slots: usize) -> RecvBatch {
         let slots = slots.max(1);
+        assert!(
+            slots <= libc::c_uint::MAX as usize,
+            "RecvBatch slot count exceeds c_uint::MAX"
+        );
+        let buf_bytes = slots
+            .checked_mul(RECV_SLOT_BYTES)
+            .expect("RecvBatch buffer size overflow");
+        let ctrl_words = slots
+            .checked_mul(CTRL_WORDS)
+            .expect("RecvBatch control buffer size overflow");
         let mut batch = RecvBatch {
-            bufs: vec![0u8; slots * RECV_SLOT_BYTES],
+            bufs: vec![0u8; buf_bytes],
             // SAFETY: `sockaddr_storage` is a plain byte blob; all-zero is valid.
             addrs: vec![unsafe { std::mem::zeroed() }; slots],
             // SAFETY: an all-zero `iovec`/`mmsghdr` is overwritten in `reset`.
             iovecs: vec![unsafe { std::mem::zeroed() }; slots],
-            ctrl: vec![0u64; slots * CTRL_WORDS],
+            ctrl: vec![0u64; ctrl_words],
             // SAFETY: `mmsghdr` is a plain C struct; all-zero is overwritten in `reset`.
             msgs: vec![unsafe { std::mem::zeroed() }; slots],
         };
@@ -705,6 +719,11 @@ impl UdpBind {
 
     /// Receive one datagram from the socket for `family` and report its source.
     ///
+    /// Calls plain `recvfrom(2)` without `UDP_GRO`, `IP_PKTINFO`/`IPV6_PKTINFO`,
+    /// or `MSG_TRUNC`, and returns an `Endpoint` with `src: None`. Intended for
+    /// simple test receives; production dataplane code uses
+    /// [`recv_batch`](Self::recv_batch).
+    ///
     /// `family` selects the socket (unlike Go, where the caller holds the
     /// receive function; a deliberate API choice so the epoll loop can map an
     /// event back to a family). If that family is unavailable this returns an
@@ -785,6 +804,10 @@ impl UdpBind {
 
     /// Send `buffers` to `ep` in as few `sendmmsg(2)` messages as the kernel
     /// allows.
+    ///
+    /// Passes `&mut ep.clone()` to [`send_grouped`](Self::send_grouped), so any
+    /// sticky-source clearing on kernel refusal is not persisted back to `ep`.
+    /// Callers that need sticky-source clearing must use `send_grouped`.
     ///
     /// Where the socket takes segmentation offload, each run of equal-length
     /// datagrams goes out as one message that the kernel cuts back into those
@@ -2685,6 +2708,16 @@ mod tests {
             offload_text(true, true, None),
             "UDP offload: segmented sends on, coalesced receives on"
         );
+        assert_eq!(
+            offload_line(true, true),
+            "UDP offload: segmented sends on, coalesced receives on"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "RecvBatch")]
+    fn recv_batch_new_rejects_slot_count_overflow() {
+        let _ = RecvBatch::new(usize::MAX / RECV_SLOT_BYTES + 1);
     }
 
     #[test]

@@ -610,6 +610,12 @@ fn split_target(
     let payload = &packet[hdr_len..];
     if payload.len() <= gso_size {
         if needs_csum {
+            if csum_offset
+                .checked_add(2)
+                .is_none_or(|end| end > tcp_header_len)
+            {
+                return Err(SplitError::Malformed);
+            }
             check_csum_bounds(packet.len(), csum_start, csum_offset)
                 .ok_or(SplitError::Malformed)?;
         }
@@ -618,6 +624,7 @@ fn split_target(
         buf.clear();
         buf.extend_from_slice(packet);
         if needs_csum {
+            // `check_csum_bounds` above guarantees `finish_checksum` cannot fail.
             finish_checksum(&mut buf, csum_start, csum_offset).ok_or(SplitError::Malformed)?;
         }
         target.emit(buf);
@@ -680,6 +687,8 @@ fn split_target(
         buf[tcp_at + 13] = seg_flags;
         // Every segment carries a complete checksum: whatever the kernel left
         // in the field describes the whole run, not this piece.
+        // Guaranteed not to fail after `take_buf()` because the upfront checks
+        // above verified `csum_offset + 2 <= tcp_header_len` and `total >= hdr_len`.
         zero_and_finish_checksum(&mut buf, csum_start, csum_offset, v6)
             .ok_or(SplitError::Malformed)?;
         target.emit(buf);
@@ -1751,5 +1760,41 @@ mod tests {
             Push::PassThrough
         );
         assert!(c.is_empty());
+    }
+
+    #[test]
+    fn split_single_segment_tcp_rejects_bad_csum_offset_while_gso_none_udp_succeeds() {
+        // Single-segment TCP GSO (payload <= gso_size) with needs_csum and
+        // csum_offset + 2 > tcp_header_len must be rejected even when within packet.len().
+        let pkt = v4(100, 50, TCP_ACK, 1);
+        let mut hdr = [0u8; VNET_HDR_LEN];
+        hdr[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+        hdr[1] = VIRTIO_NET_HDR_GSO_TCPV4;
+        hdr[4..6].copy_from_slice(&1400u16.to_le_bytes());
+        hdr[6..8].copy_from_slice(&20u16.to_le_bytes());
+        hdr[8..10].copy_from_slice(&20u16.to_le_bytes());
+        let mut emitted = 0usize;
+        assert_eq!(
+            split(&hdr, &pkt, &mut Vec::new(), |_| emitted += 1),
+            Err(SplitError::Malformed)
+        );
+        assert_eq!(emitted, 0);
+
+        // VIRTIO_NET_HDR_GSO_NONE UDP packet with valid csum_offset (e.g. 6 within
+        // 8-byte UDP header) must still succeed.
+        let mut udp_pkt = vec![0u8; 20 + 8 + 16];
+        udp_pkt[0] = 0x45;
+        let udp_len = (udp_pkt.len() as u16).to_be_bytes();
+        udp_pkt[2..4].copy_from_slice(&udp_len);
+        udp_pkt[9] = 17; // UDP
+        udp_pkt[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        udp_pkt[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        let mut udp_hdr = [0u8; VNET_HDR_LEN];
+        udp_hdr[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+        udp_hdr[1] = VIRTIO_NET_HDR_GSO_NONE;
+        udp_hdr[6..8].copy_from_slice(&20u16.to_le_bytes());
+        udp_hdr[8..10].copy_from_slice(&6u16.to_le_bytes());
+        let parts = collect(&udp_hdr, &udp_pkt);
+        assert_eq!(parts.len(), 1);
     }
 }

@@ -16,6 +16,8 @@
 use std::fmt;
 use std::time::{Duration, Instant};
 
+use subtle::ConstantTimeEq;
+
 use crate::crypto::{blake2s128, blake2s256_concat, PublicKey, XChaCha20Poly1305Cipher, KEY_SIZE};
 use crate::device::noise::{
     MessageCookieReply, COOKIE_NONCE_SIZE, COOKIE_SIZE, MAC_SIZE, WG_LABEL_COOKIE, WG_LABEL_MAC1,
@@ -55,16 +57,9 @@ fn mac_offsets(len: usize) -> Option<(usize, usize)> {
 }
 
 /// Constant-time equality between a computed MAC and a wire MAC (`hmac.Equal`).
-#[inline(never)]
+#[inline]
 fn mac_eq(computed: &[u8; MAC_SIZE], wire: &[u8]) -> bool {
-    if wire.len() != MAC_SIZE {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&a, &b) in computed.iter().zip(wire.iter()) {
-        diff = core::hint::black_box(diff | (core::hint::black_box(a) ^ core::hint::black_box(b)));
-    }
-    core::hint::black_box(diff) == 0
+    bool::from(computed.as_slice().ct_eq(wire))
 }
 
 fn derive_mac1_key(public_key: &PublicKey) -> [u8; KEY_SIZE] {

@@ -111,23 +111,27 @@ impl Pool {
     }
 
     /// Lets the threads finish what is queued, then stops them and waits for
-    /// them. Idempotent.
-    pub(super) fn shutdown(&self) {
+    /// them. Returns the number of worker threads that panicked. Idempotent.
+    pub(super) fn shutdown(&self) -> usize {
         self.shared.lock().stop = true;
         self.shared.ready.notify_all();
         let handles =
             std::mem::take(&mut *self.threads.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut panicked = 0usize;
         for handle in handles {
             // A task that panicked took only its own thread down (and a release
-            // build aborts first); there is nothing left to clean up.
-            let _ = handle.join();
+            // build aborts first); report the count so callers can log it.
+            if handle.join().is_err() {
+                panicked += 1;
+            }
         }
+        panicked
     }
 }
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        self.shutdown();
+        let _ = self.shutdown();
     }
 }
 
@@ -173,9 +177,22 @@ mod tests {
                 count.fetch_add(1, Ordering::Relaxed);
             }));
         }
-        pool.shutdown();
+        assert_eq!(pool.shutdown(), 0);
         assert_eq!(count.load(Ordering::Relaxed), 1000);
-        pool.shutdown();
+        assert_eq!(pool.shutdown(), 0);
+    }
+
+    #[test]
+    fn shutdown_reports_panicked_worker_threads() {
+        let pool = Pool::new(2).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        pool.submit(Box::new(move || {
+            let _ = tx.send(());
+            panic!("simulated crypto worker panic");
+        }));
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(pool.shutdown(), 1);
+        assert_eq!(pool.shutdown(), 0);
     }
 
     #[test]

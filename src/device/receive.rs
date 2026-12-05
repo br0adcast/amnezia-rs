@@ -1099,6 +1099,10 @@ const PLAINS_KEPT: usize = RX_BATCHES * RECV_BATCH * 64;
 /// packet of a 9000-byte MTU, while an authenticated peer sending 64 KiB
 /// messages cannot leave thousands of buffers that large behind.
 const PLAIN_KEPT_CAPACITY: usize = 16 * 1024;
+/// Total capacity cap across recycled plaintext buffers per side (`LineState`
+/// and `RxReader`): 4 MiB per side (at most 8 MiB total) holds > 2,000 normal
+/// 1420-MTU buffers while bounding worst-case 16 KiB buffer retention.
+const PLAINS_KEPT_BYTES: usize = 4 * 1024 * 1024;
 /// Longest sleep of a receive thread that waits for the other one or for the
 /// pool, as a safeguard: every such wait has its wake-up, and one that went
 /// missing would cost no more than this.
@@ -1349,6 +1353,8 @@ struct LineState {
     free: Vec<RecvBatch>,
     /// Emptied plaintext buffers.
     plains: Vec<Vec<u8>>,
+    /// Sum of `capacity()` across `plains`.
+    plains_bytes: usize,
 }
 
 impl RxLine {
@@ -1358,6 +1364,7 @@ impl RxLine {
                 in_flight: VecDeque::new(),
                 free: Vec::new(),
                 plains: Vec::new(),
+                plains_bytes: 0,
             }),
             closed: AtomicBool::new(false),
             writer_idle: AtomicBool::new(false),
@@ -1406,6 +1413,8 @@ pub(super) struct RxReader {
     spare: Option<RecvBatch>,
     /// Plaintext buffers for the next jobs.
     plains: Vec<Vec<u8>>,
+    /// Sum of `capacity()` across `plains`.
+    plains_bytes: usize,
     /// Transport messages per job: [`RX_JOB_ITEMS`] but in the tests.
     job_items: usize,
     /// Batches of at most this many transport messages are opened here:
@@ -1427,6 +1436,7 @@ impl RxReader {
             made: 0,
             spare: None,
             plains: Vec::new(),
+            plains_bytes: 0,
             job_items: RX_JOB_ITEMS,
             inline_up_to: RX_JOB_ITEMS,
             #[cfg(test)]
@@ -1436,11 +1446,21 @@ impl RxReader {
         }
     }
 
+    fn absorb_plains(plains: &mut Vec<Vec<u8>>, plains_bytes: &mut usize, state: &mut LineState) {
+        state.plains_bytes = 0;
+        for plain in state.plains.drain(..) {
+            let cap = plain.capacity();
+            if plains.len() < PLAINS_KEPT && plains_bytes.saturating_add(cap) <= PLAINS_KEPT_BYTES {
+                *plains_bytes += cap;
+                plains.push(plain);
+            }
+        }
+    }
+
     fn try_take_batch(&mut self) -> Option<RecvBatch> {
         let can_make = {
             let mut state = self.line.lock();
-            self.plains.append(&mut state.plains);
-            self.plains.truncate(PLAINS_KEPT);
+            Self::absorb_plains(&mut self.plains, &mut self.plains_bytes, &mut state);
             if state.in_flight.len() >= RX_BATCHES {
                 return None;
             }
@@ -1520,8 +1540,7 @@ impl RxReader {
         }
         if self.plains.len() < items.len() {
             let mut state = self.line.lock();
-            self.plains.append(&mut state.plains);
-            self.plains.truncate(PLAINS_KEPT);
+            Self::absorb_plains(&mut self.plains, &mut self.plains_bytes, &mut state);
         }
         let open_batch = if items.len() <= self.inline_up_to {
             // A small batch is opened directly on this thread, returning `batch`
@@ -1632,13 +1651,16 @@ impl RxReader {
     /// A buffer for the next message's plaintext: one the writer handed back,
     /// or a new one.
     fn take_plain(&mut self) -> Vec<u8> {
-        self.plains.pop().unwrap_or_else(|| {
+        if let Some(buf) = self.plains.pop() {
+            self.plains_bytes = self.plains_bytes.saturating_sub(buf.capacity());
+            buf
+        } else {
             #[cfg(test)]
             {
                 self.buffers_made += 1;
             }
             Vec::new()
-        })
+        }
     }
 }
 
@@ -1807,13 +1829,17 @@ impl RxWriter {
         if plains.is_empty() {
             return;
         }
-        let room = PLAINS_KEPT.saturating_sub(state.plains.len());
-        state.plains.extend(
-            plains
-                .drain(..)
-                .filter(|plain| plain.capacity() <= PLAIN_KEPT_CAPACITY)
-                .take(room),
-        );
+        for mut plain in plains.drain(..) {
+            let cap = plain.capacity();
+            if state.plains.len() < PLAINS_KEPT
+                && cap <= PLAIN_KEPT_CAPACITY
+                && state.plains_bytes.saturating_add(cap) <= PLAINS_KEPT_BYTES
+            {
+                plain.clear();
+                state.plains_bytes += cap;
+                state.plains.push(plain);
+            }
+        }
     }
 
     /// Hands the finished batch and the buffers of its messages back to the
@@ -2193,6 +2219,9 @@ impl Device {
         let Some(entry) = self.index_table.lookup(msg.receiver).copied() else {
             return;
         };
+        if entry.kind != IndexKind::Handshake {
+            return;
+        }
         let peer_key = entry.peer;
         if !self
             .peers
@@ -3811,6 +3840,144 @@ mod tests {
             line.lock().free.len(),
             1,
             "OpenJob unwind must release RecvBatch back into RxLine::free"
+        );
+    }
+
+    #[test]
+    fn rx_pool_enforces_plains_kept_bytes_and_tracks_bytes() {
+        let pool = Arc::new(Pool::new(1).unwrap());
+        let line = RxLine::new();
+        let mut reader = RxReader::new(pool, Arc::clone(&line));
+
+        // 16 KiB buffers: PLAINS_KEPT_BYTES (4 MiB) holds exactly 256 of them,
+        // well below PLAINS_KEPT.
+        let max_16k = PLAINS_KEPT_BYTES / PLAIN_KEPT_CAPACITY;
+        let mut returned: Vec<Vec<u8>> = (0..max_16k + 20)
+            .map(|_| Vec::with_capacity(PLAIN_KEPT_CAPACITY))
+            .collect();
+        // Also include one buffer above PLAIN_KEPT_CAPACITY which must be dropped.
+        returned.push(Vec::with_capacity(PLAIN_KEPT_CAPACITY + 1));
+
+        {
+            let mut state = line.lock();
+            RxWriter::push_free_plains(&mut returned, &mut state);
+            assert!(returned.is_empty());
+            assert_eq!(state.plains.len(), max_16k);
+            assert_eq!(state.plains_bytes, max_16k * PLAIN_KEPT_CAPACITY);
+            assert!(state.plains_bytes <= PLAINS_KEPT_BYTES);
+
+            RxReader::absorb_plains(&mut reader.plains, &mut reader.plains_bytes, &mut state);
+            assert!(state.plains.is_empty());
+            assert_eq!(state.plains_bytes, 0);
+        }
+        assert_eq!(reader.plains.len(), max_16k);
+        assert_eq!(reader.plains_bytes, max_16k * PLAIN_KEPT_CAPACITY);
+
+        // Popping keeps `plains_bytes` accurate down to 0, and `absorb_plains`
+        // also enforces PLAINS_KEPT_BYTES across multiple pushes.
+        let popped = reader.take_plain();
+        assert_eq!(popped.capacity(), PLAIN_KEPT_CAPACITY);
+        assert_eq!(reader.plains_bytes, (max_16k - 1) * PLAIN_KEPT_CAPACITY);
+
+        let mut more: Vec<Vec<u8>> = (0..5)
+            .map(|_| Vec::with_capacity(PLAIN_KEPT_CAPACITY))
+            .collect();
+        {
+            let mut state = line.lock();
+            RxWriter::push_free_plains(&mut more, &mut state);
+            assert_eq!(state.plains.len(), 5);
+            RxReader::absorb_plains(&mut reader.plains, &mut reader.plains_bytes, &mut state);
+            assert_eq!(state.plains_bytes, 0);
+        }
+        assert_eq!(reader.plains.len(), max_16k);
+        assert_eq!(reader.plains_bytes, max_16k * PLAIN_KEPT_CAPACITY);
+
+        while !reader.plains.is_empty() {
+            let _ = reader.take_plain();
+        }
+        assert_eq!(reader.plains_bytes, 0);
+    }
+
+    #[test]
+    fn handle_cookie_reply_ignores_keypair_index() {
+        use crate::crypto::PrivateKey;
+        use crate::device::cookie::CookieChecker;
+        use crate::device::noise::MessageCookieReply;
+
+        let dev_priv = PrivateKey::from_bytes([0x11u8; 32]);
+        let peer_priv = PrivateKey::from_bytes([0x22u8; 32]);
+        let peer_pub = peer_priv.public_key();
+
+        let mut device = Device::new(None, None, Logger::new());
+        device.set_private_key(dev_priv);
+        device.new_peer(peer_pub).unwrap();
+        let params = device.params().clone();
+        device.peers.get(&peer_pub).unwrap().start(&params);
+
+        let now = Instant::now();
+        // Record a `last_mac1` on the peer's CookieGenerator by calling `add_macs`
+        // on a dummy initiation-sized packet.
+        let mut dummy_init = vec![0u8; MESSAGE_INITIATION_SIZE];
+        device
+            .peers
+            .get(&peer_pub)
+            .unwrap()
+            .cookie_generator()
+            .add_macs(&mut dummy_init, now)
+            .unwrap();
+
+        let mut checker = CookieChecker::new(&peer_pub);
+        let kp_index = device.new_keypair_index(peer_pub).unwrap();
+        let reply: MessageCookieReply = checker
+            .create_reply(
+                &dummy_init,
+                kp_index,
+                &[127, 0, 0, 1, 0x14, 0x50],
+                MESSAGE_COOKIE_REPLY_TYPE,
+                now,
+            )
+            .unwrap();
+
+        // Cookie reply targeting a Keypair index must be ignored.
+        device.handle_cookie_reply(
+            &reply.to_bytes(),
+            Endpoint::parse("127.0.0.1:51820").unwrap(),
+            now,
+        );
+        assert!(
+            !device
+                .peers
+                .get(&peer_pub)
+                .unwrap()
+                .cookie_generator()
+                .has_cookie(),
+            "cookie reply targeting IndexKind::Keypair must be ignored"
+        );
+
+        // Cookie reply targeting a Handshake index for the same peer succeeds.
+        let hs_index = device.new_handshake_index(peer_pub).unwrap();
+        let reply_hs = checker
+            .create_reply(
+                &dummy_init,
+                hs_index,
+                &[127, 0, 0, 1, 0x14, 0x50],
+                MESSAGE_COOKIE_REPLY_TYPE,
+                now,
+            )
+            .unwrap();
+        device.handle_cookie_reply(
+            &reply_hs.to_bytes(),
+            Endpoint::parse("127.0.0.1:51820").unwrap(),
+            now,
+        );
+        assert!(
+            device
+                .peers
+                .get(&peer_pub)
+                .unwrap()
+                .cookie_generator()
+                .has_cookie(),
+            "cookie reply targeting IndexKind::Handshake must be consumed"
         );
     }
 }

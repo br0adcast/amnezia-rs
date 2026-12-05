@@ -495,7 +495,7 @@ fn encrypt_and_send<S: Sink>(
         return false;
     }
     let mut datagrams = Vec::with_capacity(plan.granted);
-    let data_sent = seal_packets(
+    let (data_sent, oversized_drops) = seal_packets(
         snapshot.params(),
         &plan,
         &container,
@@ -503,6 +503,14 @@ fn encrypt_and_send<S: Sink>(
         &mut Vec::new(),
         &mut datagrams,
     );
+    if oversized_drops > 0 {
+        io.logger.verbosef(format_args!(
+            "{} - Dropped {} oversized data packet(s) exceeding max UDP payload ({})",
+            PeerName(peer_key),
+            oversized_drops,
+            plan.max_wire
+        ));
+    }
     finish_send(
         sink,
         io,
@@ -781,7 +789,8 @@ pub(crate) fn handshake_sized_padding_bounded(
 ///
 /// The datagrams are appended to `datagrams`, each built in a buffer taken from
 /// `spare` while it has any, so a caller that recycles its buffers seals
-/// without allocating. Returns whether any datagram carries data.
+/// without allocating. Returns `(data_sent, oversized_drops)` where
+/// `oversized_drops` is how many packets exceeded `plan.max_wire`.
 fn seal_packets(
     params: &AwgParams,
     plan: &SealPlan,
@@ -789,10 +798,11 @@ fn seal_packets(
     mtu: usize,
     spare: &mut Vec<Vec<u8>>,
     datagrams: &mut Vec<Vec<u8>>,
-) -> bool {
+) -> (bool, usize) {
     let mut data_sent = false;
+    let mut oversized_drops = 0usize;
     let Some(keypair) = plan.keypair.as_ref() else {
-        return data_sent;
+        return (data_sent, oversized_drops);
     };
     let s4 = params.s4 as usize;
     let remote_index = keypair.remote_index();
@@ -806,6 +816,7 @@ fn seal_packets(
         // matching Go `7a9b2d26`).
         let packet_size = packet.len() + MESSAGE_TRANSPORT_SIZE + s4;
         if packet_size > plan.max_wire {
+            oversized_drops += 1;
             continue;
         }
         let max_pad = plan.max_wire - packet_size;
@@ -875,7 +886,7 @@ fn seal_packets(
         datagrams.push(wire);
     }
 
-    data_sent
+    (data_sent, oversized_drops)
 }
 
 /// How a staged container leaves: sealed and sent on the spot, or sealed on the
@@ -958,6 +969,10 @@ const TX_FREE_BUFFERS: usize = 2 * TX_IN_FLIGHT * CONTAINER_PACKETS;
 /// max-size datagram plus small overhead so an anomalous jumbo allocation is
 /// dropped instead of pinning memory indefinitely.
 const MAX_RECYCLED_BUFFER_CAPACITY: usize = MAX_MESSAGE_SIZE + 4096;
+/// Total capacity cap across recycled TX buffers in [`Pipeline::free`]: 8 MiB
+/// fits all 2048 1420-MTU buffers without regression while bounding worst-case
+/// jumbo retention.
+const TX_FREE_BYTES: usize = 8 * 1024 * 1024;
 
 /// A container's buffers on their way through the pool: the plaintexts and the
 /// spare buffers going in, the sealed datagrams coming out.
@@ -967,6 +982,7 @@ struct SealWork {
     spare: Vec<Vec<u8>>,
     datagrams: Vec<Vec<u8>>,
     data_sent: bool,
+    oversized_drops: usize,
 }
 
 /// One container handed to the crypto pool.
@@ -1022,8 +1038,9 @@ impl SealJob {
             spare,
             datagrams,
             data_sent,
+            oversized_drops,
         } = &mut *work;
-        *data_sent = seal_packets(
+        (*data_sent, *oversized_drops) = seal_packets(
             &self.params,
             &self.plan,
             packets,
@@ -1069,6 +1086,8 @@ pub(super) struct Pipeline {
     in_flight: VecDeque<InFlight>,
     /// Emptied packet buffers.
     free: Vec<Vec<u8>>,
+    /// Sum of `capacity()` across `free`.
+    free_bytes: usize,
     /// Emptied [`SealWork`]s, so a container's vectors are reused too.
     free_work: Vec<SealWork>,
     /// The datagrams of the containers leaving together, gathered for one send.
@@ -1102,6 +1121,7 @@ impl Pipeline {
             pool,
             in_flight: VecDeque::new(),
             free: Vec::new(),
+            free_bytes: 0,
             free_work: Vec::new(),
             outbox: Vec::new(),
             leaving: Vec::new(),
@@ -1188,7 +1208,7 @@ impl Pipeline {
             return;
         };
         Self::wait_for_job(&self.pool, &first.job);
-        self.gather(&first);
+        self.gather(&first, io);
         // The rest of the batch leaves in the same send, sealed first. Of a
         // batch still open, which only the bound on what is in flight sends,
         // only what is sealed already goes along: waiting would stop the reads.
@@ -1202,7 +1222,7 @@ impl Pipeline {
             }
             Self::wait_for_job(&self.pool, &next.job);
             if let Some(next) = self.in_flight.pop_front() {
-                self.gather(&next);
+                self.gather(&next, io);
             }
         }
         // Then the whole batches that need no waiting; each starts a group.
@@ -1213,7 +1233,7 @@ impl Pipeline {
             let batch = self.in_flight.front().map(|next| next.batch);
             while self.in_flight.front().map(|next| next.batch) == batch {
                 if let Some(next) = self.in_flight.pop_front() {
-                    self.gather(&next);
+                    self.gather(&next, io);
                 }
             }
         }
@@ -1265,7 +1285,7 @@ impl Pipeline {
     /// Moves a sealed container's datagrams into the outbox, notes where its
     /// group starts if it starts one and when it was handed over, and keeps
     /// the rest of its buffers.
-    fn gather(&mut self, container: &InFlight) {
+    fn gather(&mut self, container: &InFlight, io: TxIo<'_>) {
         if container.group_start && !self.outbox.is_empty() {
             self.group_starts.push(self.outbox.len());
         }
@@ -1276,6 +1296,15 @@ impl Pipeline {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         );
+        if work.oversized_drops > 0 {
+            io.logger.verbosef(format_args!(
+                "{} - Dropped {} oversized data packet(s) exceeding max UDP payload ({})",
+                PeerName(&container.peer_key),
+                work.oversized_drops,
+                container.job.plan.max_wire
+            ));
+            work.oversized_drops = 0;
+        }
         self.leaving.push((container.now, work.data_sent));
         self.outbox.append(&mut work.datagrams);
         self.reuse(work);
@@ -1283,6 +1312,7 @@ impl Pipeline {
 
     /// Keeps a sent container's buffers, and its vectors, for the next ones.
     fn reuse(&mut self, mut work: SealWork) {
+        work.oversized_drops = 0;
         let buffers = work
             .packets
             .drain(..)
@@ -1294,6 +1324,12 @@ impl Pipeline {
         if self.free_work.len() < TX_IN_FLIGHT {
             self.free_work.push(work);
         }
+    }
+
+    fn pop_free(&mut self) -> Option<Vec<u8>> {
+        let buf = self.free.pop()?;
+        self.free_bytes = self.free_bytes.saturating_sub(buf.capacity());
+        Some(buf)
     }
 }
 
@@ -1324,7 +1360,7 @@ impl Transmit for Pipeline {
         let mut work = self.free_work.pop().unwrap_or_default();
         work.packets = container;
         while work.spare.len() < plan.granted {
-            match self.free.pop() {
+            match self.pop_free() {
                 Some(buffer) => work.spare.push(buffer),
                 None => break,
             }
@@ -1376,12 +1412,17 @@ impl Transmit for Pipeline {
     }
 
     fn take_buffer(&mut self) -> Vec<u8> {
-        self.free.pop().unwrap_or_default()
+        self.pop_free().unwrap_or_default()
     }
 
     fn recycle(&mut self, mut buffer: Vec<u8>) {
-        if self.free.len() < TX_FREE_BUFFERS && buffer.capacity() <= MAX_RECYCLED_BUFFER_CAPACITY {
+        let cap = buffer.capacity();
+        if self.free.len() < TX_FREE_BUFFERS
+            && cap <= MAX_RECYCLED_BUFFER_CAPACITY
+            && self.free_bytes.saturating_add(cap) <= TX_FREE_BYTES
+        {
             buffer.clear();
+            self.free_bytes += cap;
             self.free.push(buffer);
         }
     }
@@ -1549,8 +1590,16 @@ impl Device {
             match peer.handshake_mut().create_response(msg_type, index) {
                 Ok(msg) => {
                     let mut packet = msg.to_bytes().to_vec();
-                    let _ = peer.cookie_generator().add_macs(&mut packet, now);
-                    Some(packet)
+                    match peer.cookie_generator().add_macs(&mut packet, now) {
+                        Ok(()) => Some(packet),
+                        Err(err) => {
+                            self.logger.errorf(format_args!(
+                                "{} - Failed to add MACs to handshake response: {err}",
+                                PeerName(peer_key)
+                            ));
+                            None
+                        }
+                    }
                 }
                 Err(err) => {
                     self.logger.errorf(format_args!(
@@ -1716,7 +1765,7 @@ impl Device {
     ) -> (Vec<Vec<u8>>, bool) {
         let plan = plan_seal(params, peer, container);
         let mut datagrams = Vec::with_capacity(plan.granted);
-        let data_sent = seal_packets(
+        let (data_sent, _) = seal_packets(
             params,
             &plan,
             container,
@@ -2006,14 +2055,7 @@ mod tests {
         // Old bytes everywhere, and one buffer too small to hold a datagram.
         let mut spare = vec![vec![0xEEu8; 2000], vec![0xEEu8; 8]];
         let mut datagrams = Vec::new();
-        assert!(seal_packets(
-            &params,
-            &plan,
-            &container,
-            0,
-            &mut spare,
-            &mut datagrams
-        ));
+        assert!(seal_packets(&params, &plan, &container, 0, &mut spare, &mut datagrams).0);
         assert!(spare.is_empty(), "both spare buffers were used");
         assert_eq!(datagrams.len(), container.len());
         for (counter, (wire, packet)) in datagrams.iter().zip(&container).enumerate() {
@@ -2653,14 +2695,7 @@ mod tests {
         let plan = plan_seal(&params, peer, &container);
         let mut spare = Vec::new();
         let mut datagrams = Vec::new();
-        assert!(seal_packets(
-            &params,
-            &plan,
-            &container,
-            1420,
-            &mut spare,
-            &mut datagrams,
-        ));
+        assert!(seal_packets(&params, &plan, &container, 1420, &mut spare, &mut datagrams,).0);
         assert_eq!(datagrams.len(), 1);
         let wire = &datagrams[0];
         let hash = type_hash(&params, wire);
@@ -2751,14 +2786,7 @@ mod tests {
         let plan = plan_seal(&params, peer, &container);
         let mut spare = Vec::new();
         let mut datagrams = Vec::new();
-        assert!(seal_packets(
-            &params,
-            &plan,
-            &container,
-            1420,
-            &mut spare,
-            &mut datagrams,
-        ));
+        assert!(seal_packets(&params, &plan, &container, 1420, &mut spare, &mut datagrams,).0);
         assert_eq!(datagrams.len(), 1);
         let wire = &datagrams[0];
         let hash = type_hash(&params, wire);
@@ -2837,8 +2865,11 @@ mod tests {
             let plan = plan_seal(&params, peer, &container);
             let mut spare = Vec::new();
             let mut datagrams = Vec::new();
-            seal_packets(&params, &plan, &container, 1420, &mut spare, &mut datagrams);
+            let (data_sent, oversized_drops) =
+                seal_packets(&params, &plan, &container, 1420, &mut spare, &mut datagrams);
             if expect_sent {
+                assert!(data_sent);
+                assert_eq!(oversized_drops, 0);
                 assert_eq!(datagrams.len(), 1, "{endpoint_str} len {payload_len}");
                 assert!(
                     datagrams[0].len() <= max_len,
@@ -2847,6 +2878,8 @@ mod tests {
                     max_len
                 );
             } else {
+                assert!(!data_sent);
+                assert_eq!(oversized_drops, 1);
                 assert!(
                     datagrams.is_empty(),
                     "oversized datagram for {endpoint_str} len {payload_len} should be dropped, got len {}",
@@ -2891,7 +2924,10 @@ mod tests {
         let plan = plan_seal(&params, peer, &container);
         let mut spare = Vec::new();
         let mut datagrams = Vec::new();
-        seal_packets(&params, &plan, &container, 971, &mut spare, &mut datagrams);
+        let (data_sent, oversized_drops) =
+            seal_packets(&params, &plan, &container, 971, &mut spare, &mut datagrams);
+        assert!(data_sent);
+        assert_eq!(oversized_drops, 0);
         assert_eq!(datagrams.len(), 1);
         let wire_len = datagrams[0].len();
         assert!(wire_len <= 65507, "exceeded IPv4 UDP max: {wire_len}");
@@ -2942,6 +2978,37 @@ mod tests {
             pipeline.free.is_empty(),
             "oversized buffer must be dropped instead of retained in free list"
         );
+        assert_eq!(pipeline.free_bytes, 0);
+    }
+
+    #[test]
+    fn pipeline_recycle_enforces_tx_free_bytes_and_tracks_bytes() {
+        let pool = Arc::new(Pool::new(1).unwrap());
+        let mut pipeline = Pipeline::new(pool);
+
+        // Large valid buffers (at MAX_RECYCLED_BUFFER_CAPACITY) hit TX_FREE_BYTES
+        // well before TX_FREE_BUFFERS.
+        let cap = MAX_RECYCLED_BUFFER_CAPACITY;
+        let max_count = TX_FREE_BYTES / cap;
+        for _ in 0..max_count + 10 {
+            pipeline.recycle(Vec::with_capacity(cap));
+        }
+        assert_eq!(pipeline.free.len(), max_count);
+        assert_eq!(pipeline.free_bytes, max_count * cap);
+        assert!(pipeline.free_bytes <= TX_FREE_BYTES);
+
+        let popped = pipeline.pop_free().unwrap();
+        assert_eq!(popped.capacity(), cap);
+        assert_eq!(pipeline.free.len(), max_count - 1);
+        assert_eq!(pipeline.free_bytes, (max_count - 1) * cap);
+
+        // Re-recycling fits back up to TX_FREE_BYTES, then draining resets to 0.
+        pipeline.recycle(popped);
+        assert_eq!(pipeline.free.len(), max_count);
+        assert_eq!(pipeline.free_bytes, max_count * cap);
+
+        while pipeline.pop_free().is_some() {}
+        assert_eq!(pipeline.free_bytes, 0);
     }
 
     #[test]
@@ -3139,5 +3206,85 @@ mod tests {
         let plan = plan_seal_with_mtu(&big_s4, peer, &[vec![0x45; 1000]], Some(1280));
         assert_eq!(plan.windows, vec![DEFAULT_UDP_WINDOW]);
         assert_eq!(peer.udp_window(), DEFAULT_UDP_WINDOW);
+    }
+
+    #[test]
+    fn oversized_drops_are_logged_verbosely_and_reset_on_reuse() {
+        let mut params = AwgParams::default();
+        params.s4 = 64500;
+        params.validate().unwrap();
+
+        let (bind, _) = UdpBind::open(0).unwrap();
+        let (_rx, rx_port) = UdpBind::open(0).unwrap();
+        let mut device = Device::new(None, Some(bind), Logger::verbose());
+        *device.params_mut() = params;
+        let peer_key = PublicKey::from_bytes([0x89u8; 32]);
+        device.new_peer(peer_key).unwrap();
+        {
+            let peer = device.peers.get_mut(&peer_key).unwrap();
+            peer.set_endpoint(Endpoint::parse(&format!("127.0.0.1:{rx_port}")).unwrap());
+            peer.keypairs_mut().rotate(
+                Keypair::from_derived(
+                    &DerivedKeypair {
+                        send_key: [0x11u8; 32],
+                        recv_key: [0x22u8; 32],
+                        is_initiator: true,
+                    },
+                    Instant::now(),
+                    1,
+                    2,
+                ),
+                true,
+            );
+        }
+        let snapshot = device.snapshot();
+        let peer = Arc::clone(device.peers.get(&peer_key).unwrap());
+        let bind_ref = device.bind.clone();
+        let io = TxIo {
+            tun: None,
+            bind: bind_ref.as_deref(),
+            logger: device.logger,
+        };
+
+        // 1. Inline (`encrypt_and_send`) logs verbose message for dropped oversized packet.
+        let lines = crate::device::device::log_capture::capture(|| {
+            encrypt_and_send(
+                &mut device,
+                &snapshot,
+                io,
+                &peer_key,
+                &peer,
+                vec![vec![0x45u8; 976]],
+            );
+        });
+        assert!(
+            lines
+                .iter()
+                .any(|(_, m)| m.contains("Dropped 1 oversized data packet(s)")),
+            "expected oversized drop log from encrypt_and_send, got {lines:?}"
+        );
+
+        // 2. Pipeline (`transmit` + `send_all`) logs verbose message and resets `oversized_drops` on reuse.
+        let pool = Arc::new(Pool::new(1).unwrap());
+        let mut pipeline = Pipeline::new(pool);
+        let lines = crate::device::device::log_capture::capture(|| {
+            assert!(pipeline.transmit(
+                &mut device,
+                &snapshot,
+                io,
+                &peer_key,
+                &peer,
+                vec![vec![0x45u8; 976]],
+            ));
+            pipeline.send_all(&mut device, io);
+        });
+        assert!(
+            lines
+                .iter()
+                .any(|(_, m)| m.contains("Dropped 1 oversized data packet(s)")),
+            "expected oversized drop log from Pipeline, got {lines:?}"
+        );
+        assert_eq!(pipeline.free_work.len(), 1);
+        assert_eq!(pipeline.free_work[0].oversized_drops, 0);
     }
 }

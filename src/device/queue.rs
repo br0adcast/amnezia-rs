@@ -190,6 +190,13 @@ impl EventQueue {
     pub fn is_empty(&self) -> bool {
         self.pending.is_empty()
     }
+
+    /// Drops all locally buffered events and drains any events already queued
+    /// on the underlying receiver channel.
+    pub fn clear(&mut self) {
+        self.pending.clear();
+        while self.rx.try_recv().is_ok() {}
+    }
 }
 
 #[cfg(test)]

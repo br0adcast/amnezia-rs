@@ -42,6 +42,10 @@ pub struct Snapshot {
     /// Precomputed `BLAKE2s("mac1----" || local_public_key)` for RX-thread
     /// pre-MAC1 filtering and handshake-collision disambiguation. `None` only
     /// on [`Snapshot::empty`].
+    ///
+    /// Intentionally not volatile-zeroed on drop because it is derived solely
+    /// from the device's public key, which is public wire metadata rather than
+    /// secret key material.
     pub(super) mac1_key: Option<[u8; KEY_SIZE]>,
     pub(super) generations: Generations,
 }

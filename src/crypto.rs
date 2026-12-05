@@ -10,6 +10,7 @@ use chacha20::ChaCha20;
 use chacha20poly1305::aead::inout::InOutBuf;
 use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::{Tag, XChaCha20Poly1305};
+use subtle::ConstantTimeEq;
 use x25519_dalek::{x25519, X25519_BASEPOINT_BYTES};
 
 // `self::`: in test builds the `poly1305` crate is a dependency too.
@@ -44,33 +45,18 @@ fn clamp_scalar(key: &mut [u8; KEY_SIZE]) {
     key[31] = (key[31] & 127) | 64;
 }
 
-/// Branchless, black-boxed comparison of two equal-size secrets (keys, tags).
-#[inline(never)]
+/// Constant-time comparison of two equal-size secrets (keys, tags).
+#[inline]
 fn constant_time_eq<const N: usize>(a: &[u8; N], b: &[u8; N]) -> bool {
-    let mut diff = 0u8;
-    let mut i = 0;
-    while i < N {
-        diff = core::hint::black_box(
-            diff | (core::hint::black_box(a[i]) ^ core::hint::black_box(b[i])),
-        );
-        i += 1;
-    }
-    core::hint::black_box(diff) == 0
+    bool::from(a.ct_eq(b))
 }
 
-/// Branchless, black-boxed check that all 32 bytes are zero.
+/// Constant-time check that all 32 bytes are zero.
 ///
-/// Mirrors Go's `isZero` (`noise-helpers.go:65-71`). Per-byte `black_box`
-/// prevents the compiler from rewriting the accumulation as an early-exit branch.
-#[inline(never)]
+/// Mirrors Go's `isZero` (`noise-helpers.go:65-71`).
+#[inline]
 pub(crate) fn is_zero_bytes(bytes: &[u8; KEY_SIZE]) -> bool {
-    let mut acc = 0u8;
-    let mut i = 0;
-    while i < KEY_SIZE {
-        acc = core::hint::black_box(acc | core::hint::black_box(bytes[i]));
-        i += 1;
-    }
-    core::hint::black_box(acc) == 0
+    bool::from(bytes.ct_eq(&[0u8; KEY_SIZE]))
 }
 
 fn hex_decode_exact(src: &str) -> Result<[u8; KEY_SIZE], KeyError> {
