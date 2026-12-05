@@ -39,6 +39,7 @@ FROM ${RUST_IMAGE} AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+COPY benches ./benches
 RUN set -eu; \
     host_target="$(rustc -vV | sed -n 's/^host: //p')"; \
     cargo build --release --locked --target "$host_target" --bin amnezia-rs; \
