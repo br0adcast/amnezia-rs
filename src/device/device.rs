@@ -173,6 +173,12 @@ impl AwgParams {
         Ok(())
     }
 
+    /// Reports whether `value` falls inside any handshake or cookie message
+    /// type range (`H1`, `H2`, or `H3`).
+    pub fn is_handshake_type(&self, value: u32) -> bool {
+        self.h1.contains(value) || self.h2.contains(value) || self.h3.contains(value)
+    }
+
     /// `maxHandshakeAttemps` (`timers.go:310`): configured value or the
     /// protocol default when disabled.
     pub fn max_handshake_attempts(&self) -> u32 {
@@ -1306,12 +1312,17 @@ impl Device {
         self.allowed_ips.lookup(ip)
     }
 
-    /// Allocates an index table entry for a peer's handshake (`IndexTable`).
+    /// Allocates an index table entry for a peer's handshake (`IndexTable`),
+    /// avoiding values inside `H1`–`H3` (bounded redraws).
     pub fn new_handshake_index(&mut self, public_key: PublicKey) -> Result<u32, IndexTableError> {
-        self.index_table.new_index_for_handshake(IndexEntry {
-            peer: public_key,
-            kind: IndexKind::Handshake,
-        })
+        let params = &self.params;
+        self.index_table.new_index_for_handshake_avoiding(
+            IndexEntry {
+                peer: public_key,
+                kind: IndexKind::Handshake,
+            },
+            |value| params.is_handshake_type(value),
+        )
     }
 
     /// Looks up an index table entry.
@@ -1330,10 +1341,14 @@ impl Device {
     /// [`Device::promote_index_to_keypair`]; this is for keypairs that need an
     /// independent index.
     pub fn new_keypair_index(&mut self, public_key: PublicKey) -> Result<u32, IndexTableError> {
-        self.index_table.new_index_for_handshake(IndexEntry {
-            peer: public_key,
-            kind: IndexKind::Keypair,
-        })
+        let params = &self.params;
+        self.index_table.new_index_for_handshake_avoiding(
+            IndexEntry {
+                peer: public_key,
+                kind: IndexKind::Keypair,
+            },
+            |value| params.is_handshake_type(value),
+        )
     }
 
     /// Replaces the entry at `index` (`IndexTable::swap_index_for_keypair`),

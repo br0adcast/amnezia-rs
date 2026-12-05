@@ -22,7 +22,7 @@ RUN { echo; echo "Alpine packages in this image (package-version, architecture, 
 
 FROM runtime-base AS prebuilt
 ARG PREBUILT_BIN=amnezia-rs
-ARG VERSION=0.1.0
+ARG VERSION=0.1.1
 ARG REVISION=unknown
 ARG IMAGE_SOURCE=https://github.com/br0adcast/amnezia-rs
 COPY --chmod=0755 ${PREBUILT_BIN} /usr/local/bin/amnezia-rs
@@ -45,7 +45,7 @@ RUN set -eu; \
     cp "target/$host_target/release/amnezia-rs" /amnezia-rs
 
 FROM runtime-base AS release
-ARG VERSION=0.1.0
+ARG VERSION=0.1.1
 ARG REVISION=unknown
 ARG IMAGE_SOURCE=https://github.com/br0adcast/amnezia-rs
 COPY --from=builder --chmod=0755 /amnezia-rs /usr/local/bin/amnezia-rs

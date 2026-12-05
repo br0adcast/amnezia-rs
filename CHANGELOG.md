@@ -4,6 +4,11 @@ All notable changes to `amnezia-rs` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-04
+
+### Fixed
+- **Transport/handshake exact-size collision without `RandomTrailers` (#1):** Avoid allocating handshake/keypair local indices inside `H1`–`H3` (bounded to 64 redraws), and pad outbound transport datagrams by 16 bytes of standard WireGuard zero content padding whenever `random_trailers` is disabled and the wire length would otherwise match `S1 + 148`, `S2 + 92`, or `S3 + 64`. Prevents silent drops (including 100% loss of 52-byte TCP ACKs when `S2 = S4 + 4` and the receiver index falls in `H2`) while preserving full wire compatibility with unpatched `amneziawg-go` peers and kernel modules.
+
 ## [0.1.0] - 2026-12-04
 
 ### Added

@@ -39,7 +39,10 @@ use crate::tun::{Tun, VNET_HDR_LEN};
 use crate::util::fill_crypto_random;
 
 use super::device::{Device, DeviceState, IndexEntry, IndexKind, Logger};
-use super::noise::{MESSAGE_TRANSPORT_HEADER_SIZE, MESSAGE_TRANSPORT_SIZE};
+use super::noise::{
+    MESSAGE_COOKIE_REPLY_SIZE, MESSAGE_INITIATION_SIZE, MESSAGE_RESPONSE_SIZE,
+    MESSAGE_TRANSPORT_HEADER_SIZE, MESSAGE_TRANSPORT_SIZE,
+};
 use super::peer::{Keypair, Peer, PeerName};
 use super::pool::Pool;
 use super::sink::Sink;
@@ -662,6 +665,32 @@ fn plan_seal(params: &AwgParams, peer: &Peer, container: &[Vec<u8>]) -> SealPlan
     }
 }
 
+/// Extra zero content padding that keeps a transport datagram off the exact
+/// wire sizes of handshake and cookie messages (`S1 + 148`, `S2 + 92`,
+/// `S3 + 64`) when `random_trailers` is disabled.
+///
+/// Without `random_trailers`, receivers check those exact sizes before the
+/// transport branch and read the type window at `S1`, `S2`, or `S3`, where a
+/// transport datagram holds its receiver index, counter, or ciphertext: a
+/// match drops the packet. Adding 16 bytes of WireGuard zero content padding
+/// before sealing preserves full wire compatibility with unpatched peers and
+/// kernel modules.
+pub(crate) fn handshake_sized_padding(params: &AwgParams, datagram_size: usize) -> usize {
+    if params.random_trailers {
+        return 0;
+    }
+    let sizes = [
+        params.s1 as usize + MESSAGE_INITIATION_SIZE,
+        params.s2 as usize + MESSAGE_RESPONSE_SIZE,
+        params.s3 as usize + MESSAGE_COOKIE_REPLY_SIZE,
+    ];
+    let mut extra = 0usize;
+    while sizes.contains(&(datagram_size + extra)) {
+        extra += PADDING_MULTIPLE;
+    }
+    extra
+}
+
 /// The per-packet half of `RoutineEncryption` (`send.go:582-641`): builds
 /// `[S4 random pad][16-byte header][sealed content+tag]`, picks the padding
 /// size via `randomPaddingAddition` → `randomTrailer` → `calculatePaddingSize`,
@@ -696,7 +725,7 @@ fn seal_packets(
         if packet_size > MAX_MESSAGE_SIZE {
             continue;
         }
-        let padding = {
+        let mut padding = {
             let add = random_padding_addition(params, udp_window, packet_size);
             if add >= 0 {
                 add as usize
@@ -712,8 +741,10 @@ fn seal_packets(
                     calculate_padding_size(packet.len(), mtu)
                 }
             }
-        }
-        .min(MAX_MESSAGE_SIZE - packet_size);
+        };
+        padding = padding
+            .saturating_add(handshake_sized_padding(params, packet_size + padding))
+            .min(MAX_MESSAGE_SIZE - packet_size);
 
         let content_len = packet.len() + padding;
         let body = s4 + MESSAGE_TRANSPORT_HEADER_SIZE;
@@ -1281,10 +1312,7 @@ impl Device {
         if old_index != 0 {
             self.index_table.delete(old_index);
         }
-        let index = match self.index_table.new_index_for_handshake(IndexEntry {
-            peer: *peer_key,
-            kind: IndexKind::Handshake,
-        }) {
+        let index = match self.new_handshake_index(*peer_key) {
             Ok(index) => index,
             Err(_) => return,
         };
@@ -1384,10 +1412,7 @@ impl Device {
         if old_index != 0 {
             self.index_table.delete(old_index);
         }
-        let index = match self.index_table.new_index_for_handshake(IndexEntry {
-            peer: *peer_key,
-            kind: IndexKind::Handshake,
-        }) {
+        let index = match self.new_handshake_index(*peer_key) {
             Ok(index) => index,
             Err(_) => return,
         };
@@ -2416,5 +2441,128 @@ mod tests {
             }
         }
         assert_eq!(received, 2);
+    }
+
+    /// Issue #1 (amneziawg-go #223/#224): when `S2 = S4 + 4` and
+    /// `random_trailers` is off, a 52-byte IPv4 packet pads to 64 bytes of
+    /// content (`S4 + 96 == S2 + 92`, the exact handshake-response size). With
+    /// `H2` covering nearly all of `u32`, the receiver's `local_index` falls
+    /// in `H2` and the sender must pad the transport datagram off the exact
+    /// response size so the receiver classifies it as transport, not response.
+    #[test]
+    fn transport_packet_of_response_exact_size_arrives_when_s2_equals_s4_plus_4() {
+        let params = AwgParams {
+            s1: 40,
+            s2: 24,
+            s3: 60,
+            s4: 20,
+            h1: UintRange::from_u32(1, 1),
+            h2: UintRange::from_u32(5, u32::MAX),
+            h3: UintRange::from_u32(2, 2),
+            h4: UintRange::from_u32(3, 3),
+            random_trailers: false,
+            ..AwgParams::default()
+        };
+        params.validate().unwrap();
+
+        let mut device = Device::new(None, None, Logger::new());
+        *device.params_mut() = params.clone();
+        let peer_key = PublicKey::from_bytes([0x55u8; 32]);
+        device.new_peer(peer_key).unwrap();
+        // Receiver index inside H2 (5..=u32::MAX), matching S2 = S4 + 4 collision.
+        let remote_index: u32 = 0x1234_5678;
+        assert!(params.h2.contains(remote_index));
+        device
+            .lookup_peer(&peer_key)
+            .unwrap()
+            .keypairs_mut()
+            .rotate(
+                Keypair::from_derived(
+                    &DerivedKeypair {
+                        send_key: [0x33u8; 32],
+                        recv_key: [0x44u8; 32],
+                        is_initiator: true,
+                    },
+                    Instant::now(),
+                    0x0004,
+                    remote_index,
+                ),
+                true,
+            );
+
+        // 52-byte IPv4 packet (e.g. TCP ACK with timestamps): pads to 64 bytes,
+        // so `s4 + 32 + 64 == 116 == s2 + MESSAGE_RESPONSE_SIZE`.
+        let mut ipv4_52 = vec![0u8; 52];
+        ipv4_52[0] = 0x45;
+        ipv4_52[2..4].copy_from_slice(&52u16.to_be_bytes());
+        ipv4_52[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        ipv4_52[16..20].copy_from_slice(&[10, 0, 0, 2]);
+
+        let peer = device.peers.get_mut(&peer_key).unwrap();
+        let container = vec![ipv4_52];
+        let plan = plan_seal(&params, peer, &container);
+        let mut spare = Vec::new();
+        let mut datagrams = Vec::new();
+        assert!(seal_packets(
+            &params,
+            &plan,
+            &container,
+            1420,
+            &mut spare,
+            &mut datagrams,
+        ));
+        assert_eq!(datagrams.len(), 1);
+        let wire = &datagrams[0];
+        let hash = type_hash(&params, wire);
+        let (_ms, msg_type, pad) = determine_packet_type_and_padding(&params, wire, &hash);
+        assert_eq!(
+            msg_type,
+            MESSAGE_TRANSPORT_TYPE,
+            "52-byte IPv4 transport packet (wire len {}) was misclassified as type {}",
+            wire.len(),
+            msg_type
+        );
+        assert_eq!(pad, params.s4);
+        assert_ne!(wire.len(), params.s2 as usize + MESSAGE_RESPONSE_SIZE);
+    }
+
+    #[test]
+    fn handshake_sized_padding_handles_single_stacked_and_random_trailers() {
+        let mut params = AwgParams {
+            s1: 40, // 188
+            s2: 24, // 116
+            s3: 68, // 132 (stacked 16 bytes above 116!)
+            s4: 20,
+            random_trailers: false,
+            ..AwgParams::default()
+        };
+        assert_eq!(handshake_sized_padding(&params, 100), 0);
+        // 116 matches S2+92, +16 = 132 matches S3+64, +32 = 148 is clear.
+        assert_eq!(handshake_sized_padding(&params, 116), 32);
+        assert_eq!(handshake_sized_padding(&params, 132), 16);
+        assert_eq!(handshake_sized_padding(&params, 188), 16);
+
+        params.random_trailers = true;
+        assert_eq!(handshake_sized_padding(&params, 116), 0);
+    }
+
+    #[test]
+    fn device_new_handshake_index_avoids_h1_h3_ranges() {
+        let mut device = Device::new(None, None, Logger::new());
+        *device.params_mut() = AwgParams {
+            h1: UintRange::from_u32(0, 1 << 30),
+            h2: UintRange::from_u32((1 << 30) + 1, 1 << 31),
+            h3: UintRange::from_u32((1 << 31) + 1, 3 << 30),
+            h4: UintRange::from_u32((3 << 30) + 1, u32::MAX),
+            ..AwgParams::default()
+        };
+        let peer_key = PublicKey::from_bytes([0x22u8; 32]);
+        for _ in 0..1000 {
+            let index = device.new_handshake_index(peer_key).unwrap();
+            assert!(
+                !device.params().is_handshake_type(index),
+                "handshake index {index} fell into H1-H3"
+            );
+        }
     }
 }

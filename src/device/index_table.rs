@@ -55,23 +55,51 @@ impl<T> IndexTable<T> {
         self.generation
     }
 
+    /// Maximum redraws when avoiding handshake type ranges (`H1`–`H3`).
+    ///
+    /// Bounded so that ranges covering nearly all of `u32` cannot stall a
+    /// handshake; the sender-side padding in `seal_packets` protects transport
+    /// datagrams in that case.
+    pub const MAX_AVOID_DRAWS: usize = 64;
+
     /// Inserts `entry` under a freshly generated, unused random index and
     /// returns that index (`NewIndexForHandshake`).
     ///
     /// Retries on collision or `0` (index `0` is reserved as the unset
     /// sentinel).
     pub fn new_index_for_handshake(&mut self, entry: T) -> Result<u32, IndexTableError> {
-        self.new_index_for_handshake_with(entry, rand_u32)
+        self.new_index_for_handshake_avoiding(entry, |_| false)
+    }
+
+    /// Like [`IndexTable::new_index_for_handshake`], but also skips indices for
+    /// which `avoid(index)` returns `true` for up to [`Self::MAX_AVOID_DRAWS`]
+    /// draws.
+    ///
+    /// Without `random_trailers`, a transport datagram whose length matches a
+    /// handshake or cookie message's exact size is classified by the type
+    /// window at `S1`/`S2`/`S3`; when `S2 = S4 + 4`, that window is the
+    /// receiver index. Avoiding `H1`–`H3` prevents an entire session from
+    /// colliding on that size.
+    pub fn new_index_for_handshake_avoiding(
+        &mut self,
+        entry: T,
+        avoid: impl Fn(u32) -> bool,
+    ) -> Result<u32, IndexTableError> {
+        self.new_index_for_handshake_with(entry, rand_u32, avoid)
     }
 
     fn new_index_for_handshake_with(
         &mut self,
         entry: T,
         mut next_rand: impl FnMut() -> Result<u32, IndexTableError>,
+        avoid: impl Fn(u32) -> bool,
     ) -> Result<u32, IndexTableError> {
-        loop {
+        for draws in 0usize.. {
             let index = next_rand()?;
             if index == 0 {
+                continue;
+            }
+            if draws < Self::MAX_AVOID_DRAWS && avoid(index) {
                 continue;
             }
             if let std::collections::hash_map::Entry::Vacant(slot) = self.table.entry(index) {
@@ -80,6 +108,7 @@ impl<T> IndexTable<T> {
                 return Ok(index);
             }
         }
+        unreachable!()
     }
 
     /// Looks up the entry stored under `index`, if any (`Lookup`).
@@ -191,10 +220,38 @@ mod tests {
         let mut table = IndexTable::new();
         let mut seq = [0u32, 0, 42].into_iter();
         let index = table
-            .new_index_for_handshake_with(99u32, || Ok(seq.next().unwrap()))
+            .new_index_for_handshake_with(99u32, || Ok(seq.next().unwrap()), |_| false)
             .unwrap();
         assert_eq!(index, 42);
         assert_eq!(table.lookup(0), None);
         assert_eq!(table.lookup(42), Some(&99));
+    }
+
+    #[test]
+    fn new_index_for_handshake_avoiding_skips_avoided_values() {
+        let mut table = IndexTable::new();
+        let avoid = |v: u32| v <= 3 * (1u32 << 30);
+        for i in 0u32..1000 {
+            let index = table.new_index_for_handshake_avoiding(i, avoid).unwrap();
+            assert!(!avoid(index), "index {index} fell inside avoided range");
+        }
+    }
+
+    #[test]
+    fn new_index_for_handshake_avoiding_caps_draws_when_all_avoided() {
+        let mut table = IndexTable::new();
+        let mut calls = 0usize;
+        let index = table
+            .new_index_for_handshake_with(
+                7u32,
+                || {
+                    calls += 1;
+                    Ok(calls as u32)
+                },
+                |_| true,
+            )
+            .unwrap();
+        assert_eq!(calls, IndexTable::<u32>::MAX_AVOID_DRAWS + 1);
+        assert_eq!(index, (IndexTable::<u32>::MAX_AVOID_DRAWS + 1) as u32);
     }
 }
