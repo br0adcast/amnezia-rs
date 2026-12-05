@@ -151,38 +151,100 @@ uapi_trailing_content() {
 }
 
 # Prints effective allowed_ip values from the active UAPI block (before the
-# first blank line), skipping peers marked remove=true and honoring
-# replace_allowed_ips=true within a peer block.
+# first blank line), mirroring src/ipc.rs apply_peer semantics in encounter
+# order: tracks per-peer ownership across repeated public_key= blocks, applies
+# allowed_ip=<prefix>, allowed_ip=-<prefix>, replace_allowed_ips=true,
+# remove=true, replace_peers=true, and update_only=true.
 uapi_active_allowed_ips() {
     awk '
-        function flush_peer() {
-            if (!removed) {
-                for (i = 1; i <= n; i++) print ips[i]
+        function clear_peer_prefixes(pk,    pfx) {
+            for (pfx in owner) {
+                if (owner[pfx] == pk) delete owner[pfx]
             }
-            n = 0
-            removed = 0
+        }
+        function flush_block(    i, kind, pfx) {
+            if (!has_block) return
+            if (b_update_only && !(cur in peer_exists)) {
+                # update_only=true on a nonexistent peer is a no-op (src/ipc.rs:761).
+            } else if (b_removed) {
+                delete peer_exists[cur]
+                clear_peer_prefixes(cur)
+            } else {
+                peer_exists[cur] = 1
+                for (i = 1; i <= b_ops_n; i++) {
+                    kind = b_op_kind[i]
+                    pfx = b_op_val[i]
+                    if (kind == "replace") {
+                        clear_peer_prefixes(cur)
+                    } else if (kind == "add") {
+                        owner[pfx] = cur
+                        if (!(pfx in seen_pfx)) {
+                            seen_pfx[pfx] = 1
+                            ord_n++
+                            order[ord_n] = pfx
+                        }
+                    } else if (kind == "remove") {
+                        if ((pfx in owner) && owner[pfx] == cur) {
+                            delete owner[pfx]
+                        }
+                    }
+                }
+            }
+            has_block = 0
+            b_removed = 0
+            b_update_only = 0
+            b_ops_n = 0
         }
         /^$/ { exit }
+        /^replace_peers=true$/ {
+            if (!seen_peer) {
+                for (k in peer_exists) delete peer_exists[k]
+                for (k in owner) delete owner[k]
+            }
+            next
+        }
         /^public_key=/ {
-            flush_peer()
+            flush_block()
+            cur = substr($0, 12)
+            seen_peer = 1
+            has_block = 1
             next
         }
         /^remove=true$/ {
-            removed = 1
+            if (has_block) b_removed = 1
+            next
+        }
+        /^update_only=true$/ {
+            if (has_block) b_update_only = 1
             next
         }
         /^replace_allowed_ips=true$/ {
-            n = 0
+            if (!has_block) { cur = "__default__"; has_block = 1 }
+            b_ops_n++
+            b_op_kind[b_ops_n] = "replace"
+            b_op_val[b_ops_n] = ""
             next
         }
         /^allowed_ip=/ {
             val = substr($0, 12)
-            if (val != "") {
-                n++
-                ips[n] = val
+            if (val == "") next
+            if (!has_block) { cur = "__default__"; has_block = 1 }
+            b_ops_n++
+            if (substr(val, 1, 1) == "-") {
+                b_op_kind[b_ops_n] = "remove"
+                b_op_val[b_ops_n] = substr(val, 2)
+            } else {
+                b_op_kind[b_ops_n] = "add"
+                b_op_val[b_ops_n] = val
+            }
+            next
+        }
+        END {
+            flush_block()
+            for (i = 1; i <= ord_n; i++) {
+                if (order[i] in owner) print order[i]
             }
         }
-        END { flush_peer() }
     ' "$1"
 }
 
