@@ -45,6 +45,8 @@ python3 tools/release/release-notes.py --self-test
 python3 tools/release/check-toolchain.py --self-test
 python3 tools/release/check-toolchain.py
 python3 tools/release/check-manifest.py --self-test
+python3 tools/release/check-release-flow.py --self-test
+python3 tools/release/check-release-flow.py
 bash tools/release/notices.sh --check
 ```
 
@@ -54,6 +56,7 @@ bash tools/release/notices.sh --check
 - `tools/release/release-notes.py --self-test` validates Keep-a-Changelog section extraction from `CHANGELOG.md` and container tag formatting (including prerelease tags).
 - `tools/release/check-toolchain.py` verifies Rust toolchain parity (`1.100.1`) across `rust-toolchain.toml`, `Dockerfile` (`ARG RUST_IMAGE`, including copying `.cargo/config.toml` and omitting `rust-toolchain.toml` in `builder`), and `.github/workflows/{ci,release}.yml`.
 - `tools/release/check-manifest.py` validates raw multi-arch OCI/Docker manifest lists covering `linux/amd64`, `linux/arm64`, and `linux/arm/v7` (ignoring attestation manifests) and prints the `sha256:` digest used for image provenance attestation.
+- `tools/release/check-release-flow.py` statically validates `.github/workflows/release.yml` (5-job DAG ordering, draft-first GitHub Release lifecycle, floating `:X.Y`/`:latest` tag isolation to `promote-floating-tags`, prerelease guard, and immutable `@sha256:` digest promotion) and runs failure/retry DAG simulations (`--self-test`).
 - `tools/release/test-check-archive.sh` tests [`tools/release/check-archive.py`](../tools/release/check-archive.py) against synthetic valid and malformed OCI tarballs (wrong arch, missing `manifest.json`, non-empty `Entrypoint`, nested BuildKit attestation index, path traversal, digest mismatches, missing required container files).
 - `tools/release/smoke-archive.sh` loads a RouterOS/Docker `.tar` archive and smoke-tests `amnezia-rs --version`, `/entrypoint.sh --help`, `/amnezia-rs`, `/config/README.txt`, notices, and `ip`/`iptables` inside the target platform container.
 - CI also verifies `aarch64` NEON crypto tests under `qemu-aarch64` and checks every static musl release binary (`amd64`, `arm64`, `armv7`) for no `PT_INTERP`, `ET_DYN` static-PIE on `amd64`, and size `< 5 MiB`.
