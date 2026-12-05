@@ -46,17 +46,19 @@ See [`docs/testing-and-benchmarking.md`](docs/testing-and-benchmarking.md) for m
 
 ### 1. Linux bare-metal
 
-Build from source (requires Rust `1.100.1` per [`rust-toolchain.toml`](rust-toolchain.toml)):
+Build from source (requires Rust `1.100.1` per [`rust-toolchain.toml`](rust-toolchain.toml) and the static `musl` target):
 
 ```sh
+rustup target add x86_64-unknown-linux-musl
 cargo build --release --locked --target x86_64-unknown-linux-musl
 sudo install -m 0755 target/x86_64-unknown-linux-musl/release/amnezia-rs /usr/local/bin/amnezia-rs
 ```
 
-Convert a client or server `.conf`, Amnezia JSON export, or `vpn://` key, then start the daemon:
+Prepare a root-only config directory (`0700`), convert a client or server `.conf`, Amnezia JSON export, or `vpn://` key, then start the daemon:
 
 ```sh
-amnezia-rs convert profile.conf --out /etc/amneziawg/awg0.conf --address-out /etc/amneziawg/awg0.addr
+sudo install -d -m 0700 /etc/amneziawg
+sudo amnezia-rs convert profile.conf --out /etc/amneziawg/awg0.conf --address-out /etc/amneziawg/awg0.addr
 sudo amnezia-rs -f awg0 --config /etc/amneziawg/awg0.conf
 ```
 
@@ -64,7 +66,7 @@ In another terminal, bring the interface up and configure addresses/routes (or u
 
 ```sh
 sudo ip link set awg0 up
-for cidr in $(cat /etc/amneziawg/awg0.addr); do sudo ip addr add "$cidr" dev awg0; done
+for cidr in $(sudo cat /etc/amneziawg/awg0.addr); do sudo ip addr add "$cidr" dev awg0; done
 sudo ip route replace 10.8.0.0/24 dev awg0
 ```
 
