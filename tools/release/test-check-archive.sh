@@ -143,6 +143,36 @@ else:
         files[f"blobs/sha256/{l2_digest}"] = l2
         oci_layers.append({"digest": f"sha256:{l2_digest}", "size": len(l2)})
         docker_layers.append(f"blobs/sha256/{l2_digest}")
+    elif flag == "whiteout-opq-only":
+        l2 = make_layer([("usr/local/bin/.wh..wh..opq", "file", b"", 0o644)])
+        l2_digest = hashlib.sha256(l2).hexdigest()
+        files[f"blobs/sha256/{l2_digest}"] = l2
+        oci_layers.append({"digest": f"sha256:{l2_digest}", "size": len(l2)})
+        docker_layers.append(f"blobs/sha256/{l2_digest}")
+    elif flag in ("whiteout-reg-before", "whiteout-reg-after", "whiteout-opq-before", "whiteout-opq-after"):
+        # Lower layer has a different binary; upper layer replaces it alongside a
+        # regular or opaque whiteout in either tar member order.
+        base_alt = [
+            (e[0], e[1], b"old-lower-binary\n", e[3]) if e[0] == "usr/local/bin/amnezia-rs" else e
+            for e in base_entries
+        ]
+        l1 = make_layer(base_alt)
+        l1_digest = hashlib.sha256(l1).hexdigest()
+        files = {f"blobs/sha256/{cfg_digest}": cfg_bytes, f"blobs/sha256/{l1_digest}": l1}
+        oci_layers = [{"digest": f"sha256:{l1_digest}", "size": len(l1)}]
+        docker_layers = [f"blobs/sha256/{l1_digest}"]
+        wh_entry = (
+            ("usr/local/bin/.wh..wh..opq", "file", b"", 0o644)
+            if "opq" in flag
+            else ("usr/local/bin/.wh.amnezia-rs", "file", b"", 0o644)
+        )
+        rep_entry = ("usr/local/bin/amnezia-rs", "file", bin_bytes, 0o755)
+        l2_entries = [wh_entry, rep_entry] if flag.endswith("-before") else [rep_entry, wh_entry]
+        l2 = make_layer(l2_entries)
+        l2_digest = hashlib.sha256(l2).hexdigest()
+        files[f"blobs/sha256/{l2_digest}"] = l2
+        oci_layers.append({"digest": f"sha256:{l2_digest}", "size": len(l2)})
+        docker_layers.append(f"blobs/sha256/{l2_digest}")
     elif flag == "fifo-replace-binary":
         l2 = make_layer([("usr/local/bin/amnezia-rs", "fifo", b"", 0o755)])
         l2_digest = hashlib.sha256(l2).hexdigest()
@@ -260,6 +290,11 @@ archive manifestsymlink amd64 "" /entrypoint.sh manifest-symlink
 archive fiforeplace amd64 "" /entrypoint.sh fifo-replace-binary
 archive trailfile amd64 "" /entrypoint.sh trailing-slash-file
 archive traildir amd64 "" /entrypoint.sh trailing-slash-dir
+archive whopqonly amd64 "" /entrypoint.sh whiteout-opq-only
+archive whregbefore amd64 "" /entrypoint.sh whiteout-reg-before
+archive whregafter amd64 "" /entrypoint.sh whiteout-reg-after
+archive whopqbefore amd64 "" /entrypoint.sh whiteout-opq-before
+archive whopqafter amd64 "" /entrypoint.sh whiteout-opq-after
 
 expect "armv7 passes" pass armv7 armv7
 expect "arm64 passes" pass arm64 arm64
@@ -302,4 +337,9 @@ expect "symlink manifest.json fails" fail manifestsymlink amd64
 expect "upper-layer FIFO replacing binary fails" fail fiforeplace amd64
 expect "regular file with trailing slash fails" fail trailfile amd64
 expect "directory entries with trailing slash pass" pass traildir amd64
+expect "opaque whiteout removing binary fails" fail whopqonly amd64
+expect "regular whiteout before same-layer replacement passes" pass whregbefore amd64 --binary "$work/fake-bin"
+expect "regular whiteout after same-layer replacement passes" pass whregafter amd64 --binary "$work/fake-bin"
+expect "opaque whiteout before same-layer replacement passes" pass whopqbefore amd64 --binary "$work/fake-bin"
+expect "opaque whiteout after same-layer replacement passes" pass whopqafter amd64 --binary "$work/fake-bin"
 exit "$failed"
