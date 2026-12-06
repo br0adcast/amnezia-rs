@@ -2,7 +2,8 @@
 # release flow, and CHANGELOG.md in a read-only build-and-validate job; stage
 # an idempotent attested draft GitHub Release; publish, inspect, and attest
 # versioned multi-arch images; finalize the draft GitHub Release; and promote
-# floating :X.Y/:latest tags from verified immutable digests only after publish.
+# eligible floating :X.Y/:latest tags from verified immutable digests inside a
+# cross-ref serialized promotion job only after publish.
 name: release
 
 on:
@@ -74,6 +75,7 @@ jobs:
           python3 tools/release/check-toolchain.py --self-test
           python3 tools/release/check-toolchain.py
           python3 tools/release/check-manifest.py --self-test
+          python3 tools/release/select-floating-tags.py --self-test
           python3 tools/release/check-release-flow.py --self-test
           python3 tools/release/check-release-flow.py
 
@@ -394,6 +396,9 @@ jobs:
   promote-floating-tags:
     needs: [publish-versioned-images, finalize-release]
     if: "!contains(github.ref_name, '-')"
+    concurrency:
+      group: release-promote-floating-tags
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -401,6 +406,19 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Determine eligible floating tags
+        id: eligibility
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          releases_file="$(mktemp)"
+          trap 'rm -f "$releases_file"' EXIT
+          gh api --paginate --slurp "repos/$GITHUB_REPO/releases?per_page=100" > "$releases_file"
+          python3 tools/release/select-floating-tags.py \
+            --version "$GITHUB_REF_NAME" \
+            --releases-file "$releases_file" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
@@ -420,6 +438,9 @@ jobs:
         env:
           GHCR_REPO: ${{ needs.publish-versioned-images.outputs.ghcr_repo }}
           GHCR_DIGEST: ${{ needs.publish-versioned-images.outputs.ghcr_digest }}
+          MINOR_TAG: ${{ steps.eligibility.outputs.minor_tag }}
+          PROMOTE_MINOR: ${{ steps.eligibility.outputs.promote_minor }}
+          PROMOTE_LATEST: ${{ steps.eligibility.outputs.promote_latest }}
         run: |
           if [ -z "$GHCR_REPO" ]; then
             echo "ERROR: GHCR_REPO output is empty" >&2
@@ -429,6 +450,29 @@ jobs:
             echo "ERROR: invalid GHCR_DIGEST: $GHCR_DIGEST" >&2
             exit 1
           fi
+          if [[ ! "$MINOR_TAG" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "ERROR: invalid MINOR_TAG: $MINOR_TAG" >&2
+            exit 1
+          fi
+          if [ "$PROMOTE_MINOR" != "true" ] && [ "$PROMOTE_MINOR" != "false" ]; then
+            echo "ERROR: invalid PROMOTE_MINOR: $PROMOTE_MINOR" >&2
+            exit 1
+          fi
+          if [ "$PROMOTE_LATEST" != "true" ] && [ "$PROMOTE_LATEST" != "false" ]; then
+            echo "ERROR: invalid PROMOTE_LATEST: $PROMOTE_LATEST" >&2
+            exit 1
+          fi
+          tag_args=()
+          if [ "$PROMOTE_MINOR" = "true" ]; then
+            tag_args+=(-t "$GHCR_REPO:${MINOR_TAG}")
+          fi
+          if [ "$PROMOTE_LATEST" = "true" ]; then
+            tag_args+=(-t "$GHCR_REPO:latest")
+          fi
+          if [ "${#tag_args[@]}" -eq 0 ]; then
+            echo "Skipping GHCR floating-tag promotion for $GITHUB_REF_NAME: newer stable releases own :${MINOR_TAG} and :latest"
+            exit 0
+          fi
           manifest_file="$(mktemp)"
           trap 'rm -f "$manifest_file"' EXIT
           docker buildx imagetools inspect --raw "$GHCR_REPO@$GHCR_DIGEST" > "$manifest_file"
@@ -437,15 +481,8 @@ jobs:
             echo "ERROR: verified manifest digest $verified does not match $GHCR_DIGEST" >&2
             exit 1
           fi
-          version="${GITHUB_REF_NAME#v}"
-          IFS=. read -r major minor _rest <<< "$version"
-          if [[ ! "$major" =~ ^[0-9]+$ ]] || [[ ! "$minor" =~ ^[0-9]+$ ]]; then
-            echo "ERROR: failed to extract numeric major.minor from version $version" >&2
-            exit 1
-          fi
           docker buildx imagetools create \
-            -t "$GHCR_REPO:${major}.${minor}" \
-            -t "$GHCR_REPO:latest" \
+            "${tag_args[@]}" \
             "$GHCR_REPO@$GHCR_DIGEST"
 
       - name: Promote Docker Hub floating tags from verified digest (optional)
@@ -453,6 +490,9 @@ jobs:
         env:
           DOCKERHUB_REPO: ${{ needs.publish-versioned-images.outputs.dockerhub_repo }}
           DOCKERHUB_DIGEST: ${{ needs.publish-versioned-images.outputs.dockerhub_digest }}
+          MINOR_TAG: ${{ steps.eligibility.outputs.minor_tag }}
+          PROMOTE_MINOR: ${{ steps.eligibility.outputs.promote_minor }}
+          PROMOTE_LATEST: ${{ steps.eligibility.outputs.promote_latest }}
         run: |
           if [ -z "$DOCKERHUB_REPO" ]; then
             echo "ERROR: DOCKERHUB_REPO output is empty" >&2
@@ -462,6 +502,29 @@ jobs:
             echo "ERROR: invalid DOCKERHUB_DIGEST: $DOCKERHUB_DIGEST" >&2
             exit 1
           fi
+          if [[ ! "$MINOR_TAG" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "ERROR: invalid MINOR_TAG: $MINOR_TAG" >&2
+            exit 1
+          fi
+          if [ "$PROMOTE_MINOR" != "true" ] && [ "$PROMOTE_MINOR" != "false" ]; then
+            echo "ERROR: invalid PROMOTE_MINOR: $PROMOTE_MINOR" >&2
+            exit 1
+          fi
+          if [ "$PROMOTE_LATEST" != "true" ] && [ "$PROMOTE_LATEST" != "false" ]; then
+            echo "ERROR: invalid PROMOTE_LATEST: $PROMOTE_LATEST" >&2
+            exit 1
+          fi
+          tag_args=()
+          if [ "$PROMOTE_MINOR" = "true" ]; then
+            tag_args+=(-t "$DOCKERHUB_REPO:${MINOR_TAG}")
+          fi
+          if [ "$PROMOTE_LATEST" = "true" ]; then
+            tag_args+=(-t "$DOCKERHUB_REPO:latest")
+          fi
+          if [ "${#tag_args[@]}" -eq 0 ]; then
+            echo "Skipping Docker Hub floating-tag promotion for $GITHUB_REF_NAME: newer stable releases own :${MINOR_TAG} and :latest"
+            exit 0
+          fi
           manifest_file="$(mktemp)"
           trap 'rm -f "$manifest_file"' EXIT
           docker buildx imagetools inspect --raw "$DOCKERHUB_REPO@$DOCKERHUB_DIGEST" > "$manifest_file"
@@ -470,13 +533,6 @@ jobs:
             echo "ERROR: verified manifest digest $verified does not match $DOCKERHUB_DIGEST" >&2
             exit 1
           fi
-          version="${GITHUB_REF_NAME#v}"
-          IFS=. read -r major minor _rest <<< "$version"
-          if [[ ! "$major" =~ ^[0-9]+$ ]] || [[ ! "$minor" =~ ^[0-9]+$ ]]; then
-            echo "ERROR: failed to extract numeric major.minor from version $version" >&2
-            exit 1
-          fi
           docker buildx imagetools create \
-            -t "$DOCKERHUB_REPO:${major}.${minor}" \
-            -t "$DOCKERHUB_REPO:latest" \
+            "${tag_args[@]}" \
             "$DOCKERHUB_REPO@$DOCKERHUB_DIGEST"

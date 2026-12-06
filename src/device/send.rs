@@ -254,6 +254,26 @@ pub(super) fn read_tun_batch<S: Sink, T: Transmit>(
     false
 }
 
+/// Maximum `S4` prefix length for which [`TunDrain::stage_read`] reserves
+/// in-place TX headroom ahead of sealing.
+///
+/// Larger `S4` values (accepted up to `65475`) fall back to payload-only
+/// staging (`headroom = 0`) so splitting a 64 KiB GSO super-packet into many
+/// small segments cannot amplify heap capacity by `segments * (S4 + 16)`
+/// before [`seal_packets_in_place`] enforces the endpoint family's UDP payload
+/// limit and drops oversized datagrams.
+const MAX_INPLACE_HEADROOM_S4: usize = 1024;
+
+#[inline]
+fn staged_headroom(params: &AwgParams) -> usize {
+    let s4 = params.s4 as usize;
+    if s4 <= MAX_INPLACE_HEADROOM_S4 {
+        s4 + MESSAGE_TRANSPORT_HEADER_SIZE
+    } else {
+        0
+    }
+}
+
 /// What a drain of the TUN carries from one read to the next: the container
 /// being filled and the peer it goes to.
 #[derive(Default)]
@@ -282,12 +302,16 @@ impl TunDrain {
         vhdr: &[u8; VNET_HDR_LEN],
         bytes: &[u8],
     ) {
-        let headroom = snapshot.params().s4 as usize + MESSAGE_TRANSPORT_HEADER_SIZE;
+        let headroom = staged_headroom(snapshot.params());
         if gso::is_plain(vhdr) {
             // The overwhelmingly common case: one ordinary packet, handled
             // without touching the segmentation path.
             let mut packet = tx.take_buffer_with_headroom(headroom);
-            packet.reserve(bytes.len() + TAG_SIZE);
+            if headroom > 0 {
+                packet.reserve(bytes.len() + TAG_SIZE);
+            } else {
+                packet.reserve(bytes.len());
+            }
             packet.extend_from_slice(bytes);
             self.stage(sink, tx, snapshot, io, packet, headroom);
             return;
@@ -4113,5 +4137,250 @@ mod tests {
         for (idx, pkt) in restaged.iter().enumerate() {
             assert_eq!(pkt, &make_ipv4(22 + idx as u8));
         }
+    }
+
+    #[test]
+    fn large_s4_gso_staging_bounds_memory_and_preserves_small_s4_in_place_path() {
+        use crate::conn::IpFamily;
+        use crate::device::allowedips::IpPrefix;
+        use crate::device::noise::DerivedKeypair;
+        use crate::device::peer::Keypair;
+
+        // Build a 65,535-byte TCP/IPv4 GSO super-packet with gso_size=536
+        // (123 segments), matching the worst-case small-MSS amplification case.
+        const TOTAL_LEN: usize = 65_535;
+        const GSO_SIZE: u16 = 536;
+        let mut super_pkt = vec![0u8; TOTAL_LEN];
+        super_pkt[0] = 0x45; // IPv4, IHL=20
+        super_pkt[2..4].copy_from_slice(&(TOTAL_LEN as u16).to_be_bytes());
+        super_pkt[8] = 64; // TTL
+        super_pkt[9] = 6; // TCP
+        super_pkt[12..16].copy_from_slice(&[10, 8, 0, 1]);
+        super_pkt[16..20].copy_from_slice(&[10, 8, 0, 2]);
+        super_pkt[20..22].copy_from_slice(&12345u16.to_be_bytes());
+        super_pkt[22..24].copy_from_slice(&443u16.to_be_bytes());
+        super_pkt[32] = 5 << 4; // TCP data offset = 20 bytes
+        super_pkt[33] = 0x10; // ACK
+        let mut vhdr = [0u8; VNET_HDR_LEN];
+        vhdr[0] = 1; // VIRTIO_NET_HDR_F_NEEDS_CSUM
+        vhdr[1] = 1; // VIRTIO_NET_HDR_GSO_TCPV4
+        vhdr[2..4].copy_from_slice(&40u16.to_le_bytes()); // hdr_len
+        vhdr[4..6].copy_from_slice(&GSO_SIZE.to_le_bytes()); // gso_size
+        vhdr[6..8].copy_from_slice(&20u16.to_le_bytes()); // csum_start
+        vhdr[8..10].copy_from_slice(&16u16.to_le_bytes()); // csum_offset
+
+        struct CaptureTx {
+            total_staged_cap: usize,
+            total_segments: usize,
+            seen_headrooms: Vec<usize>,
+        }
+        impl Transmit for CaptureTx {
+            fn transmit<S: Sink>(
+                &mut self,
+                _sink: &mut S,
+                _snapshot: &Snapshot,
+                _io: TxIo<'_>,
+                _peer_key: &PublicKey,
+                _peer: &Arc<Peer>,
+                container: Vec<Vec<u8>>,
+            ) -> bool {
+                self.total_segments += container.len();
+                self.total_staged_cap += container.iter().map(Vec::capacity).sum::<usize>();
+                true
+            }
+
+            fn transmit_with_headroom<S: Sink>(
+                &mut self,
+                _sink: &mut S,
+                _snapshot: &Snapshot,
+                _io: TxIo<'_>,
+                _peer_key: &PublicKey,
+                _peer: &Arc<Peer>,
+                container: Vec<Vec<u8>>,
+                headroom: usize,
+            ) -> bool {
+                self.seen_headrooms.push(headroom);
+                self.total_segments += container.len();
+                self.total_staged_cap += container.iter().map(Vec::capacity).sum::<usize>();
+                true
+            }
+        }
+
+        let make_device = |s4: u32| {
+            let (tx_bind, _) = UdpBind::open(0).unwrap();
+            let (rx_bind, rx_port) = UdpBind::open(0).unwrap();
+            let mut device = Device::new(None, Some(tx_bind), Logger::new());
+            device.params_mut().s4 = s4;
+            assert!(device.params().validate().is_ok());
+            let peer_key = PublicKey::from_bytes([0x66u8; 32]);
+            device.new_peer(peer_key).unwrap();
+            device.add_allowed_ip(
+                &peer_key,
+                IpPrefix::from_addr(IpAddr::V4(Ipv4Addr::new(10, 8, 0, 2)), 32),
+            );
+            let peer = device.peer_handle(&peer_key).unwrap();
+            peer.set_endpoint(Endpoint::parse(&format!("127.0.0.1:{rx_port}")).unwrap());
+            let kp = Keypair::from_derived(
+                &DerivedKeypair {
+                    send_key: [0x55u8; 32],
+                    recv_key: [0x55u8; 32],
+                    is_initiator: true,
+                },
+                Instant::now(),
+                1,
+                9,
+            );
+            peer.keypairs_mut().rotate(kp, true);
+            device.up().unwrap();
+            (device, rx_bind, peer_key)
+        };
+
+        // 1. Accepted max S4=65475 with 123-segment GSO super-packet:
+        //    must fall back to payload-only staging (headroom=0), keeping
+        //    combined staged capacity bounded (~70-150 KiB, far below 15.4 MiB),
+        //    and drop every oversized datagram cleanly at sealing.
+        let (mut dev_max, rx_max, peer_max) = make_device(65_475);
+        let snap_max = dev_max.snapshot();
+        let bind_max = dev_max.bind.clone().unwrap();
+        let io_max = TxIo {
+            tun: None,
+            bind: Some(&bind_max),
+            logger: dev_max.logger(),
+        };
+        let mut capture_max = CaptureTx {
+            total_staged_cap: 0,
+            total_segments: 0,
+            seen_headrooms: Vec::new(),
+        };
+        let mut drain_max = TunDrain::default();
+        drain_max.stage_read(
+            &mut dev_max,
+            &mut capture_max,
+            &snap_max,
+            io_max,
+            &vhdr,
+            &super_pkt,
+        );
+        drain_max.flush(&mut dev_max, &mut capture_max, &snap_max, io_max);
+        assert_eq!(capture_max.total_segments, 123);
+        assert!(capture_max.seen_headrooms.iter().all(|&h| h == 0));
+        assert!(
+            capture_max.total_staged_cap < 256 * 1024,
+            "large S4 GSO staging amplified capacity to {} bytes",
+            capture_max.total_staged_cap
+        );
+
+        // Run through real Inline and Pipeline sealing too: all 123 segments
+        // exceed IPv4's 65,507-byte UDP limit at S4=65475 and must be dropped
+        // without allocating S4-sized wire buffers or sending anything.
+        let mut drain_inline = TunDrain::default();
+        drain_inline.stage_read(
+            &mut dev_max,
+            &mut Inline,
+            &snap_max,
+            io_max,
+            &vhdr,
+            &super_pkt,
+        );
+        drain_inline.flush(&mut dev_max, &mut Inline, &snap_max, io_max);
+        let pool_max = Arc::new(Pool::new(1).unwrap());
+        let mut pipeline_max = Pipeline::new(pool_max);
+        let mut drain_pipe = TunDrain::default();
+        drain_pipe.stage_read(
+            &mut dev_max,
+            &mut pipeline_max,
+            &snap_max,
+            io_max,
+            &vhdr,
+            &super_pkt,
+        );
+        drain_pipe.flush(&mut dev_max, &mut pipeline_max, &snap_max, io_max);
+        pipeline_max.send_all(&mut dev_max, io_max);
+        assert!(
+            pipeline_max.free_bytes < 256 * 1024,
+            "pipeline retained oversized buffers ({} bytes) for dropped S4=65475 segments",
+            pipeline_max.free_bytes
+        );
+        assert_eq!(dev_max.peer_handle(&peer_max).unwrap().tx_bytes(), 0);
+        let mut rx_buf = [0u8; 64];
+        assert_eq!(
+            rx_max.recv(IpFamily::V4, &mut rx_buf).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        // 2. Large-but-valid S4=2048 (> MAX_INPLACE_HEADROOM_S4): stages
+        //    payload-only (headroom=0) and still seals & transmits all segments.
+        let (mut dev_mid, rx_mid, peer_mid) = make_device(2048);
+        let snap_mid = dev_mid.snapshot();
+        let bind_mid = dev_mid.bind.clone().unwrap();
+        let io_mid = TxIo {
+            tun: None,
+            bind: Some(&bind_mid),
+            logger: dev_mid.logger(),
+        };
+        let mut capture_mid = CaptureTx {
+            total_staged_cap: 0,
+            total_segments: 0,
+            seen_headrooms: Vec::new(),
+        };
+        let mut drain_mid = TunDrain::default();
+        drain_mid.stage_read(
+            &mut dev_mid,
+            &mut capture_mid,
+            &snap_mid,
+            io_mid,
+            &vhdr,
+            &super_pkt,
+        );
+        drain_mid.flush(&mut dev_mid, &mut capture_mid, &snap_mid, io_mid);
+        assert_eq!(capture_mid.total_segments, 123);
+        assert!(capture_mid.seen_headrooms.iter().all(|&h| h == 0));
+        assert!(capture_mid.total_staged_cap < 256 * 1024);
+
+        let mut drain_mid_send = TunDrain::default();
+        drain_mid_send.stage_read(
+            &mut dev_mid,
+            &mut Inline,
+            &snap_mid,
+            io_mid,
+            &vhdr,
+            &super_pkt,
+        );
+        drain_mid_send.flush(&mut dev_mid, &mut Inline, &snap_mid, io_mid);
+        assert!(dev_mid.peer_handle(&peer_mid).unwrap().tx_bytes() > 0);
+        let mut big_rx = vec![0u8; 4096];
+        let (n, _) = rx_mid.recv(IpFamily::V4, &mut big_rx).unwrap();
+        assert!(n > 2048 + MESSAGE_TRANSPORT_SIZE);
+
+        // 3. Ordinary S4=64 (<= MAX_INPLACE_HEADROOM_S4): preserves the
+        //    in-place headroom fast path (headroom = S4 + 16).
+        let (mut dev_small, _rx_small, _peer_small) = make_device(64);
+        let snap_small = dev_small.snapshot();
+        let bind_small = dev_small.bind.clone().unwrap();
+        let io_small = TxIo {
+            tun: None,
+            bind: Some(&bind_small),
+            logger: dev_small.logger(),
+        };
+        let mut capture_small = CaptureTx {
+            total_staged_cap: 0,
+            total_segments: 0,
+            seen_headrooms: Vec::new(),
+        };
+        let mut drain_small = TunDrain::default();
+        drain_small.stage_read(
+            &mut dev_small,
+            &mut capture_small,
+            &snap_small,
+            io_small,
+            &vhdr,
+            &super_pkt,
+        );
+        drain_small.flush(&mut dev_small, &mut capture_small, &snap_small, io_small);
+        assert_eq!(capture_small.total_segments, 123);
+        assert!(capture_small
+            .seen_headrooms
+            .iter()
+            .all(|&h| h == 64 + MESSAGE_TRANSPORT_HEADER_SIZE));
     }
 }

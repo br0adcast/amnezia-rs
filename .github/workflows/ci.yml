@@ -157,6 +157,7 @@ jobs:
           python3 tools/release/check-toolchain.py --self-test
           python3 tools/release/check-toolchain.py
           python3 tools/release/check-manifest.py --self-test
+          python3 tools/release/select-floating-tags.py --self-test
           python3 tools/release/check-release-flow.py --self-test
           python3 tools/release/check-release-flow.py
 

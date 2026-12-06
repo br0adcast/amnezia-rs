@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validates the 5-job atomic release workflow (.github/workflows/release.yml).
+"""Validates the 5-job staged draft-first release workflow (.github/workflows/release.yml).
 
 Checks:
   1. Required 5 jobs exist:
@@ -8,7 +8,7 @@ Checks:
   2. Exact DAG dependency edges (`needs`) and prerelease guard (`if:`) on
      `promote-floating-tags`.
   3. Floating-tag isolation: no job other than `promote-floating-tags`
-     references `:latest` or `:${major}.${minor}` / `:major.minor`.
+     references `:latest`, `:${MINOR_TAG}`, or `:${major}.${minor}` / `:major.minor`.
   4. Immutable-digest promotion: `promote-floating-tags` consumes verified
      `ghcr_digest` / `dockerhub_digest` outputs, re-verifies with
      `tools/release/check-manifest.py`, and promotes from `@$GHCR_DIGEST` /
@@ -16,6 +16,10 @@ Checks:
   5. Draft-first lifecycle: `stage-release` uses `--draft` and refuses already
      published releases (`isDraft != "true"`), while `finalize-release`
      publishes idempotently with `--draft=false`.
+  6. Cross-ref serialized, non-regressing promotion: `promote-floating-tags`
+     uses a cross-ref concurrency group (`cancel-in-progress: false`), queries
+     published stable GitHub Releases via `tools/release/select-floating-tags.py`,
+     and gates `:X.Y` and `:latest` updates independently per alias.
 
 Usage:
     python3 tools/release/check-release-flow.py
@@ -26,9 +30,15 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, field
+import hashlib
+import json
+import os
 import pathlib
 import re
+import stat
+import subprocess
 import sys
+import tempfile
 
 EXPECTED_JOBS = (
     "build-and-validate",
@@ -56,11 +66,12 @@ EXPECTED_PUBLISH_OUTPUTS = {
 PRERELEASE_GUARD = "!contains(github.ref_name, '-')"
 
 FLOATING_TAG_RE = re.compile(
-    r":latest(?![A-Za-z0-9_.-])|:\$\{?major\}?\.\$\{?minor\}?|:major\.minor\b"
+    r":latest(?![A-Za-z0-9_.-])|:\$\{?major\}?\.\$\{?minor\}?|:\$\{?MINOR_TAG\}?|:major\.minor\b"
 )
 MUTABLE_VERSION_TAG_RE = re.compile(r":\$\{?version\}?(?![A-Za-z0-9_.-])")
 JOB_HEADER_RE = re.compile(r"^(\s*)([A-Za-z0-9_-]+)\s*:\s*(?:#.*)?$")
 KEY_VALUE_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$")
+PER_REF_EXPR_RE = re.compile(r"github\.(ref|ref_name|sha)\b")
 
 
 @dataclass
@@ -79,6 +90,7 @@ class JobSpec:
     name: str
     needs: list[str] = field(default_factory=list)
     if_expr: str | None = None
+    concurrency: dict[str, str] = field(default_factory=dict)
     outputs: dict[str, str] = field(default_factory=dict)
     steps: list[StepSpec] = field(default_factory=list)
     code_lines: list[str] = field(default_factory=list)
@@ -399,6 +411,15 @@ def parse_workflow_jobs(text: str) -> dict[str, JobSpec]:
                 spec.if_expr = _unquote(val)
                 spec.code_lines.append(clean)
                 i += 1
+            elif key == "concurrency":
+                if val:
+                    spec.concurrency = {"group": _unquote(val)}
+                    spec.code_lines.append(clean)
+                    i += 1
+                else:
+                    spec.concurrency, i = _parse_kv_mapping(body, i + 1, indent)
+                    for ck, cv in spec.concurrency.items():
+                        spec.code_lines.append(f"{ck}: {cv}")
             elif key == "outputs":
                 spec.outputs, i = _parse_kv_mapping(body, i + 1, indent)
                 for ok, ov in spec.outputs.items():
@@ -434,6 +455,17 @@ def _check_promote_registry_step(
             f"promote-floating-tags ({registry_label}): env.{digest_var} must be "
             f"{expected_digest_expr!r}, got {step.env.get(digest_var)!r}"
         )
+    expected_elig_env = {
+        "MINOR_TAG": "${{ steps.eligibility.outputs.minor_tag }}",
+        "PROMOTE_MINOR": "${{ steps.eligibility.outputs.promote_minor }}",
+        "PROMOTE_LATEST": "${{ steps.eligibility.outputs.promote_latest }}",
+    }
+    for env_key, expected_val in expected_elig_env.items():
+        if step.env.get(env_key) != expected_val:
+            errors.append(
+                f"promote-floating-tags ({registry_label}): env.{env_key} must be "
+                f"{expected_val!r}, got {step.env.get(env_key)!r}"
+            )
 
     script = "\n".join(step.run_lines)
     if "^sha256:[0-9a-f]{64}$" not in script:
@@ -447,7 +479,7 @@ def _check_promote_registry_step(
             f"promote-floating-tags ({registry_label}): must inspect and promote from "
             f"{expected_ref}"
         )
-    if f"imagetools inspect --raw \"{expected_ref}\"" not in script:
+    if f'imagetools inspect --raw "{expected_ref}"' not in script:
         errors.append(
             f"promote-floating-tags ({registry_label}): must re-inspect raw manifest "
             f"from {expected_ref}"
@@ -462,18 +494,34 @@ def _check_promote_registry_step(
             f"promote-floating-tags ({registry_label}): must confirm verified digest "
             f"matches ${digest_var}"
         )
-    if f'-t "${repo_var}:${{major}}.${{minor}}"' not in script:
+    if not re.search(
+        rf'if \[ "\$PROMOTE_MINOR" = "true" \]; then\s+tag_args\+=\(-t "\${repo_var}:\$\{{MINOR_TAG\}}"\)\s+fi',
+        script,
+    ):
         errors.append(
-            f"promote-floating-tags ({registry_label}): must create :${{major}}.${{minor}} "
-            "floating tag"
+            f"promote-floating-tags ({registry_label}): must gate -t \"${repo_var}:${{MINOR_TAG}}\" "
+            "on PROMOTE_MINOR=true"
         )
-    if f'-t "${repo_var}:latest"' not in script:
+    if not re.search(
+        rf'if \[ "\$PROMOTE_LATEST" = "true" \]; then\s+tag_args\+=\(-t "\${repo_var}:latest"\)\s+fi',
+        script,
+    ):
         errors.append(
-            f"promote-floating-tags ({registry_label}): must create :latest floating tag"
+            f"promote-floating-tags ({registry_label}): must gate -t \"${repo_var}:latest\" "
+            "on PROMOTE_LATEST=true"
         )
-    if "imagetools create" not in script:
+    if 'if [ "${#tag_args[@]}" -eq 0 ]; then' not in script:
         errors.append(
-            f"promote-floating-tags ({registry_label}): missing `docker buildx imagetools create`"
+            f"promote-floating-tags ({registry_label}): must skip `imagetools create` "
+            "cleanly when no floating aliases are eligible"
+        )
+    if not re.search(
+        rf'docker buildx imagetools create\s+\\\s+"\$\{{tag_args\[@\]\}}"\s+\\\s+"\${repo_var}@\${digest_var}"',
+        script,
+    ):
+        errors.append(
+            f"promote-floating-tags ({registry_label}): `docker buildx imagetools create` "
+            f"must use gated \"${{tag_args[@]}}\" and immutable {expected_ref}"
         )
     if MUTABLE_VERSION_TAG_RE.search(script):
         errors.append(
@@ -521,6 +569,10 @@ def check_workflow(text: str) -> dict[str, JobSpec]:
         bv_script = "\n".join(
             line for step in jobs["build-and-validate"].steps for line in step.run_lines
         )
+        if "tools/release/select-floating-tags.py --self-test" not in bv_script:
+            errors.append(
+                "build-and-validate: must run `tools/release/select-floating-tags.py --self-test`"
+            )
         if "tools/release/check-release-flow.py --self-test" not in bv_script:
             errors.append(
                 "build-and-validate: must run `tools/release/check-release-flow.py --self-test`"
@@ -602,21 +654,81 @@ def check_workflow(text: str) -> dict[str, JobSpec]:
                 "promote-floating-tags: must guard against prereleases with "
                 f"`if: \"{PRERELEASE_GUARD}\"`"
             )
+        conc_group = promo.concurrency.get("group", "")
+        conc_cancel = promo.concurrency.get("cancel-in-progress", "")
+        if not conc_group:
+            errors.append(
+                "promote-floating-tags: must define a cross-ref `concurrency.group` "
+                "to serialize floating-tag promotion across releases"
+            )
+        elif PER_REF_EXPR_RE.search(conc_group):
+            errors.append(
+                "promote-floating-tags: `concurrency.group` must serialize across all "
+                f"release refs (must not depend on github.ref/ref_name/sha): {conc_group!r}"
+            )
+        if conc_cancel != "false":
+            errors.append(
+                "promote-floating-tags: `concurrency.cancel-in-progress` must be `false`, "
+                f"got {conc_cancel!r}"
+            )
+
+        elig_steps = [
+            (idx, s) for idx, s in enumerate(promo.steps) if s.step_id == "eligibility"
+        ]
+        if len(elig_steps) != 1:
+            errors.append(
+                "promote-floating-tags: expected exactly 1 step with `id: eligibility`"
+            )
+            elig_idx = -1
+        else:
+            elig_idx, elig = elig_steps[0]
+            if elig.env.get("GH_TOKEN") != "${{ github.token }}":
+                errors.append(
+                    "promote-floating-tags (eligibility): env.GH_TOKEN must be "
+                    "'${{ github.token }}'"
+                )
+            if elig.env.get("GITHUB_REPO") != "${{ github.repository }}":
+                errors.append(
+                    "promote-floating-tags (eligibility): env.GITHUB_REPO must be "
+                    "'${{ github.repository }}'"
+                )
+            elig_script = "\n".join(elig.run_lines)
+            if 'gh api --paginate --slurp "repos/$GITHUB_REPO/releases?per_page=100"' not in elig_script:
+                errors.append(
+                    "promote-floating-tags (eligibility): must query published releases with "
+                    '`gh api --paginate --slurp "repos/$GITHUB_REPO/releases?per_page=100"`'
+                )
+            if "tools/release/select-floating-tags.py" not in elig_script:
+                errors.append(
+                    "promote-floating-tags (eligibility): must invoke "
+                    "tools/release/select-floating-tags.py"
+                )
+            if '"$GITHUB_OUTPUT"' not in elig_script:
+                errors.append(
+                    "promote-floating-tags (eligibility): must write eligibility outputs "
+                    'to "$GITHUB_OUTPUT"'
+                )
+
         promo_script = "\n".join(line for step in promo.steps for line in step.run_lines)
         if MUTABLE_VERSION_TAG_RE.search(promo_script):
             errors.append(
                 "promote-floating-tags: must promote from immutable @digest, not mutable :$version"
             )
 
-        ghcr_steps = [s for s in promo.steps if "GHCR_DIGEST" in s.env]
-        dh_steps = [s for s in promo.steps if "DOCKERHUB_DIGEST" in s.env]
+        ghcr_steps = [(idx, s) for idx, s in enumerate(promo.steps) if "GHCR_DIGEST" in s.env]
+        dh_steps = [(idx, s) for idx, s in enumerate(promo.steps) if "DOCKERHUB_DIGEST" in s.env]
         if len(ghcr_steps) != 1:
             errors.append(
                 "promote-floating-tags: expected exactly 1 GHCR promotion step with env.GHCR_DIGEST"
             )
         else:
+            ghcr_idx, ghcr_step = ghcr_steps[0]
+            if elig_idx >= 0 and ghcr_idx <= elig_idx:
+                errors.append(
+                    "promote-floating-tags: eligibility step must run before GHCR promotion"
+                )
             _check_promote_registry_step(
-                ghcr_steps[0],
+                ghcr_step,
                 "ghcr",
                 "GHCR_REPO",
                 "GHCR_DIGEST",
@@ -630,13 +742,18 @@ def check_workflow(text: str) -> dict[str, JobSpec]:
                 "promote-floating-tags: expected exactly 1 Docker Hub promotion step with env.DOCKERHUB_DIGEST"
             )
         else:
-            if dh_steps[0].if_expr != "vars.DOCKERHUB_REPOSITORY != ''":
+            dh_idx, dh_step = dh_steps[0]
+            if elig_idx >= 0 and dh_idx <= elig_idx:
+                errors.append(
+                    "promote-floating-tags: eligibility step must run before Docker Hub promotion"
+                )
+            if dh_step.if_expr != "vars.DOCKERHUB_REPOSITORY != ''":
                 errors.append(
                     "promote-floating-tags (dockerhub): must guard optional step with "
                     "`if: vars.DOCKERHUB_REPOSITORY != ''`"
                 )
             _check_promote_registry_step(
-                dh_steps[0],
+                dh_step,
                 "dockerhub",
                 "DOCKERHUB_REPO",
                 "DOCKERHUB_DIGEST",
@@ -778,6 +895,160 @@ def _simulate_dag(
     return state
 
 
+def _run_promote_shell_case(
+    jobs: dict[str, JobSpec],
+    repo_root: pathlib.Path,
+    *,
+    ref_name: str,
+    releases_payload: list,
+    ghcr_tags: dict[str, str],
+    dockerhub_tags: dict[str, str],
+    expect_eligibility_error: bool = False,
+) -> tuple[list[str], dict[str, str], dict[str, str]]:
+    """Execute the real promote-floating-tags step scripts with stubbed gh/docker."""
+    promo = jobs["promote-floating-tags"]
+    elig_step = next(s for s in promo.steps if s.step_id == "eligibility")
+    ghcr_step = next(s for s in promo.steps if "GHCR_DIGEST" in s.env)
+    dh_step = next(s for s in promo.steps if "DOCKERHUB_DIGEST" in s.env)
+
+    manifest_raw = json.dumps(
+        {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [
+                {"digest": "sha256:" + "1" * 64, "platform": {"os": "linux", "architecture": "amd64"}},
+                {"digest": "sha256:" + "2" * 64, "platform": {"os": "linux", "architecture": "arm64", "variant": "v8"}},
+                {"digest": "sha256:" + "3" * 64, "platform": {"os": "linux", "architecture": "arm", "variant": "v7"}},
+            ],
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    manifest_digest = f"sha256:{hashlib.sha256(manifest_raw).hexdigest()}"
+
+    ghcr_repo = "ghcr.io/br0adcast/amnezia-rs"
+    dh_repo = "example/amnezia-rs"
+    updated_ghcr = dict(ghcr_tags)
+    updated_dh = dict(dockerhub_tags)
+
+    with tempfile.TemporaryDirectory(prefix="amnezia-release-flow-") as tmp:
+        tmp_path = pathlib.Path(tmp)
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        releases_json = tmp_path / "releases.json"
+        releases_json.write_text(json.dumps(releases_payload), encoding="utf-8")
+        manifest_path = tmp_path / "manifest.json"
+        manifest_path.write_bytes(manifest_raw)
+        docker_log = tmp_path / "docker.log"
+        gh_output = tmp_path / "github_output"
+        gh_output.write_text("", encoding="utf-8")
+
+        gh_stub = bin_dir / "gh"
+        gh_stub.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            'if [ "$1" = "api" ] && [ "$2" = "--paginate" ] && [ "$3" = "--slurp" ]; then\n'
+            f'  cat "{releases_json}"\n'
+            "  exit 0\n"
+            "fi\n"
+            'echo "unexpected gh invocation: $*" >&2\n'
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        gh_stub.chmod(gh_stub.stat().st_mode | stat.S_IXUSR)
+
+        docker_stub = bin_dir / "docker"
+        docker_stub.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            'if [ "${1:-}" = "buildx" ] && [ "${2:-}" = "imagetools" ] && [ "${3:-}" = "inspect" ] && [ "${4:-}" = "--raw" ]; then\n'
+            f'  cat "{manifest_path}"\n'
+            "  exit 0\n"
+            "fi\n"
+            'if [ "${1:-}" = "buildx" ] && [ "${2:-}" = "imagetools" ] && [ "${3:-}" = "create" ]; then\n'
+            f'  printf "%s\\n" "$*" >> "{docker_log}"\n'
+            "  exit 0\n"
+            "fi\n"
+            'echo "unexpected docker invocation: $*" >&2\n'
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        docker_stub.chmod(docker_stub.stat().st_mode | stat.S_IXUSR)
+
+        base_env = os.environ.copy()
+        base_env["PATH"] = f"{bin_dir}:{base_env.get('PATH', '')}"
+        base_env["GITHUB_REF_NAME"] = ref_name
+        base_env["GITHUB_REPO"] = "br0adcast/amnezia-rs"
+        base_env["GH_TOKEN"] = "stub-token"
+        base_env["GITHUB_OUTPUT"] = str(gh_output)
+
+        elig_res = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", "\n".join(elig_step.run_lines)],
+            cwd=repo_root,
+            env=base_env,
+            capture_output=True,
+            text=True,
+        )
+        if expect_eligibility_error:
+            assert elig_res.returncode != 0, (
+                f"expected eligibility step to fail for {ref_name}, got rc=0"
+            )
+            return ([], updated_ghcr, updated_dh)
+
+        assert elig_res.returncode == 0, (
+            f"eligibility step failed for {ref_name}: {elig_res.stderr}"
+        )
+        outputs: dict[str, str] = {}
+        for line in gh_output.read_text(encoding="utf-8").splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                outputs[k] = v
+
+        for step, repo_key, digest_key, repo_val in (
+            (ghcr_step, "GHCR_REPO", "GHCR_DIGEST", ghcr_repo),
+            (dh_step, "DOCKERHUB_REPO", "DOCKERHUB_DIGEST", dh_repo),
+        ):
+            step_env = base_env.copy()
+            step_env[repo_key] = repo_val
+            step_env[digest_key] = manifest_digest
+            step_env["MINOR_TAG"] = outputs["minor_tag"]
+            step_env["PROMOTE_MINOR"] = outputs["promote_minor"]
+            step_env["PROMOTE_LATEST"] = outputs["promote_latest"]
+            res = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", "\n".join(step.run_lines)],
+                cwd=repo_root,
+                env=step_env,
+                capture_output=True,
+                text=True,
+            )
+            assert res.returncode == 0, (
+                f"promote step {step.name!r} failed for {ref_name}: {res.stderr}"
+            )
+
+        calls = (
+            docker_log.read_text(encoding="utf-8").splitlines()
+            if docker_log.exists()
+            else []
+        )
+        for line in calls:
+            toks = line.split()
+            src = toks[-1]
+            assert src.endswith(f"@{manifest_digest}")
+            idx = 0
+            while idx < len(toks):
+                if toks[idx] == "-t":
+                    target = toks[idx + 1]
+                    repo, tag = target.rsplit(":", 1)
+                    if repo == ghcr_repo:
+                        updated_ghcr[tag] = ref_name
+                    elif repo == dh_repo:
+                        updated_dh[tag] = ref_name
+                    idx += 2
+                else:
+                    idx += 1
+
+        return (calls, updated_ghcr, updated_dh)
+
+
 def _expect_reject(workflow_text: str, desc: str) -> None:
     try:
         check_workflow(workflow_text)
@@ -787,6 +1058,7 @@ def _expect_reject(workflow_text: str, desc: str) -> None:
 
 
 def run_self_test(repo_workflow_path: pathlib.Path) -> None:
+    repo_root = repo_workflow_path.resolve().parents[2]
     real_text = repo_workflow_path.read_text(encoding="utf-8")
     jobs = check_workflow(real_text)
 
@@ -875,6 +1147,77 @@ def run_self_test(repo_workflow_path: pathlib.Path) -> None:
     assert s5.dockerhub_tags["latest"] == prev_digest and s5.dockerhub_tags["0.1"] == prev_digest
     assert "0.2" not in s5.dockerhub_tags
 
+    # 6. Real shell execution of promote-floating-tags steps for retry/backport safety.
+    def _rel(tag: str, *, draft: bool = False, prerelease: bool = False) -> dict:
+        return {"tag_name": tag, "draft": draft, "prerelease": prerelease}
+
+    # 6a. Newest release v0.2.0 updates both :0.2 and :latest on both registries.
+    calls_new, ghcr_new, dh_new = _run_promote_shell_case(
+        jobs,
+        repo_root,
+        ref_name="v0.2.0",
+        releases_payload=[[_rel("v0.1.2"), _rel("v0.2.0")]],
+        ghcr_tags={"0.1": "v0.1.2", "latest": "v0.1.2"},
+        dockerhub_tags={"0.1": "v0.1.2", "latest": "v0.1.2"},
+    )
+    assert len(calls_new) == 2
+    assert ghcr_new == {"0.1": "v0.1.2", "0.2": "v0.2.0", "latest": "v0.2.0"}
+    assert dh_new == {"0.1": "v0.1.2", "0.2": "v0.2.0", "latest": "v0.2.0"}
+
+    # 6b. Retrying older patch v0.1.3 after v0.1.4 was promoted performs ZERO
+    # imagetools writes and preserves both :0.1 and :latest on v0.1.4.
+    calls_old_patch, ghcr_old_patch, dh_old_patch = _run_promote_shell_case(
+        jobs,
+        repo_root,
+        ref_name="v0.1.3",
+        releases_payload=[[_rel("v0.1.2"), _rel("v0.1.3")], [_rel("v0.1.4")]],
+        ghcr_tags={"0.1": "v0.1.4", "latest": "v0.1.4"},
+        dockerhub_tags={"0.1": "v0.1.4", "latest": "v0.1.4"},
+    )
+    assert calls_old_patch == [], f"expected zero registry mutations, got {calls_old_patch}"
+    assert ghcr_old_patch == {"0.1": "v0.1.4", "latest": "v0.1.4"}
+    assert dh_old_patch == {"0.1": "v0.1.4", "latest": "v0.1.4"}
+
+    # 6c. Maintenance backport v0.1.3 after v0.2.0 updates ONLY :0.1 and leaves
+    # :latest pointing at v0.2.0.
+    calls_backport, ghcr_backport, dh_backport = _run_promote_shell_case(
+        jobs,
+        repo_root,
+        ref_name="v0.1.3",
+        releases_payload=[[_rel("v0.1.2"), _rel("v0.1.3"), _rel("v0.2.0")]],
+        ghcr_tags={"0.1": "v0.1.2", "0.2": "v0.2.0", "latest": "v0.2.0"},
+        dockerhub_tags={"0.1": "v0.1.2", "0.2": "v0.2.0", "latest": "v0.2.0"},
+    )
+    assert len(calls_backport) == 2
+    assert all(":latest" not in c for c in calls_backport)
+    assert ghcr_backport == {"0.1": "v0.1.3", "0.2": "v0.2.0", "latest": "v0.2.0"}
+    assert dh_backport == {"0.1": "v0.1.3", "0.2": "v0.2.0", "latest": "v0.2.0"}
+
+    # 6d. Retrying v0.1.2 after v0.1.3 backport and v0.2.0 performs ZERO writes.
+    calls_stale, ghcr_stale, dh_stale = _run_promote_shell_case(
+        jobs,
+        repo_root,
+        ref_name="v0.1.2",
+        releases_payload=[[_rel("v0.1.2"), _rel("v0.1.3"), _rel("v0.2.0")]],
+        ghcr_tags={"0.1": "v0.1.3", "0.2": "v0.2.0", "latest": "v0.2.0"},
+        dockerhub_tags={"0.1": "v0.1.3", "0.2": "v0.2.0", "latest": "v0.2.0"},
+    )
+    assert calls_stale == []
+    assert ghcr_stale == {"0.1": "v0.1.3", "0.2": "v0.2.0", "latest": "v0.2.0"}
+    assert dh_stale == {"0.1": "v0.1.3", "0.2": "v0.2.0", "latest": "v0.2.0"}
+
+    # 6e. Unpublished draft target fails closed with zero registry writes.
+    calls_draft, _, _ = _run_promote_shell_case(
+        jobs,
+        repo_root,
+        ref_name="v0.2.0",
+        releases_payload=[[_rel("v0.1.2"), _rel("v0.2.0", draft=True)]],
+        ghcr_tags={"0.1": "v0.1.2", "latest": "v0.1.2"},
+        dockerhub_tags={"0.1": "v0.1.2", "latest": "v0.1.2"},
+        expect_eligibility_error=True,
+    )
+    assert calls_draft == []
+
     # Negative parser tests on mutations of the real workflow.
     bad_floating_in_publish = real_text.replace(
         '          echo "digest=$digest" >> "$GITHUB_OUTPUT"\n',
@@ -903,6 +1246,54 @@ def run_self_test(repo_workflow_path: pathlib.Path) -> None:
     assert bad_missing_prerelease_guard != real_text
     _expect_reject(
         bad_missing_prerelease_guard, "promote-floating-tags omitting prerelease if guard"
+    )
+
+    bad_missing_concurrency = real_text.replace(
+        "    concurrency:\n      group: release-promote-floating-tags\n      cancel-in-progress: false\n",
+        "",
+        1,
+    )
+    assert bad_missing_concurrency != real_text
+    _expect_reject(
+        bad_missing_concurrency, "promote-floating-tags omitting cross-ref concurrency"
+    )
+
+    bad_per_ref_concurrency = real_text.replace(
+        "      group: release-promote-floating-tags\n",
+        "      group: release-promote-${{ github.ref }}\n",
+        1,
+    )
+    assert bad_per_ref_concurrency != real_text
+    _expect_reject(
+        bad_per_ref_concurrency, "promote-floating-tags using per-ref concurrency group"
+    )
+
+    bad_cancel_in_progress = real_text.replace(
+        "    concurrency:\n      group: release-promote-floating-tags\n      cancel-in-progress: false\n",
+        "    concurrency:\n      group: release-promote-floating-tags\n      cancel-in-progress: true\n",
+        1,
+    )
+    assert bad_cancel_in_progress != real_text
+    _expect_reject(
+        bad_cancel_in_progress, "promote-floating-tags setting cancel-in-progress: true"
+    )
+
+    bad_missing_eligibility = real_text.replace("id: eligibility", "id: other", 1)
+    assert bad_missing_eligibility != real_text
+    _expect_reject(
+        bad_missing_eligibility, "promote-floating-tags missing eligibility step"
+    )
+
+    bad_unconditional_latest = real_text.replace(
+        '            "${tag_args[@]}" \\\n'
+        '            "$GHCR_REPO@$GHCR_DIGEST"',
+        '            -t "$GHCR_REPO:latest" \\\n'
+        '            "$GHCR_REPO@$GHCR_DIGEST"',
+        1,
+    )
+    assert bad_unconditional_latest != real_text
+    _expect_reject(
+        bad_unconditional_latest, "promote-floating-tags updating :latest unconditionally"
     )
 
     bad_mutable_tag_promote = real_text.replace(
@@ -946,7 +1337,8 @@ def main() -> None:
         sys.exit(1)
 
     print(
-        f"ok: {args.workflow} enforces 5-job draft-first flow and digest-verified floating-tag promotion"
+        f"ok: {args.workflow} enforces 5-job staged draft-first flow and serialized, "
+        "eligibility-gated floating-tag promotion"
     )
 
 
