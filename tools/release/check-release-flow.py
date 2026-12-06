@@ -17,9 +17,10 @@ Checks:
      published releases (`isDraft != "true"`), while `finalize-release`
      publishes idempotently with `--draft=false`.
   6. Cross-ref serialized, non-regressing promotion: `promote-floating-tags`
-     uses a cross-ref concurrency group (`cancel-in-progress: false`), queries
-     published stable GitHub Releases via `tools/release/select-floating-tags.py`,
-     and gates `:X.Y` and `:latest` updates independently per alias.
+     uses a cross-ref concurrency group (`cancel-in-progress: false`,
+     `queue: max`), queries published stable GitHub Releases via
+     `tools/release/select-floating-tags.py`, and gates `:X.Y` and `:latest`
+     updates independently per alias.
 
 Usage:
     python3 tools/release/check-release-flow.py
@@ -656,6 +657,7 @@ def check_workflow(text: str) -> dict[str, JobSpec]:
             )
         conc_group = promo.concurrency.get("group", "")
         conc_cancel = promo.concurrency.get("cancel-in-progress", "")
+        conc_queue = promo.concurrency.get("queue", "")
         if not conc_group:
             errors.append(
                 "promote-floating-tags: must define a cross-ref `concurrency.group` "
@@ -670,6 +672,11 @@ def check_workflow(text: str) -> dict[str, JobSpec]:
             errors.append(
                 "promote-floating-tags: `concurrency.cancel-in-progress` must be `false`, "
                 f"got {conc_cancel!r}"
+            )
+        if conc_queue != "max":
+            errors.append(
+                "promote-floating-tags: `concurrency.queue` must be `max` so competing "
+                f"release promotions queue sequentially instead of canceling pending runs, got {conc_queue!r}"
             )
 
         elig_steps = [
@@ -1249,7 +1256,7 @@ def run_self_test(repo_workflow_path: pathlib.Path) -> None:
     )
 
     bad_missing_concurrency = real_text.replace(
-        "    concurrency:\n      group: release-promote-floating-tags\n      cancel-in-progress: false\n",
+        "    concurrency:\n      group: release-promote-floating-tags\n      cancel-in-progress: false\n      queue: max\n",
         "",
         1,
     )
@@ -1269,13 +1276,33 @@ def run_self_test(repo_workflow_path: pathlib.Path) -> None:
     )
 
     bad_cancel_in_progress = real_text.replace(
-        "    concurrency:\n      group: release-promote-floating-tags\n      cancel-in-progress: false\n",
-        "    concurrency:\n      group: release-promote-floating-tags\n      cancel-in-progress: true\n",
+        "    concurrency:\n      group: release-promote-floating-tags\n      cancel-in-progress: false\n      queue: max\n",
+        "    concurrency:\n      group: release-promote-floating-tags\n      cancel-in-progress: true\n      queue: max\n",
         1,
     )
     assert bad_cancel_in_progress != real_text
     _expect_reject(
         bad_cancel_in_progress, "promote-floating-tags setting cancel-in-progress: true"
+    )
+
+    bad_missing_queue_max = real_text.replace(
+        "      cancel-in-progress: false\n      queue: max\n",
+        "      cancel-in-progress: false\n",
+        1,
+    )
+    assert bad_missing_queue_max != real_text
+    _expect_reject(
+        bad_missing_queue_max, "promote-floating-tags omitting concurrency queue: max"
+    )
+
+    bad_queue_single = real_text.replace(
+        "      queue: max\n",
+        "      queue: single\n",
+        1,
+    )
+    assert bad_queue_single != real_text
+    _expect_reject(
+        bad_queue_single, "promote-floating-tags using concurrency queue: single"
     )
 
     bad_missing_eligibility = real_text.replace("id: eligibility", "id: other", 1)
