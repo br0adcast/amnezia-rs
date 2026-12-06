@@ -163,12 +163,14 @@ jobs:
       - name: Third-party notices are current
         run: bash tools/release/notices.sh --check
 
-      - name: Execute aarch64 NEON stitched assembly tests (QEMU)
+      - name: Execute aarch64 and armv7 unit and golden tests (QEMU)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-user
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER=qemu-aarch64 \
-            cargo test --locked --target aarch64-unknown-linux-musl --lib crypto::
+            cargo test --locked --target aarch64-unknown-linux-musl --lib --test golden
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUNNER=qemu-arm \
+            cargo test --locked --target armv7-unknown-linux-musleabihf --lib --test golden
 
       - name: Cross-arch static musl binaries
         run: |
