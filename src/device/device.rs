@@ -2875,14 +2875,32 @@ mod peer_handles {
         );
     }
 
+    /// Expected raw OS error from `UdpBind::non_socket_for_test().set_mark(...)`:
+    /// native Linux checks the fd first and returns `ENOTSOCK`; `qemu-user`
+    /// intercepts unsupported `SO_MARK` in `do_setsockopt` before invoking the
+    /// host syscall and returns `ENOPROTOOPT`.
+    fn expected_non_socket_set_mark_errno() -> i32 {
+        let errno = UdpBind::non_socket_for_test()
+            .set_mark(1)
+            .unwrap_err()
+            .raw_os_error()
+            .expect("non-socket set_mark must return an OS error");
+        assert!(
+            matches!(errno, libc::ENOTSOCK | libc::ENOPROTOOPT),
+            "unexpected non-socket set_mark errno: {errno}"
+        );
+        errno
+    }
+
     #[test]
     fn ipc_set_fwmark_failure_preserves_existing_fwmark() {
+        let expected_errno = expected_non_socket_set_mark_errno();
         let mut device = Device::new(None, Some(UdpBind::non_socket_for_test()), Logger::new());
         device.up().unwrap();
         assert_eq!(device.ipc_fwmark(), 0);
 
         let err = device.ipc_set_fwmark(0x1234).unwrap_err();
-        assert_eq!(err.raw_os_error(), Some(libc::ENOTSOCK));
+        assert_eq!(err.raw_os_error(), Some(expected_errno));
         assert_eq!(device.ipc_fwmark(), 0);
     }
 
@@ -2990,12 +3008,13 @@ mod peer_handles {
         let _ = port2;
 
         // 3. Pre-existing bind + fwmark configured while Down must be applied on up().
+        let expected_errno = expected_non_socket_set_mark_errno();
         let mut device3 = Device::new(None, Some(UdpBind::non_socket_for_test()), Logger::new());
         device3.ipc_set_fwmark(0x55).unwrap();
         let err = device3.up().unwrap_err();
         assert_eq!(
             err.raw_os_error(),
-            Some(libc::ENOTSOCK),
+            Some(expected_errno),
             "Device::up() must apply Down-configured fwmark to pre-existing bind"
         );
         assert!(device3.is_down(), "failed up() must roll back to Down");
