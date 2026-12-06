@@ -68,6 +68,19 @@ pub(crate) fn volatile_zero(buf: &mut [u8]) {
     unsafe { volatile_zero_raw(ptr, len) };
 }
 
+/// Overwrites every byte of `buf` with `0` using volatile writes so the
+/// compiler cannot dead-store-eliminate secret wiping of uninitialized/partial
+/// output buffers.
+#[inline(never)]
+pub(crate) fn volatile_zero_uninit(buf: &mut [core::mem::MaybeUninit<u8>]) {
+    let ptr = buf.as_mut_ptr().cast::<u8>();
+    let len = buf.len();
+    // SAFETY: `ptr..ptr + len` is valid for writes and exclusively borrowed via
+    // `&mut [MaybeUninit<u8>]`; `volatile_zero_raw` only writes zeros and never
+    // reads from the buffer.
+    unsafe { volatile_zero_raw(ptr, len) };
+}
+
 /// Overwrites every initialized byte of `s` with `0` using volatile writes and
 /// clears its length.
 #[inline(never)]

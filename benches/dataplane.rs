@@ -7,7 +7,9 @@ use std::hint::black_box;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
-use amnezia_rs::awg::hdrprot::{protect, unprotect, HeaderProtectionCipher};
+use amnezia_rs::awg::hdrprot::{
+    apply_batch_16, keystream_blocks_x4, protect, unprotect, HeaderProtectionCipher,
+};
 use amnezia_rs::awg::obfchain::ObfChain;
 use amnezia_rs::conn::Endpoint;
 use amnezia_rs::crypto::{ChaCha20Poly1305Cipher, HeaderCipherKey, PublicKey, TAG_SIZE};
@@ -317,6 +319,17 @@ fn main() {
                 .unwrap();
         });
 
+        if size == 1420 {
+            let mut plain = Vec::with_capacity(size);
+            run!("aead/stitched_open_into_vec_1420B", Some(size), |_| {
+                plain.clear();
+                stitched
+                    .open_into_vec(&mut plain, &nonce_base, &aad, black_box(&ct))
+                    .unwrap();
+                black_box(&plain);
+            });
+        }
+
         run!(name_new_in_place, Some(size), |i| {
             let mut n = nonce_base;
             n[4..12].copy_from_slice(&i.to_le_bytes());
@@ -374,6 +387,23 @@ fn main() {
     });
     run!("hdrprot/protect_disabled_zero_key_16B", Some(16), |_| {
         protect(&hp_zero, &salt, black_box(&mut hp_hdr16));
+    });
+    run!("hdrprot/keystream_block_64B", Some(64), |_| {
+        black_box(hp_cip.keystream_block());
+    });
+    let salts4 = [[0x11u8; 12], [0x22u8; 12], [0x33u8; 12], [0x44u8; 12]];
+    let salt_refs = [&salts4[0], &salts4[1], &salts4[2], &salts4[3]];
+    let mut hp_hdrs4 = [[0xabu8; 16]; 4];
+    run!("hdrprot/apply_batch_16x4", Some(64), |_| {
+        let [h0, h1, h2, h3] = &mut hp_hdrs4;
+        apply_batch_16(
+            &hp_key,
+            salt_refs,
+            [black_box(h0), black_box(h1), black_box(h2), black_box(h3)],
+        );
+    });
+    run!("hdrprot/keystream_blocks_64x4", Some(256), |_| {
+        black_box(keystream_blocks_x4(&hp_key, salt_refs));
     });
 
     // AWG ObfChain (I1..I5 from tests/interop/awg-config.a plus <d>/<ds>)
