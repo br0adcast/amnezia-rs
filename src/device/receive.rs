@@ -45,7 +45,7 @@ use super::noise::{
     MESSAGE_TRANSPORT_TYPE, MESSAGE_UNKNOWN_TYPE,
 };
 use super::peer::{max_udp_window, Keypair, Peer, REJECT_AFTER_MESSAGES};
-use super::pool::Pool;
+use super::pool::{Pool, Task};
 use super::send::{unix_now_nanos, IPV4_HEADER_LEN, IPV6_HEADER_LEN};
 
 /// IPv4 source offset (`IPv4offsetSrc`).
@@ -243,11 +243,10 @@ pub(super) fn recv_batched<S: Sink>(
                 sink.receive_ok(family);
                 let now = Instant::now();
                 for index in 0..count {
-                    let segment = batch.segment_size(index);
                     // A slot the kernel filled with an address family this
                     // build cannot represent is dropped, as it would be by the
                     // single-datagram path.
-                    if let Some((payload, endpoint)) = batch.slot_mut(index) {
+                    if let Some((payload, endpoint, segment)) = batch.slot_mut_with_segment(index) {
                         if segment == 0 || segment >= payload.len() {
                             handle_datagram(
                                 sink,
@@ -516,6 +515,7 @@ where
         params,
         logger,
         packet,
+        None,
         || None,
         has_active_keypair,
         |_| false,
@@ -528,6 +528,7 @@ fn unmask_with_disambiguator<M, K, H, A>(
     params: &AwgParams,
     logger: Logger,
     packet: &mut [u8],
+    precomputed_ks: Option<&[u8; 64]>,
     latest_mac1_key: M,
     mut has_active_keypair: K,
     has_handshake_index: H,
@@ -549,21 +550,29 @@ where
     // un-XORed below take the keystream from its start as well, so one block
     // serves both whenever they fit in it, as a transport header always does.
     let hp_enabled = !params.header_protection_key.is_zero();
-    let mut keystream = if hp_enabled {
-        let mut buf = crate::util::ZeroizeGuard::new([0u8; 64]);
-        hdrprot::fill_keystream_from_pad(&params.header_protection_key, packet, &mut buf)
-            .then_some(buf)
+    let owned_ks: crate::util::ZeroizeGuard<[u8; 64]>;
+    let ks_ref: Option<&[u8; 64]> = if hp_enabled {
+        if let Some(ks) = precomputed_ks {
+            Some(ks)
+        } else {
+            let mut buf = crate::util::ZeroizeGuard::new([0u8; 64]);
+            if hdrprot::fill_keystream_from_pad(&params.header_protection_key, packet, &mut buf) {
+                owned_ks = buf;
+                Some(&*owned_ks)
+            } else {
+                None
+            }
+        }
     } else {
         None
     };
-    let type_hash: &[u8; 4] = match &keystream {
+    let type_hash: &[u8; 4] = match ks_ref {
         Some(ks) => ks[..4].try_into().unwrap(),
         None => &[0u8; 4],
     };
 
     let is_transport = packet.len() >= params.s4 as usize + MESSAGE_TRANSPORT_SIZE
         && type_in(packet, type_hash, params.s4, params.h4);
-    let ks_ref = keystream.as_deref();
     let (candidates, exact_count, count) = collect_handshake_candidates(params, packet, type_hash);
 
     let (msg_size, msg_type, padding) = if exact_count > 0 {
@@ -637,7 +646,7 @@ where
         if end <= packet.len() {
             // Applying a fresh keystream over `[0..end)` equals Go's
             // `applyHash` on `[0..4)` plus the continued stream on `[4..end)`.
-            if let Some(ks) = keystream.as_mut() {
+            if let Some(ks) = ks_ref {
                 if end - padding <= ks.len() {
                     let fields = &mut packet[padding..end];
                     for (byte, key) in fields.iter_mut().zip(ks.iter()) {
@@ -667,15 +676,25 @@ where
     Some(Datagram::Handshake(msg_type, padding..padding + msg_size))
 }
 
-/// Zero-allocation wrapper around [`unmask_with_disambiguator`] that borrows
-/// `snapshot` directly on the hot path and refreshes `snapshot` at most once
-/// (via the lock-free `snapshot_gen` check in worker mode) on a rare ambiguity
-/// miss.
 fn unmask<S: Sink>(
     sink: &mut S,
     snapshot: &mut Arc<Snapshot>,
     logger: Logger,
     packet: &mut [u8],
+) -> Option<Datagram> {
+    unmask_with_ks(sink, snapshot, logger, packet, None)
+}
+
+/// Zero-allocation wrapper around [`unmask_with_disambiguator`] that borrows
+/// `snapshot` directly on the hot path, accepts an optional precomputed 64-byte
+/// header-protection keystream, and refreshes `snapshot` at most once (via the
+/// lock-free `snapshot_gen` check in worker mode) on a rare ambiguity miss.
+fn unmask_with_ks<S: Sink>(
+    sink: &mut S,
+    snapshot: &mut Arc<Snapshot>,
+    logger: Logger,
+    packet: &mut [u8],
+    precomputed_ks: Option<&[u8; 64]>,
 ) -> Option<Datagram> {
     let mut refreshed: Option<Arc<Snapshot>> = None;
     let kind = {
@@ -703,6 +722,7 @@ fn unmask<S: Sink>(
             snap.params(),
             logger,
             packet,
+            precomputed_ks,
             || {
                 let mut guard = sink_cell.borrow_mut();
                 let (sink, refreshed) = &mut *guard;
@@ -908,6 +928,46 @@ fn finish_transport<S: Sink>(
     finish_transport_validated(sink, snapshot, io, session, endpoint, now, plain, gso);
 }
 
+/// Classifies a decrypted transport payload as keepalive or IP packet and
+/// checks allowed-IP routing. Returns `(data_received, tun_len)`.
+fn classify_transport_payload(
+    snapshot: &Snapshot,
+    logger: Logger,
+    peer_key: &PublicKey,
+    plain: &[u8],
+) -> (bool, Option<usize>) {
+    // Keepalive = empty payload or a zero first byte; otherwise route to TUN.
+    // `dataPacketReceived` is set for any non-keepalive packet *before* the
+    // version/allowed-IP checks (`receive.go:523-527`).
+    let is_keepalive = plain.is_empty() || plain[0] == 0;
+    if is_keepalive {
+        logger.verbosef(format_args!(
+            "{} - Receiving keepalive packet",
+            super::peer::PeerName(peer_key)
+        ));
+        return (false, None);
+    }
+    let mut tun_len = None;
+    if let Some((src, length)) = ip_src_and_len(plain) {
+        if snapshot.route(src) == Some(*peer_key) {
+            tun_len = Some(length);
+        } else {
+            logger.verbosef(format_args!(
+                "{} packet with disallowed source address from {}",
+                if src.is_ipv4() { "IPv4" } else { "IPv6" },
+                super::peer::PeerName(peer_key)
+            ));
+        }
+    } else if !matches!(plain[0] >> 4, 4 | 6) {
+        // Go drops a v4 or v6 packet of a bad length without a word.
+        logger.verbosef(format_args!(
+            "Packet with invalid IP version from {}",
+            super::peer::PeerName(peer_key)
+        ));
+    }
+    (true, tun_len)
+}
+
 /// Completes a transport packet whose anti-replay counter has already been
 /// accepted under [`Keypair::replay_filter`].
 #[allow(clippy::too_many_arguments)]
@@ -938,37 +998,7 @@ fn finish_transport_validated<S: Sink>(
         confirmed = true;
     }
 
-    // Keepalive = empty payload or a zero first byte; otherwise route to TUN.
-    // `dataPacketReceived` is set for any non-keepalive packet *before* the
-    // version/allowed-IP checks (`receive.go:523-527`).
-    let is_keepalive = plain.is_empty() || plain[0] == 0;
-    let mut tun_len: Option<usize> = None;
-    let mut data_received = false;
-    if !is_keepalive {
-        data_received = true;
-        if let Some((src, length)) = ip_src_and_len(plain) {
-            if snapshot.route(src) == Some(*peer_key) {
-                tun_len = Some(length);
-            } else {
-                io.logger.verbosef(format_args!(
-                    "{} packet with disallowed source address from {}",
-                    if src.is_ipv4() { "IPv4" } else { "IPv6" },
-                    super::peer::PeerName(peer_key)
-                ));
-            }
-        } else if !matches!(plain[0] >> 4, 4 | 6) {
-            // Go drops a v4 or v6 packet of a bad length without a word.
-            io.logger.verbosef(format_args!(
-                "Packet with invalid IP version from {}",
-                super::peer::PeerName(peer_key)
-            ));
-        }
-    } else {
-        io.logger.verbosef(format_args!(
-            "{} - Receiving keepalive packet",
-            super::peer::PeerName(peer_key)
-        ));
-    }
+    let (data_received, tun_len) = classify_transport_payload(snapshot, io.logger, peer_key, plain);
 
     let decrypted_len = plain.len();
     let s4 = snapshot.params().s4;
@@ -1192,16 +1222,18 @@ const PLAINS_KEPT_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const RX_PARK_LIMIT: Duration = Duration::from_millis(10);
 
 /// A transport message waiting to be opened, referencing its resolved
-/// [`SessionEntry`] by index into the batch's shared session table so no
-/// per-packet `Arc` clones cross threads.
+/// [`SessionEntry`] and deduplicated [`Endpoint`] by index into the batch's
+/// tables so no per-packet `Arc` or `Endpoint` clones cross threads.
 struct OpenItem {
-    session: usize,
     counter: u64,
-    endpoint: Endpoint,
-    now: Instant,
-    slot: usize,
-    content: Range<usize>,
+    content_start: u32,
+    content_len: u32,
+    session: u32,
+    endpoint: u16,
+    slot: u16,
 }
+
+const _: () = assert!(core::mem::size_of::<OpenItem>() == 24);
 
 type SessionTable = Arc<Vec<SessionEntry>>;
 
@@ -1218,12 +1250,14 @@ fn open_items(
     opened: &mut [(bool, Vec<u8>)],
 ) {
     for (item, (ok, plain)) in items.iter().zip(opened.iter_mut()) {
+        let start = item.content_start as usize;
+        let end = start + item.content_len as usize;
         let content = batch
-            .payload(item.slot)
-            .and_then(|payload| payload.get(item.content.clone()));
+            .payload(item.slot as usize)
+            .and_then(|payload| payload.get(start..end));
         *ok = content.is_some_and(|content| {
             open_transport(
-                &sessions[item.session].keypair,
+                &sessions[item.session as usize].keypair,
                 item.counter,
                 content,
                 plain,
@@ -1258,7 +1292,13 @@ struct OpenJob {
 /// Wrapper for a submitted [`OpenJob`] that guarantees [`OpenJob::finish`]
 /// runs even if the pool worker unwinds on panic or drops the task unrun, so
 /// [`RxWriter`] can never stall waiting for the job or leak the `RecvBatch`.
-struct OpenTask(Arc<OpenJob>);
+pub(super) struct OpenTask(Arc<OpenJob>);
+
+impl OpenTask {
+    pub(super) fn run(self) {
+        self.0.open();
+    }
+}
 
 impl Drop for OpenTask {
     fn drop(&mut self) {
@@ -1319,6 +1359,8 @@ enum OpenBatch {
     /// no `OpenJob`, and no per-job `Mutex` allocations.
     Inline {
         sessions: Vec<SessionEntry>,
+        endpoints: Vec<Endpoint>,
+        now: Instant,
         snapshot: Arc<Snapshot>,
         items: Vec<OpenItem>,
         opened: Vec<(bool, Vec<u8>)>,
@@ -1328,6 +1370,8 @@ enum OpenBatch {
     Pooled {
         batch: Arc<RecvBatch>,
         sessions: SessionTable,
+        endpoints: Vec<Endpoint>,
+        now: Instant,
         snapshot: Arc<Snapshot>,
         jobs: Vec<Arc<OpenJob>>,
         /// How many jobs, from the first, are finished already.
@@ -1335,8 +1379,9 @@ enum OpenBatch {
     },
 }
 
-/// Finishes opened messages in order, validating counters per contiguous run on
-/// the same keypair and keeping their buffers.
+/// Finishes opened messages in order, validating counters and batching peer
+/// accounting/endpoint updates per contiguous run on the same keypair while
+/// keeping their buffers.
 #[allow(clippy::too_many_arguments)]
 fn finish_opened<S: Sink>(
     sink: &mut S,
@@ -1345,16 +1390,21 @@ fn finish_opened<S: Sink>(
     plains: &mut Vec<Vec<u8>>,
     snapshot: &Snapshot,
     sessions: &[SessionEntry],
+    endpoints: &[Endpoint],
+    now: Instant,
     items: &[OpenItem],
     mut opened: Vec<(bool, Vec<u8>)>,
 ) {
+    let s4 = snapshot.params().s4;
+    let window_cap = max_udp_window(io.tun.map(|tun| tun.mtu()), snapshot.params());
+
     // Acquire the anti-replay filter lock once per contiguous run sharing a
     // session instead of locking/unlocking per packet.
     let mut i = 0;
     while i < items.len() {
-        let session_idx = items[i].session;
+        let session_idx = items[i].session as usize;
         let mut end = i + 1;
-        while end < items.len() && items[end].session == session_idx {
+        while end < items.len() && items[end].session as usize == session_idx {
             end += 1;
         }
         if opened[i..end].iter().any(|(ok, _)| *ok) {
@@ -1367,24 +1417,89 @@ fn finish_opened<S: Sink>(
         }
         i = end;
     }
-    for (item, (ok, plain)) in items.iter().zip(opened) {
-        if ok {
-            finish_transport_validated(
-                sink,
-                snapshot,
-                io,
-                &sessions[item.session],
-                &item.endpoint,
-                item.now,
-                &plain,
-                gso,
-            );
+
+    let mut opened_iter = opened.into_iter();
+    let mut i = 0;
+    while i < items.len() {
+        let session_idx = items[i].session as usize;
+        let mut end = i + 1;
+        while end < items.len() && items[end].session as usize == session_idx {
+            end += 1;
         }
-        plains.push(plain);
+        let session = &sessions[session_idx];
+        let peer = &session.peer;
+        let peer_key = &session.peer_key;
+        let mut checked_incoming = false;
+        let mut last_ep_idx: Option<u16> = None;
+        let mut run_rx_bytes: u64 = 0;
+        let mut run_max_window: u32 = 0;
+
+        for (item, (ok, plain)) in items[i..end].iter().zip((&mut opened_iter).take(end - i)) {
+            if !ok {
+                plains.push(plain);
+                continue;
+            }
+
+            let mut confirmed = false;
+            if !checked_incoming {
+                checked_incoming = true;
+                if let Some(removed) = peer.received_with_keypair(session.receiver) {
+                    peer.set_endpoint_ref(&endpoints[item.endpoint as usize]);
+                    last_ep_idx = Some(item.endpoint);
+                    sink.keypair_confirmed(peer_key, removed, unix_now_nanos());
+                    confirmed = true;
+                }
+            }
+
+            if last_ep_idx != Some(item.endpoint) {
+                if run_max_window > 0 {
+                    peer.grow_udp_window_bounded(run_max_window, window_cap);
+                    run_max_window = 0;
+                }
+                peer.set_endpoint_ref(&endpoints[item.endpoint as usize]);
+                last_ep_idx = Some(item.endpoint);
+            }
+
+            let (data_received, tun_len) =
+                classify_transport_payload(snapshot, io.logger, peer_key, &plain);
+
+            run_rx_bytes += (plain.len() + MESSAGE_TRANSPORT_SIZE) as u64;
+            run_max_window = run_max_window
+                .max(((plain.len() + MESSAGE_TRANSPORT_HEADER_SIZE) as u32).saturating_add(s4));
+
+            if let Some(length) = tun_len {
+                // Straight out of the decryption buffer: no second copy.
+                write_to_tun(sink, io, &plain[..length], gso);
+            }
+
+            if confirmed {
+                if run_rx_bytes > 0 {
+                    peer.add_rx_bytes(run_rx_bytes);
+                    run_rx_bytes = 0;
+                }
+                if run_max_window > 0 {
+                    peer.grow_udp_window_bounded(run_max_window, window_cap);
+                    run_max_window = 0;
+                }
+            }
+
+            sink.transport_received(peer_key, now, data_received, confirmed);
+            plains.push(plain);
+        }
+
+        if run_rx_bytes > 0 {
+            peer.add_rx_bytes(run_rx_bytes);
+        }
+        if run_max_window > 0 {
+            peer.grow_udp_window_bounded(run_max_window, window_cap);
+        }
+
+        i = end;
     }
 }
 
 /// Finishes one opened pooled job's messages in order.
+#[allow(clippy::too_many_arguments)]
 fn finish_job<S: Sink>(
     sink: &mut S,
     io: RxIo<'_>,
@@ -1392,11 +1507,13 @@ fn finish_job<S: Sink>(
     plains: &mut Vec<Vec<u8>>,
     snapshot: &Snapshot,
     sessions: &[SessionEntry],
+    endpoints: &[Endpoint],
+    now: Instant,
     job: &OpenJob,
 ) {
     let opened = std::mem::take(&mut *job.opened.lock().unwrap_or_else(PoisonError::into_inner));
     finish_opened(
-        sink, io, gso, plains, snapshot, sessions, &job.items, opened,
+        sink, io, gso, plains, snapshot, sessions, endpoints, now, &job.items, opened,
     );
 }
 
@@ -1611,6 +1728,8 @@ impl RxReader {
         batch: RecvBatch,
         items: Vec<OpenItem>,
         sessions: Vec<SessionEntry>,
+        endpoints: Vec<Endpoint>,
+        now: Instant,
         snapshot: Arc<Snapshot>,
     ) {
         if items.is_empty() {
@@ -1634,6 +1753,8 @@ impl RxReader {
             self.spare = Some(batch);
             OpenBatch::Inline {
                 sessions,
+                endpoints,
+                now,
                 snapshot,
                 items,
                 opened,
@@ -1665,6 +1786,8 @@ impl RxReader {
             OpenBatch::Pooled {
                 batch,
                 sessions,
+                endpoints,
+                now,
                 snapshot,
                 jobs,
                 finished: 0,
@@ -1700,8 +1823,7 @@ impl RxReader {
             wanted: AtomicBool::new(false),
             writer,
         });
-        let task = OpenTask(Arc::clone(&job));
-        self.pool.submit(Box::new(move || task.0.open()));
+        self.pool.submit(Task::Open(OpenTask(Arc::clone(&job))));
         job
     }
 
@@ -1808,6 +1930,8 @@ impl RxWriter {
                 OpenBatch::Inline { .. } => {
                     let Some(OpenBatch::Inline {
                         sessions,
+                        endpoints,
+                        now,
                         snapshot,
                         items,
                         opened,
@@ -1822,6 +1946,8 @@ impl RxWriter {
                         &mut self.plains,
                         &snapshot,
                         &sessions,
+                        &endpoints,
+                        now,
                         &items,
                         opened,
                     );
@@ -1830,6 +1956,8 @@ impl RxWriter {
                 OpenBatch::Pooled {
                     snapshot,
                     sessions,
+                    endpoints,
+                    now,
                     jobs,
                     finished,
                     ..
@@ -1843,6 +1971,8 @@ impl RxWriter {
                             &mut self.plains,
                             snapshot,
                             sessions,
+                            endpoints,
+                            *now,
                             job,
                         );
                         *finished += 1;
@@ -1949,6 +2079,309 @@ impl RxWriter {
     }
 }
 
+/// Unmasks and classifies one packet within a slot for [`recv_pipelined`],
+/// optionally reusing a precomputed 64-byte header-protection keystream.
+#[allow(clippy::too_many_arguments)]
+fn process_pipelined_packet<S: Sink>(
+    sink: &mut S,
+    snapshot: &mut Arc<Snapshot>,
+    logger: Logger,
+    packet: &mut [u8],
+    at: usize,
+    precomputed_ks: Option<&[u8; 64]>,
+    sessions: &mut Vec<SessionEntry>,
+    endpoint: &Endpoint,
+    endpoint_idx: u16,
+    slot_idx: u16,
+    now: Instant,
+    expire: &mut Duration,
+    items: &mut Vec<OpenItem>,
+) {
+    match unmask_with_ks(sink, snapshot, logger, packet, precomputed_ks) {
+        Some(Datagram::Transport(offset)) => {
+            let message = &packet[offset..];
+            let Some((receiver, counter)) = parse_transport_header(message) else {
+                return;
+            };
+            let session_idx =
+                if let Some(pos) = sessions.iter().rposition(|s| s.receiver == receiver) {
+                    if now.saturating_duration_since(sessions[pos].keypair.created()) >= *expire {
+                        return;
+                    }
+                    pos
+                } else {
+                    let prev_ptr = Arc::as_ptr(snapshot);
+                    let Some(entry) = resolve_session(sink, snapshot, receiver, now) else {
+                        return;
+                    };
+                    if Arc::as_ptr(snapshot) != prev_ptr {
+                        *expire = snapshot.params().keychain_expire_time();
+                    }
+                    sessions.push(entry);
+                    sessions.len() - 1
+                };
+            items.push(OpenItem {
+                counter,
+                content_start: (at + offset + MESSAGE_TRANSPORT_OFFSET_CONTENT) as u32,
+                content_len: (packet.len() - offset - MESSAGE_TRANSPORT_OFFSET_CONTENT) as u32,
+                session: session_idx as u32,
+                endpoint: endpoint_idx,
+                slot: slot_idx,
+            });
+        }
+        Some(Datagram::Handshake(msg_type, range)) => {
+            sink.handshake_message(
+                msg_type,
+                &packet[range],
+                packet.len(),
+                endpoint.clone(),
+                now,
+            );
+        }
+        None => {}
+    }
+}
+
+/// Processes one slot's payload (single datagram or GRO coalesced run) for
+/// [`recv_pipelined`], using 4-way batched `hdrprot` when `>= 4` full packets
+/// remain and header protection is enabled.
+#[allow(clippy::too_many_arguments)]
+fn process_pipelined_slot<S: Sink>(
+    sink: &mut S,
+    snapshot: &mut Arc<Snapshot>,
+    logger: Logger,
+    payload: &mut [u8],
+    segment: usize,
+    sessions: &mut Vec<SessionEntry>,
+    endpoint: &Endpoint,
+    endpoint_idx: u16,
+    slot_idx: u16,
+    now: Instant,
+    expire: &mut Duration,
+    items: &mut Vec<OpenItem>,
+) {
+    // A coalesced receive holds consecutive datagrams of one sender,
+    // each `segment` bytes but the last.
+    let step = if segment == 0 || segment >= payload.len() {
+        payload.len().max(1)
+    } else {
+        segment
+    };
+    let min_pkt = hdrprot::HEADER_CIPHER_NONCE_SIZE.max(MESSAGE_KEEPALIVE_SIZE);
+    let mut start = 0usize;
+
+    if !snapshot.params().header_protection_key.is_zero()
+        && step >= min_pkt
+        && payload.len() / step >= 4
+    {
+        let mut ks_batch = crate::util::ZeroizeGuard::new([[0u8; 64]; 4]);
+        while (payload.len() - start) / step >= 4 {
+            let batch_hp_key = snapshot.params().header_protection_key;
+            if batch_hp_key.is_zero() {
+                break;
+            }
+            let salts: [&[u8; hdrprot::HEADER_CIPHER_NONCE_SIZE]; 4] = [
+                payload[start..start + hdrprot::HEADER_CIPHER_NONCE_SIZE]
+                    .try_into()
+                    .unwrap(),
+                payload[start + step..start + step + hdrprot::HEADER_CIPHER_NONCE_SIZE]
+                    .try_into()
+                    .unwrap(),
+                payload[start + 2 * step..start + 2 * step + hdrprot::HEADER_CIPHER_NONCE_SIZE]
+                    .try_into()
+                    .unwrap(),
+                payload[start + 3 * step..start + 3 * step + hdrprot::HEADER_CIPHER_NONCE_SIZE]
+                    .try_into()
+                    .unwrap(),
+            ];
+            hdrprot::fill_keystream_x4(&batch_hp_key, salts, &mut ks_batch);
+            for j in 0..4 {
+                let at = start;
+                let packet = &mut payload[at..at + step];
+                start += step;
+                let precomputed = (snapshot.params().header_protection_key == batch_hp_key)
+                    .then_some(&ks_batch[j]);
+                process_pipelined_packet(
+                    sink,
+                    snapshot,
+                    logger,
+                    packet,
+                    at,
+                    precomputed,
+                    sessions,
+                    endpoint,
+                    endpoint_idx,
+                    slot_idx,
+                    now,
+                    expire,
+                    items,
+                );
+            }
+        }
+    }
+
+    for packet in payload[start..].chunks_mut(step) {
+        let at = start;
+        start += packet.len();
+        process_pipelined_packet(
+            sink,
+            snapshot,
+            logger,
+            packet,
+            at,
+            None,
+            sessions,
+            endpoint,
+            endpoint_idx,
+            slot_idx,
+            now,
+            expire,
+            items,
+        );
+    }
+}
+
+#[inline]
+fn intern_endpoint(endpoints: &mut Vec<Endpoint>, endpoint: Endpoint) -> u16 {
+    if endpoints.last() == Some(&endpoint) {
+        (endpoints.len() - 1) as u16
+    } else if let Some(pos) = endpoints.iter().rposition(|ep| ep == &endpoint) {
+        pos as u16
+    } else {
+        endpoints.push(endpoint);
+        (endpoints.len() - 1) as u16
+    }
+}
+
+/// Processes all `count` received slots of `batch` for [`recv_pipelined`],
+/// batching 4-way header-protection keystream derivation across consecutive
+/// slots (covering variable-length AWG packets that UDP GRO cannot coalesce)
+/// as well as within multi-packet GRO slots.
+#[allow(clippy::too_many_arguments)]
+fn process_pipelined_batch<S: Sink>(
+    sink: &mut S,
+    snapshot: &mut Arc<Snapshot>,
+    logger: Logger,
+    batch: &mut RecvBatch,
+    count: usize,
+    sessions: &mut Vec<SessionEntry>,
+    endpoints: &mut Vec<Endpoint>,
+    now: Instant,
+    expire: &mut Duration,
+    items: &mut Vec<OpenItem>,
+) {
+    let min_pkt = hdrprot::HEADER_CIPHER_NONCE_SIZE.max(MESSAGE_KEEPALIVE_SIZE);
+    let mut ks_batch = crate::util::ZeroizeGuard::new([[0u8; 64]; 4]);
+    let mut index = 0usize;
+
+    while index + 4 <= count {
+        let batch_hp_key = snapshot.params().header_protection_key;
+        if batch_hp_key.is_zero() {
+            break;
+        }
+        let salts = (|| -> Option<[&[u8; hdrprot::HEADER_CIPHER_NONCE_SIZE]; 4]> {
+            let p0 = batch.payload(index).filter(|p| p.len() >= min_pkt)?;
+            let p1 = batch.payload(index + 1).filter(|p| p.len() >= min_pkt)?;
+            let p2 = batch.payload(index + 2).filter(|p| p.len() >= min_pkt)?;
+            let p3 = batch.payload(index + 3).filter(|p| p.len() >= min_pkt)?;
+            Some([
+                p0[..hdrprot::HEADER_CIPHER_NONCE_SIZE].try_into().unwrap(),
+                p1[..hdrprot::HEADER_CIPHER_NONCE_SIZE].try_into().unwrap(),
+                p2[..hdrprot::HEADER_CIPHER_NONCE_SIZE].try_into().unwrap(),
+                p3[..hdrprot::HEADER_CIPHER_NONCE_SIZE].try_into().unwrap(),
+            ])
+        })();
+        let Some(salts) = salts else {
+            if let Some((payload, endpoint, segment)) = batch.slot_mut_with_segment(index) {
+                let endpoint_idx = intern_endpoint(endpoints, endpoint);
+                process_pipelined_slot(
+                    sink,
+                    snapshot,
+                    logger,
+                    payload,
+                    segment,
+                    sessions,
+                    &endpoints[endpoint_idx as usize],
+                    endpoint_idx,
+                    index as u16,
+                    now,
+                    expire,
+                    items,
+                );
+            }
+            index += 1;
+            continue;
+        };
+
+        hdrprot::fill_keystream_x4(&batch_hp_key, salts, &mut ks_batch);
+        for j in 0..4 {
+            let slot_idx = index + j;
+            let Some((payload, endpoint, segment)) = batch.slot_mut_with_segment(slot_idx) else {
+                continue;
+            };
+            let endpoint_idx = intern_endpoint(endpoints, endpoint);
+            if segment == 0 || segment >= payload.len() {
+                let precomputed = (snapshot.params().header_protection_key == batch_hp_key)
+                    .then_some(&ks_batch[j]);
+                process_pipelined_packet(
+                    sink,
+                    snapshot,
+                    logger,
+                    payload,
+                    0,
+                    precomputed,
+                    sessions,
+                    &endpoints[endpoint_idx as usize],
+                    endpoint_idx,
+                    slot_idx as u16,
+                    now,
+                    expire,
+                    items,
+                );
+            } else {
+                process_pipelined_slot(
+                    sink,
+                    snapshot,
+                    logger,
+                    payload,
+                    segment,
+                    sessions,
+                    &endpoints[endpoint_idx as usize],
+                    endpoint_idx,
+                    slot_idx as u16,
+                    now,
+                    expire,
+                    items,
+                );
+            }
+        }
+        index += 4;
+    }
+
+    for slot_idx in index..count {
+        // A slot the kernel filled with an address family this build
+        // cannot represent is dropped, as it would be inline.
+        let Some((payload, endpoint, segment)) = batch.slot_mut_with_segment(slot_idx) else {
+            continue;
+        };
+        let endpoint_idx = intern_endpoint(endpoints, endpoint);
+        process_pipelined_slot(
+            sink,
+            snapshot,
+            logger,
+            payload,
+            segment,
+            sessions,
+            &endpoints[endpoint_idx as usize],
+            endpoint_idx,
+            slot_idx as u16,
+            now,
+            expire,
+            items,
+        );
+    }
+}
+
 /// [`recv_batched`] for the socket thread: the same drain of up to
 /// [`UDP_RECV_BATCH`] datagrams, with the transport messages of each batch
 /// handed to the crypto pool and the batch to the TUN writer. Handshake
@@ -1998,76 +2431,28 @@ pub(super) fn recv_pipelined<S: Sink>(
         let now = Instant::now();
         let mut items = Vec::with_capacity(count);
         let mut sessions: Vec<SessionEntry> = Vec::with_capacity(1);
+        let mut endpoints: Vec<Endpoint> = Vec::with_capacity(1);
         let mut expire = snapshot.params().keychain_expire_time();
-        for index in 0..count {
-            let segment = batch.segment_size(index);
-            // A slot the kernel filled with an address family this build
-            // cannot represent is dropped, as it would be inline.
-            let Some((payload, endpoint)) = batch.slot_mut(index) else {
-                continue;
-            };
-            // A coalesced receive holds consecutive datagrams of one sender,
-            // each `segment` bytes but the last.
-            let step = if segment == 0 || segment >= payload.len() {
-                payload.len().max(1)
-            } else {
-                segment
-            };
-            let mut start = 0;
-            for packet in payload.chunks_mut(step) {
-                let at = start;
-                start += packet.len();
-                match unmask(sink, &mut snapshot, logger, packet) {
-                    Some(Datagram::Transport(offset)) => {
-                        let message = &packet[offset..];
-                        let Some((receiver, counter)) = parse_transport_header(message) else {
-                            continue;
-                        };
-                        let session_idx = if let Some(pos) =
-                            sessions.iter().rposition(|s| s.receiver == receiver)
-                        {
-                            if now.saturating_duration_since(sessions[pos].keypair.created())
-                                >= expire
-                            {
-                                continue;
-                            }
-                            pos
-                        } else {
-                            let prev_ptr = Arc::as_ptr(&snapshot);
-                            let Some(entry) = resolve_session(sink, &mut snapshot, receiver, now)
-                            else {
-                                continue;
-                            };
-                            if Arc::as_ptr(&snapshot) != prev_ptr {
-                                expire = snapshot.params().keychain_expire_time();
-                            }
-                            sessions.push(entry);
-                            sessions.len() - 1
-                        };
-                        items.push(OpenItem {
-                            session: session_idx,
-                            counter,
-                            endpoint: endpoint.clone(),
-                            now,
-                            slot: index,
-                            content: at + offset + MESSAGE_TRANSPORT_OFFSET_CONTENT
-                                ..at + packet.len(),
-                        });
-                    }
-                    Some(Datagram::Handshake(msg_type, range)) => {
-                        sink.handshake_message(
-                            msg_type,
-                            &packet[range],
-                            packet.len(),
-                            endpoint.clone(),
-                            now,
-                        );
-                    }
-                    None => {}
-                }
-            }
-        }
-        reader.submit(batch, items, sessions, Arc::clone(&snapshot));
+        process_pipelined_batch(
+            sink,
+            &mut snapshot,
+            logger,
+            &mut batch,
+            count,
+            &mut sessions,
+            &mut endpoints,
+            now,
+            &mut expire,
+            &mut items,
+        );
+        reader.submit(
+            batch,
+            items,
+            sessions,
+            endpoints,
+            now,
+            Arc::clone(&snapshot),
+        );
         // A short batch means the socket queue is empty.
         if sink.closing() || count < slots {
             break;
@@ -3362,14 +3747,21 @@ mod tests {
                     keypair: Arc::clone(&keypair),
                 };
                 let item = OpenItem {
-                    session: 0,
                     counter: i as u64,
-                    endpoint: endpoint.clone(),
-                    now,
+                    content_start: 0,
+                    content_len: 0,
+                    session: 0,
+                    endpoint: 0,
                     slot: 0,
-                    content: 0..0,
                 };
-                reader.submit(batch, vec![item], vec![session], Arc::clone(&snapshot));
+                reader.submit(
+                    batch,
+                    vec![item],
+                    vec![session],
+                    vec![endpoint.clone()],
+                    now,
+                    Arc::clone(&snapshot),
+                );
                 let cur = line_bg.in_flight_len.load(Ordering::Acquire);
                 max_bg.fetch_max(cur, Ordering::Relaxed);
                 assert!(
@@ -4095,12 +4487,12 @@ mod tests {
         let started = Arc::new(Barrier::new(2));
         let started_t = Arc::clone(&started);
         let task = OpenTask(Arc::clone(&job));
-        pool.submit(Box::new(move || {
+        pool.submit(Task::Closure(Box::new(move || {
             let _guard = task;
             started_t.wait();
             std::thread::sleep(Duration::from_millis(15));
             panic!("simulated RX crypto worker panic");
-        }));
+        })));
         started.wait();
 
         let mut device = Device::new(None, None, Logger::new());
@@ -4110,6 +4502,8 @@ mod tests {
             state.in_flight.push_back(OpenBatch::Pooled {
                 batch,
                 sessions,
+                endpoints: Vec::new(),
+                now: Instant::now(),
                 snapshot,
                 jobs: vec![Arc::clone(&job)],
                 finished: 0,
@@ -4374,5 +4768,433 @@ mod tests {
             device.udp_batch.is_some(),
             "udp_batch must be restored after panic unwind"
         );
+    }
+
+    #[test]
+    fn finish_opened_batches_accounting_roam_promotion_and_keepalive() {
+        use crate::device::noise::DerivedKeypair;
+        use crate::device::peer::DEFAULT_UDP_WINDOW;
+
+        let mut device = Device::new(None, None, Logger::new());
+        device.params_mut().s4 = 16;
+        let peer_key = PublicKey::from_bytes([0x41u8; 32]);
+        device.new_peer(peer_key).unwrap();
+        device.add_allowed_ip(
+            &peer_key,
+            crate::device::allowedips::IpPrefix::from_addr("10.0.0.0".parse().unwrap(), 24),
+        );
+        let params = device.params().clone();
+
+        let kp_old = Keypair::from_derived(
+            &DerivedKeypair {
+                send_key: [0x11u8; 32],
+                recv_key: [0x22u8; 32],
+                is_initiator: true,
+            },
+            Instant::now(),
+            10,
+            100,
+        );
+        let kp_incoming = Keypair::from_derived(
+            &DerivedKeypair {
+                send_key: [0x33u8; 32],
+                recv_key: [0x44u8; 32],
+                is_initiator: false,
+            },
+            Instant::now(),
+            20,
+            200,
+        );
+        let ep0 = Endpoint::parse("192.0.2.1:51820").unwrap();
+        let ep1 = Endpoint::parse("192.0.2.2:51820").unwrap();
+        let kp_incoming_arc = {
+            let peer = device.lookup_peer(&peer_key).unwrap();
+            peer.start(&params);
+            peer.set_endpoint(ep0.clone());
+            peer.keypairs_mut().rotate(kp_old, true);
+            peer.keypairs_mut().rotate(kp_incoming, false);
+            Arc::clone(peer.keypairs().incoming().unwrap())
+        };
+        let snapshot = device.snapshot();
+        let peer = Arc::clone(snapshot.peer(&peer_key).unwrap());
+
+        let make_ipv4 = |len: usize| {
+            let mut p = vec![0u8; len];
+            p[0] = 0x45;
+            p[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+            p[12..16].copy_from_slice(&[10, 0, 0, 2]);
+            p[16..20].copy_from_slice(&[10, 0, 0, 1]);
+            p
+        };
+
+        let sessions = vec![SessionEntry {
+            receiver: 20,
+            peer_key,
+            peer: Arc::clone(&peer),
+            keypair: kp_incoming_arc,
+        }];
+        let endpoints = vec![ep0.clone(), ep1.clone()];
+        let now = Instant::now();
+
+        // Batch of 5 items on the same session:
+        // 0: data (700 B) from ep0 -> promotes incoming (confirmed=true), window=732
+        // 1: data (800 B) from ep0 -> window grows to 832
+        // 2: duplicate counter 0 from ep0 -> rejected by replay filter, ignored
+        // 3: keepalive (0 B) from ep1 -> flushes 832, roams to ep1 (resets window to 500)
+        // 4: data (600 B) from ep1 -> window grows to 632
+        let items = vec![
+            OpenItem {
+                counter: 0,
+                content_start: 0,
+                content_len: 0,
+                session: 0,
+                endpoint: 0,
+                slot: 0,
+            },
+            OpenItem {
+                counter: 1,
+                content_start: 0,
+                content_len: 0,
+                session: 0,
+                endpoint: 0,
+                slot: 0,
+            },
+            OpenItem {
+                counter: 0,
+                content_start: 0,
+                content_len: 0,
+                session: 0,
+                endpoint: 0,
+                slot: 0,
+            },
+            OpenItem {
+                counter: 2,
+                content_start: 0,
+                content_len: 0,
+                session: 0,
+                endpoint: 1,
+                slot: 0,
+            },
+            OpenItem {
+                counter: 3,
+                content_start: 0,
+                content_len: 0,
+                session: 0,
+                endpoint: 1,
+                slot: 0,
+            },
+        ];
+        let opened = vec![
+            (true, make_ipv4(700)),
+            (true, make_ipv4(800)),
+            (true, make_ipv4(900)),
+            (true, Vec::new()),
+            (true, make_ipv4(600)),
+        ];
+
+        let mut gso = Coalescer::default();
+        let mut plains = Vec::new();
+        let io = RxIo {
+            tun: None,
+            logger: Logger::new(),
+            wait_on_tun_wouldblock: false,
+        };
+        finish_opened(
+            &mut device,
+            io,
+            &mut gso,
+            &mut plains,
+            &snapshot,
+            &sessions,
+            &endpoints,
+            now,
+            &items,
+            opened,
+        );
+
+        assert_eq!(plains.len(), 5);
+        assert_eq!(peer.keypairs().current().unwrap().local_index(), 20);
+        assert!(peer.keypairs().incoming().is_none());
+        assert_eq!(peer.endpoint(), Some(ep1));
+        assert_eq!(
+            peer.rx_bytes(),
+            (700 + MESSAGE_TRANSPORT_SIZE
+                + 800
+                + MESSAGE_TRANSPORT_SIZE
+                + MESSAGE_TRANSPORT_SIZE
+                + 600
+                + MESSAGE_TRANSPORT_SIZE) as u64
+        );
+        // Must reflect post-roam DEFAULT_UDP_WINDOW (500) grown to 600 + 16 + 16 = 632,
+        // NOT pre-roam 832.
+        assert_ne!(DEFAULT_UDP_WINDOW, 632);
+        assert_eq!(
+            peer.udp_window(),
+            600 + MESSAGE_TRANSPORT_HEADER_SIZE as u32 + 16
+        );
+    }
+
+    #[test]
+    fn recv_pipelined_4way_rx_hdrprot_matches_single_packet_unmask() {
+        use crate::crypto::{ChaCha20Poly1305Cipher, HeaderCipherKey, PrivateKey, TAG_SIZE};
+        use crate::device::noise::DerivedKeypair;
+
+        let mut device = Device::new(None, None, Logger::new());
+        {
+            let p = device.params_mut();
+            p.s4 = 16;
+            p.h4 = UintRange::from_u32(700, 800);
+            p.header_protection_key = HeaderCipherKey::from_bytes([0x42u8; 32]);
+        }
+        let params = device.params().clone();
+        let peer_key = PrivateKey::from_bytes([0x51u8; 32]).public_key();
+        device.new_peer(peer_key).unwrap();
+        let key = [0x33u8; 32];
+        let local_index = device.new_keypair_index(peer_key).unwrap();
+        let kp = Keypair::from_derived(
+            &DerivedKeypair {
+                send_key: [0x11u8; 32],
+                recv_key: key,
+                is_initiator: true,
+            },
+            Instant::now(),
+            local_index,
+            0x9988_7766,
+        );
+        {
+            let peer = device.lookup_peer(&peer_key).unwrap();
+            peer.start(&params);
+            peer.keypairs_mut().rotate(kp, true);
+        }
+        device.publish_snapshot();
+        let mut snapshot = device.snapshot();
+        let endpoint = Endpoint::parse("127.0.0.1:51820").unwrap();
+        let s4 = params.s4 as usize;
+
+        for count in [1usize, 3, 4, 5, 8, 16] {
+            let plain_len = 64usize;
+            let wire_len = s4 + MESSAGE_TRANSPORT_HEADER_SIZE + plain_len + TAG_SIZE;
+            let mut gro_payload = Vec::with_capacity(count * wire_len);
+            let mut expected_plains = Vec::with_capacity(count);
+            let mut single_unmasked = Vec::with_capacity(count);
+
+            for i in 0..count {
+                let mut plain = vec![0x45u8; plain_len];
+                plain[1] = i as u8;
+                expected_plains.push(plain.clone());
+
+                let mut wire = vec![0u8; wire_len];
+                for (b_idx, b) in wire[..s4].iter_mut().enumerate() {
+                    *b = ((i * 19 + b_idx * 7 + 3) & 0xff) as u8;
+                }
+                wire[s4..s4 + 4].copy_from_slice(&750u32.to_le_bytes());
+                wire[s4 + 4..s4 + 8].copy_from_slice(&local_index.to_le_bytes());
+                wire[s4 + 8..s4 + 16].copy_from_slice(&(i as u64).to_le_bytes());
+                wire[s4 + MESSAGE_TRANSPORT_HEADER_SIZE
+                    ..s4 + MESSAGE_TRANSPORT_HEADER_SIZE + plain_len]
+                    .copy_from_slice(&plain);
+                let mut nonce12 = [0u8; 12];
+                nonce12[4..].copy_from_slice(&(i as u64).to_le_bytes());
+                ChaCha20Poly1305Cipher::new(&key)
+                    .seal_in_place(
+                        &mut wire[s4 + MESSAGE_TRANSPORT_HEADER_SIZE..],
+                        &nonce12,
+                        &[],
+                        plain_len,
+                    )
+                    .unwrap();
+                let (pad_slice, rest) = wire.split_at_mut(s4);
+                hdrprot::apply_with_pad(
+                    &params.header_protection_key,
+                    pad_slice,
+                    &mut rest[..MESSAGE_TRANSPORT_HEADER_SIZE],
+                );
+
+                let mut single_copy = wire.clone();
+                let mut snap_copy = Arc::clone(&snapshot);
+                let dg = unmask(&mut device, &mut snap_copy, Logger::new(), &mut single_copy);
+                assert!(matches!(dg, Some(Datagram::Transport(off)) if off == s4));
+                single_unmasked.push(single_copy);
+
+                gro_payload.extend_from_slice(&wire);
+            }
+
+            let mut sessions = Vec::new();
+            let mut items = Vec::new();
+            let mut expire = snapshot.params().keychain_expire_time();
+            process_pipelined_slot(
+                &mut device,
+                &mut snapshot,
+                Logger::new(),
+                &mut gro_payload,
+                wire_len,
+                &mut sessions,
+                &endpoint,
+                0,
+                0,
+                Instant::now(),
+                &mut expire,
+                &mut items,
+            );
+
+            assert_eq!(items.len(), count, "count={count}");
+            assert_eq!(
+                gro_payload.chunks(wire_len).collect::<Vec<_>>(),
+                single_unmasked
+                    .iter()
+                    .map(Vec::as_slice)
+                    .collect::<Vec<_>>()
+            );
+            for (i, item) in items.iter().enumerate() {
+                let start = item.content_start as usize;
+                let end = start + item.content_len as usize;
+                let mut opened = Vec::new();
+                assert!(open_transport(
+                    &sessions[item.session as usize].keypair,
+                    item.counter,
+                    &gro_payload[start..end],
+                    &mut opened,
+                ));
+                assert_eq!(opened, expected_plains[i], "count={count} idx={i}");
+            }
+        }
+    }
+
+    #[test]
+    fn recv_pipelined_cross_slot_4way_hdrprot_decrypts_variable_size_awg_datagrams() {
+        use crate::conn::UdpBind;
+        use crate::crypto::{ChaCha20Poly1305Cipher, PrivateKey, TAG_SIZE};
+        use crate::device::noise::DerivedKeypair;
+
+        let mut device = Device::new(None, None, Logger::new());
+        {
+            let p = device.params_mut();
+            p.s4 = 32;
+            p.h4 = UintRange::from_u32(4, 4);
+            p.header_protection_key = HeaderCipherKey::from_bytes([0x5au8; 32]);
+        }
+        let params = device.params().clone();
+        let peer_key = PrivateKey::from_bytes([0x61u8; 32]).public_key();
+        device.new_peer(peer_key).unwrap();
+        let recv_key = [0x44u8; 32];
+        let local_index = device.new_keypair_index(peer_key).unwrap();
+        let kp = Keypair::from_derived(
+            &DerivedKeypair {
+                send_key: [0x22u8; 32],
+                recv_key,
+                is_initiator: true,
+            },
+            Instant::now(),
+            local_index,
+            0x1122_3344,
+        );
+        {
+            let peer = device.lookup_peer(&peer_key).unwrap();
+            peer.start(&params);
+            peer.keypairs_mut().rotate(kp, true);
+        }
+        device.publish_snapshot();
+        let snapshot = device.snapshot();
+        let s4 = params.s4 as usize;
+
+        let (sender, _) = UdpBind::open(0).unwrap();
+        let (receiver_bind, rx_port) = UdpBind::open(0).unwrap();
+        let dst = Endpoint::parse(&format!("127.0.0.1:{rx_port}")).unwrap();
+
+        // Variable-length datagrams (9 packets: 2 full 4-slot batches + 1 remainder),
+        // exercising cross-slot 4-way hdrprot across slots that UDP GRO cannot coalesce.
+        let mut expected_plains = Vec::new();
+        let mut wires = Vec::new();
+        for idx in 0..9usize {
+            let plain_len = 64 + idx * 17;
+            let mut plain = vec![0u8; plain_len];
+            plain[0] = 0x45;
+            plain[2..4].copy_from_slice(&(plain_len as u16).to_be_bytes());
+            plain[12..16].copy_from_slice(&[10, 0, 0, 2]);
+            plain[16..20].copy_from_slice(&[10, 0, 0, 1]);
+            for (b_i, b) in plain[20..].iter_mut().enumerate() {
+                *b = ((idx * 29 + b_i) & 0xff) as u8;
+            }
+            expected_plains.push(plain.clone());
+
+            let mut wire = vec![0u8; s4 + MESSAGE_TRANSPORT_HEADER_SIZE + plain_len + TAG_SIZE];
+            for (p_i, b) in wire[..s4].iter_mut().enumerate() {
+                *b = ((idx * 53 + p_i + 3) & 0xff) as u8;
+            }
+            wire[s4..s4 + 4].copy_from_slice(&4u32.to_le_bytes());
+            wire[s4 + 4..s4 + 8].copy_from_slice(&local_index.to_le_bytes());
+            wire[s4 + 8..s4 + 16].copy_from_slice(&(idx as u64).to_le_bytes());
+            wire[s4 + MESSAGE_TRANSPORT_HEADER_SIZE
+                ..s4 + MESSAGE_TRANSPORT_HEADER_SIZE + plain_len]
+                .copy_from_slice(&plain);
+            let mut nonce12 = [0u8; 12];
+            nonce12[4..].copy_from_slice(&(idx as u64).to_le_bytes());
+            ChaCha20Poly1305Cipher::new(&recv_key)
+                .seal_in_place(
+                    &mut wire[s4 + MESSAGE_TRANSPORT_HEADER_SIZE..],
+                    &nonce12,
+                    &[],
+                    plain_len,
+                )
+                .unwrap();
+            let (pad_slice, rest) = wire.split_at_mut(s4);
+            hdrprot::apply_with_pad(
+                &params.header_protection_key,
+                pad_slice,
+                &mut rest[..MESSAGE_TRANSPORT_HEADER_SIZE],
+            );
+            wires.push(wire);
+        }
+        assert_eq!(sender.send_batch(&wires, &dst).unwrap(), wires.len());
+
+        let mut batch = RecvBatch::new(RECV_BATCH);
+        let mut received = 0usize;
+        let mut got_plains = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut snap = snapshot;
+        while received < wires.len() && Instant::now() < deadline {
+            match receiver_bind.recv_batch(IpFamily::V4, &mut batch) {
+                Ok(n) if n > 0 => {
+                    let mut sessions = Vec::new();
+                    let mut endpoints = Vec::new();
+                    let mut items = Vec::new();
+                    let mut expire = snap.params().keychain_expire_time();
+                    process_pipelined_batch(
+                        &mut device,
+                        &mut snap,
+                        Logger::new(),
+                        &mut batch,
+                        n,
+                        &mut sessions,
+                        &mut endpoints,
+                        Instant::now(),
+                        &mut expire,
+                        &mut items,
+                    );
+                    assert_eq!(endpoints.len(), 1, "all slots deduplicate to one endpoint");
+                    for item in &items {
+                        let start = item.content_start as usize;
+                        let end = start + item.content_len as usize;
+                        let mut opened = Vec::new();
+                        let payload = batch.payload(item.slot as usize).unwrap();
+                        assert!(open_transport(
+                            &sessions[item.session as usize].keypair,
+                            item.counter,
+                            &payload[start..end],
+                            &mut opened,
+                        ));
+                        got_plains.push((item.counter as usize, opened));
+                    }
+                    received += items.len();
+                }
+                _ => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        got_plains.sort_by_key(|(c, _)| *c);
+        assert_eq!(got_plains.len(), expected_plains.len());
+        for ((counter, opened), expected) in got_plains.iter().zip(expected_plains.iter()) {
+            assert_eq!(opened, expected, "mismatch at counter={counter}");
+        }
+        let _ = peer_key;
     }
 }

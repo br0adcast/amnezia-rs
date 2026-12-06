@@ -10,7 +10,9 @@
 //! its own clone of the device event [`EventSender`].
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// Message for the peer's own mutexes. None of them is held across code that
@@ -21,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use crate::conn::{Endpoint, Source};
 use crate::crypto::{ChaCha20Poly1305Cipher, PresharedKey, PrivateKey, PublicKey, KEY_SIZE};
-use crate::util::{AtomicUintRange, UintRange};
+use crate::util::{AtomicUintRange, CachePadded, UintRange};
 
 use super::cookie::CookieGenerator;
 use super::device::AwgParams;
@@ -78,23 +80,25 @@ pub struct Keypair {
     send_cipher: ChaCha20Poly1305Cipher,
     /// Cached cipher for decrypting inbound transport data.
     recv_cipher: ChaCha20Poly1305Cipher,
-    /// Outbound nonce; set to [`REJECT_AFTER_MESSAGES`] to expire the pair.
-    ///
-    /// Claimed atomically: a pool of senders must never hand the same counter
-    /// to two packets, and the saturation at the reject limit has to hold no
-    /// matter how many of them race.
-    send_nonce: AtomicU64,
-    /// Inbound replay filter, locked per keypair rather than per peer so the
-    /// two directions of a tunnel never wait on each other.
-    replay_filter: Mutex<Filter>,
-    /// Whether we initiated the handshake that produced this pair.
-    is_initiator: bool,
     /// Creation time (used by rekey/expiry decisions).
     created: Instant,
     /// Local index occupying the device index table for this pair.
     local_index: u32,
     /// Peer's index used in outbound transport headers.
     remote_index: u32,
+    /// Whether we initiated the handshake that produced this pair.
+    is_initiator: bool,
+    /// Outbound nonce; set to [`REJECT_AFTER_MESSAGES`] to expire the pair.
+    ///
+    /// Claimed atomically: a pool of senders must never hand the same counter
+    /// to two packets, and the saturation at the reject limit has to hold no
+    /// matter how many of them race. Padded to its own cache line so TX nonce
+    /// increments do not false-share with RX replay checks or hot immutable fields.
+    send_nonce: CachePadded<AtomicU64>,
+    /// Inbound replay filter, locked per keypair rather than per peer so the
+    /// two directions of a tunnel never wait on each other. Padded to its own
+    /// cache line so RX filter updates do not false-share with TX nonce claims.
+    replay_filter: CachePadded<Mutex<Filter>>,
 }
 
 impl Keypair {
@@ -108,12 +112,12 @@ impl Keypair {
         Keypair {
             send_cipher: ChaCha20Poly1305Cipher::new(&derived.send_key),
             recv_cipher: ChaCha20Poly1305Cipher::new(&derived.recv_key),
-            send_nonce: AtomicU64::new(0),
-            replay_filter: Mutex::new(Filter::new()),
-            is_initiator: derived.is_initiator,
             created,
             local_index,
             remote_index,
+            is_initiator: derived.is_initiator,
+            send_nonce: CachePadded::new(AtomicU64::new(0)),
+            replay_filter: CachePadded::new(Mutex::new(Filter::new())),
         }
     }
 
@@ -436,15 +440,10 @@ impl ClearSrcReason {
 /// A configured peer (`Peer` in `peer.go`).
 pub struct Peer {
     public_key: PublicKey,
-    /// Noise handshake state. Touched by handshake traffic and timers only,
-    /// never per data packet.
-    handshake: Mutex<Handshake>,
-    /// Read on every packet, written only when keys change.
-    keypairs: RwLock<Keypairs>,
-    event_tx: EventSender,
     /// Gates the data path, so it is read on every packet.
     is_running: AtomicBool,
-    last_sent_handshake: Mutex<Option<Instant>>,
+    /// Read on every packet, written only when keys change.
+    keypairs: RwLock<Keypairs>,
     /// Read on every packet, written only when the peer roams. Its source is
     /// the sticky one replies leave from.
     endpoint: RwLock<Option<Endpoint>>,
@@ -455,17 +454,25 @@ pub struct Peer {
     /// than one site marks before the next send, the last one to store wins
     /// (Go's own flag has no such notion of "why" at all).
     clear_src_on_tx: AtomicU8,
+    /// Padding window, read on every packet and grown from both directions.
+    udp_window: AtomicU32,
     /// Packets awaiting a usable keypair (`peer.queue.staged`), FIFO. Each inner
     /// vector is one TUN read batch; the queue is capped at
     /// [`QUEUE_STAGED_SIZE`] batches and drops the oldest when full. Locked so
     /// the send path can be split across workers.
     staged: Mutex<VecDeque<Vec<Vec<u8>>>>,
-    tx_bytes: AtomicU64,
-    rx_bytes: AtomicU64,
+    /// Atomic mirror of `staged.len()` maintained under the `staged` mutex so
+    /// steady-state TX can skip locking `staged` when empty.
+    staged_count: AtomicUsize,
+    tx_bytes: CachePadded<AtomicU64>,
+    rx_bytes: CachePadded<AtomicU64>,
+    /// Noise handshake state. Touched by handshake traffic and timers only,
+    /// never per data packet.
+    handshake: Mutex<Handshake>,
+    event_tx: EventSender,
+    last_sent_handshake: Mutex<Option<Instant>>,
     last_handshake_nanos: AtomicI64,
     persistent_keepalive_interval: AtomicUintRange,
-    /// Padding window, read on every packet and grown from both directions.
-    udp_window: AtomicU32,
     cookie_generator: Mutex<CookieGenerator>,
     handshake_attempts: AtomicU32,
     max_handshake_attempts: AtomicU32,
@@ -510,19 +517,20 @@ impl Peer {
     fn with_handshake(public_key: PublicKey, handshake: Handshake, event_tx: EventSender) -> Self {
         Peer {
             public_key,
-            handshake: Mutex::new(handshake),
-            keypairs: RwLock::new(Keypairs::new()),
-            event_tx,
             is_running: AtomicBool::new(false),
-            last_sent_handshake: Mutex::new(None),
+            keypairs: RwLock::new(Keypairs::new()),
             endpoint: RwLock::new(None),
             clear_src_on_tx: AtomicU8::new(0),
+            udp_window: AtomicU32::new(DEFAULT_UDP_WINDOW),
             staged: Mutex::new(VecDeque::new()),
-            tx_bytes: AtomicU64::new(0),
-            rx_bytes: AtomicU64::new(0),
+            staged_count: AtomicUsize::new(0),
+            tx_bytes: CachePadded::new(AtomicU64::new(0)),
+            rx_bytes: CachePadded::new(AtomicU64::new(0)),
+            handshake: Mutex::new(handshake),
+            event_tx,
+            last_sent_handshake: Mutex::new(None),
             last_handshake_nanos: AtomicI64::new(0),
             persistent_keepalive_interval: AtomicUintRange::new(UintRange::from_u32(0, 0)),
-            udp_window: AtomicU32::new(DEFAULT_UDP_WINDOW),
             cookie_generator: Mutex::new(CookieGenerator::new(&public_key)),
             handshake_attempts: AtomicU32::new(0),
             max_handshake_attempts: AtomicU32::new(MAX_TIMER_HANDSHAKES),
@@ -703,6 +711,11 @@ impl Peer {
         self.staged().is_empty()
     }
 
+    /// Lock-free emptiness check for the steady-state TX fast path.
+    pub(crate) fn staged_is_empty_fast(&self) -> bool {
+        self.staged_count.load(Ordering::Acquire) == 0
+    }
+
     /// `StagePackets` (`send.go:412`): append a batch, dropping the oldest
     /// container when the queue is at [`QUEUE_STAGED_SIZE`].
     pub fn stage_packets(&self, container: Vec<Vec<u8>>) {
@@ -711,6 +724,7 @@ impl Peer {
             staged.pop_front();
         }
         staged.push_back(container);
+        self.staged_count.store(staged.len(), Ordering::Release);
     }
 
     /// Re-stages ungranted tail packets back at the front of the staged queue,
@@ -724,16 +738,22 @@ impl Peer {
             staged.pop_back();
         }
         staged.push_front(container);
+        self.staged_count.store(staged.len(), Ordering::Release);
     }
 
     /// Pop the oldest staged batch (`<-peer.queue.staged`).
     pub fn pop_staged(&self) -> Option<Vec<Vec<u8>>> {
-        self.staged().pop_front()
+        let mut staged = self.staged();
+        let batch = staged.pop_front();
+        self.staged_count.store(staged.len(), Ordering::Release);
+        batch
     }
 
     /// `FlushStagedPackets` (`send.go:498`): drop every staged batch.
     pub fn flush_staged(&self) {
-        self.staged().clear();
+        let mut staged = self.staged();
+        staged.clear();
+        self.staged_count.store(0, Ordering::Release);
     }
 
     /// `SetHandshakeSentStamp`: records that a handshake was just transmitted
@@ -1842,6 +1862,82 @@ mod tests {
         let (peer2, _rx2) = peer_with_channel();
         peer2.grow_udp_window_bounded(60_000, 1312);
         assert_eq!(peer2.udp_window(), 1312);
+    }
+
+    #[test]
+    fn staged_is_empty_fast_stays_in_sync_and_hot_counters_are_cache_isolated() {
+        let (peer, _rx) = peer_with_channel();
+        assert!(peer.staged_is_empty());
+        assert!(peer.staged_is_empty_fast());
+
+        peer.stage_packets(vec![vec![1]]);
+        assert!(!peer.staged_is_empty());
+        assert!(!peer.staged_is_empty_fast());
+
+        peer.restage_front(Vec::new());
+        assert_eq!(peer.staged_len(), 1);
+        assert!(!peer.staged_is_empty_fast());
+
+        peer.restage_front(vec![vec![0]]);
+        assert_eq!(peer.staged_len(), 2);
+        assert!(!peer.staged_is_empty_fast());
+
+        assert_eq!(peer.pop_staged(), Some(vec![vec![0]]));
+        assert!(!peer.staged_is_empty());
+        assert!(!peer.staged_is_empty_fast());
+
+        assert_eq!(peer.pop_staged(), Some(vec![vec![1]]));
+        assert!(peer.staged_is_empty());
+        assert!(peer.staged_is_empty_fast());
+        assert_eq!(peer.pop_staged(), None);
+        assert!(peer.staged_is_empty_fast());
+
+        for i in 0..(QUEUE_STAGED_SIZE + 4) {
+            peer.stage_packets(vec![vec![i as u8]]);
+            assert!(!peer.staged_is_empty());
+            assert!(!peer.staged_is_empty_fast());
+        }
+        assert_eq!(peer.staged_len(), QUEUE_STAGED_SIZE);
+        peer.restage_front(vec![vec![0xff]]);
+        assert_eq!(peer.staged_len(), QUEUE_STAGED_SIZE);
+        assert!(!peer.staged_is_empty_fast());
+
+        peer.flush_staged();
+        assert!(peer.staged_is_empty());
+        assert!(peer.staged_is_empty_fast());
+
+        // Cache-line separation assertions on `Keypair` and `Peer`.
+        assert_eq!(core::mem::align_of::<Keypair>(), 64);
+        let kp_nonce_off = core::mem::offset_of!(Keypair, send_nonce);
+        let kp_replay_off = core::mem::offset_of!(Keypair, replay_filter);
+        assert_eq!(kp_nonce_off % 64, 0);
+        assert_eq!(kp_replay_off % 64, 0);
+        assert_ne!(kp_nonce_off / 64, kp_replay_off / 64);
+        assert_ne!(
+            kp_nonce_off / 64,
+            core::mem::offset_of!(Keypair, send_cipher) / 64
+        );
+        assert_ne!(
+            kp_replay_off / 64,
+            core::mem::offset_of!(Keypair, recv_cipher) / 64
+        );
+
+        assert_eq!(core::mem::align_of::<Peer>(), 64);
+        let peer_tx_off = core::mem::offset_of!(Peer, tx_bytes);
+        let peer_rx_off = core::mem::offset_of!(Peer, rx_bytes);
+        assert_eq!(peer_tx_off % 64, 0);
+        assert_eq!(peer_rx_off % 64, 0);
+        assert_ne!(peer_tx_off / 64, peer_rx_off / 64);
+        for hot_off in [
+            core::mem::offset_of!(Peer, is_running),
+            core::mem::offset_of!(Peer, keypairs),
+            core::mem::offset_of!(Peer, endpoint),
+            core::mem::offset_of!(Peer, clear_src_on_tx),
+            core::mem::offset_of!(Peer, udp_window),
+        ] {
+            assert_ne!(hot_off / 64, peer_tx_off / 64);
+            assert_ne!(hot_off / 64, peer_rx_off / 64);
+        }
     }
 }
 

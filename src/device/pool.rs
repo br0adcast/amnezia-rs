@@ -10,7 +10,26 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 /// One unit of work for the pool.
-pub(super) type Task = Box<dyn FnOnce() + Send + 'static>;
+pub(super) enum Task {
+    Seal(super::send::SealTask),
+    Open(super::receive::OpenTask),
+    #[cfg(test)]
+    Closure(Box<dyn FnOnce() + Send + 'static>),
+}
+
+impl Task {
+    fn run(self) {
+        match self {
+            Task::Seal(task) => task.run(),
+            Task::Open(task) => task.run(),
+            #[cfg(test)]
+            Task::Closure(task) => task(),
+        }
+    }
+}
+
+#[cfg(not(test))]
+const _: () = assert!(core::mem::size_of::<Task>() <= 16);
 
 pub(super) struct Pool {
     shared: Arc<Shared>,
@@ -103,7 +122,7 @@ impl Pool {
         let task = self.shared.lock().tasks.pop_front();
         match task {
             Some(task) => {
-                task();
+                task.run();
                 true
             }
             None => false,
@@ -155,7 +174,7 @@ fn work(shared: &Shared) {
             }
         };
         match task {
-            Some(task) => task(),
+            Some(task) => task.run(),
             None => return,
         }
     }
@@ -173,9 +192,9 @@ mod tests {
         let count = Arc::new(AtomicUsize::new(0));
         for _ in 0..1000 {
             let count = Arc::clone(&count);
-            pool.submit(Box::new(move || {
+            pool.submit(Task::Closure(Box::new(move || {
                 count.fetch_add(1, Ordering::Relaxed);
-            }));
+            })));
         }
         assert_eq!(pool.shutdown(), 0);
         assert_eq!(count.load(Ordering::Relaxed), 1000);
@@ -186,10 +205,10 @@ mod tests {
     fn shutdown_reports_panicked_worker_threads() {
         let pool = Pool::new(2).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        pool.submit(Box::new(move || {
+        pool.submit(Task::Closure(Box::new(move || {
             let _ = tx.send(());
             panic!("simulated crypto worker panic");
-        }));
+        })));
         rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert_eq!(pool.shutdown(), 1);
         assert_eq!(pool.shutdown(), 0);
@@ -200,9 +219,9 @@ mod tests {
         let pool = Pool::new(0).unwrap();
         let ran = Arc::new(AtomicUsize::new(0));
         let task = Arc::clone(&ran);
-        pool.submit(Box::new(move || {
+        pool.submit(Task::Closure(Box::new(move || {
             task.fetch_add(1, Ordering::Relaxed);
-        }));
+        })));
         assert!(pool.run_one());
         assert!(!pool.run_one(), "the queue is empty now");
         assert_eq!(ran.load(Ordering::Relaxed), 1);
@@ -218,7 +237,7 @@ mod tests {
                 std::thread::yield_now();
             }
             let sender = sender.clone();
-            pool.submit(Box::new(move || sender.send(round).unwrap()));
+            pool.submit(Task::Closure(Box::new(move || sender.send(round).unwrap())));
             assert_eq!(
                 receiver.recv_timeout(std::time::Duration::from_secs(5)),
                 Ok(round)
