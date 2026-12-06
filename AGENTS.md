@@ -113,3 +113,11 @@ requested. Reusable measurement tools and normal product regression tests may
 be maintained in the repository; keep their usage and contracts separate from
 particular experiment results. Do not remove meaningful regression coverage when
 moving experimental evidence out of the tracked tree.
+
+## Before preparing a release
+
+Before preparing a release, ask the user about all items that may need to be
+carried over into repository documentation (such as updated benchmark results,
+binary sizes, behavior changes, or conclusions recorded in issues and local
+artifacts), and update the documentation with those items only after the user
+agrees.

@@ -25,22 +25,22 @@ It is published as open source under the [MIT License](LICENSE) with no warranty
 
 ## Performance
 
-Measured on `v0.1.0` (`9b55885`, Rust `1.100.1`, static-PIE `x86_64` musl) on a virtualized Linux host across isolated `unshare` network namespaces (`veth` MTU `1700`, tunnel MTU `1420`, median of 3 `iperf3` runs via [`tests/perf/bench.sh`](tests/perf/bench.sh)) against pinned upstream `amneziawg-go` (`08fe3d33`):
+Measured on `v0.2.0` (`995411d`, Rust `1.100.1`, static-PIE `x86_64` musl) on a virtualized Linux host across isolated `unshare` network namespaces (`veth` MTU `1700`, tunnel MTU `1420`, median of 3 `iperf3` runs via [`tests/perf/bench.sh`](tests/perf/bench.sh)) against pinned upstream `amneziawg-go` (`08fe3d33`):
 
 | Setup (`client <-> server`) | Profile | Throughput (A->B / B->A) | Combined Daemon CPU%/Gbit | UDP 1 Gbit/s Loss & CPU |
 |---|---|---:|---:|---:|
-| `amnezia-rs <-> amnezia-rs` | Full AWG (TCP 4-stream) | **13,484 / 13,326 Mbit/s** | **34.0 / 34.6** | `0.000%` loss, **89.2% / 88.2%** CPU |
-| `amneziawg-go <-> amneziawg-go` | Full AWG (TCP 4-stream) | 9,827 / 9,762 Mbit/s | 51.7 / 52.1 | `0.142% / 0.143%` loss, 202.8% / 203.0% CPU |
-| `amnezia-rs <-> amnezia-rs` | Full AWG (TCP 1-stream) | **13,155 / 13,626 Mbit/s** | **34.1 / 34.2** | `0.000%` loss, **91.2% / 88.4%** CPU |
-| `amneziawg-go <-> amneziawg-go` | Full AWG (TCP 1-stream) | 9,229 / 9,373 Mbit/s | 46.3 / 45.7 | `0.075% / 0.099%` loss, 205.6% / 205.4% CPU |
-| `amnezia-rs <-> amnezia-rs` | Pure WG (TCP 1-stream) | **12,858 / 13,566 Mbit/s** | **32.1 / 31.4** | `0.000% / 0.006%` loss, **84.0% / 81.6%** CPU |
-| `amneziawg-go <-> amneziawg-go` | Pure WG (TCP 1-stream) | 10,334 / 10,361 Mbit/s | 38.6 / 39.3 | `0.103% / 0.029%` loss, 197.1% / 197.5% CPU |
+| `amnezia-rs <-> amnezia-rs` | Full AWG (TCP 4-stream) | **15,408 / 14,534 Mbit/s** | **30.5 / 31.6** | `0.000%` loss, **87.2% / 88.8%** CPU |
+| `amneziawg-go <-> amneziawg-go` | Full AWG (TCP 4-stream) | 9,558 / 9,385 Mbit/s | 51.9 / 52.4 | `0.088% / 0.177%` loss, 203.2% / 204.6% CPU |
+| `amnezia-rs <-> amnezia-rs` | Full AWG (TCP 1-stream) | **14,122 / 14,054 Mbit/s** | **31.0 / 31.2** | `0.000%` loss, **88.6% / 90.4%** CPU |
+| `amneziawg-go <-> amneziawg-go` | Full AWG (TCP 1-stream) | 8,873 / 8,974 Mbit/s | 47.8 / 46.8 | `0.073% / 0.100%` loss, 203.9% / 204.2% CPU |
+| `amnezia-rs <-> amnezia-rs` | Pure WG (TCP 1-stream) | **14,449 / 14,335 Mbit/s** | **29.3 / 28.9** | `0.000%` loss, **82.8% / 83.4%** CPU |
+| `amneziawg-go <-> amneziawg-go` | Pure WG (TCP 1-stream) | 10,184 / 9,894 Mbit/s | 39.1 / 40.2 | `0.134% / 0.108%` loss, 195.0% / 195.0% CPU |
 
-- **~37% higher TCP 4-stream throughput** at **~34% lower CPU per Gbit/s**, and **~2.3x lower CPU on 1 Gbit/s UDP** with `0.000%` loss compared to `amneziawg-go` in the same full-AWG test harness.
-- Mixed pairs (`amnezia-rs <-> amneziawg-go`) reach `11.0–12.5 Gbit/s` TCP across both initiator and responder roles.
+- **~58% higher TCP 4-stream throughput** at **~41% lower CPU per Gbit/s**, and **~2.3x lower CPU on 1 Gbit/s UDP** with `0.000%` loss compared to `amneziawg-go` in the same full-AWG test harness.
+- Mixed pairs (`amnezia-rs <-> amneziawg-go`) reach `11.8–12.7 Gbit/s` TCP across both initiator and responder roles.
 - **`Combined Daemon CPU%/Gbit` formula:** `combined_cpu_pct / (throughput_mbit / 1000)`, where `combined_cpu_pct` is `server_cpu% + client_cpu%` summed across all threads of both daemons (`100%` = 1 CPU core).
 - **Reproduce:** `WG_MTU=1420 AWG_PERF_TCP_STREAMS=4 AWG_PERF_DURATION=5 AWG_PERF_RUNS=3 AWG_PERF_UDP_BW=1G bash tests/perf/bench.sh` (set `AWG_PERF_TCP_STREAMS=1` for the 1-stream rows).
-- Stripped musl release binary sizes (measured on `main` with Rust `1.100.1`, including the built-in `amnezia-rs container` runtime; all under the 5 MiB CI cap): `x86_64` static-PIE (`ET_DYN`, no `PT_INTERP`): **~`1.6 MiB`** (`1,677,112` bytes); `arm64` static (`ET_EXEC`, no `PT_INTERP`): **~`1.3 MiB`** (`1,400,400` bytes); `armv7` static (`ET_EXEC`, no `PT_INTERP`): **~`1.4 MiB`** (`1,430,276` bytes).
+- Stripped musl release binary sizes (measured on `v0.2.0` `995411d` with Rust `1.100.1`, including the built-in `amnezia-rs container` runtime; all under the 5 MiB CI cap): `x86_64` static-PIE (`ET_DYN`, no `PT_INTERP`): **~`1.6 MiB`** (`1,713,976` bytes); `arm64` static (`ET_EXEC`, no `PT_INTERP`): **~`1.4 MiB`** (`1,426,736` bytes); `armv7` static (`ET_EXEC`, no `PT_INTERP`): **~`1.4 MiB`** (`1,457,276` bytes).
 
 See [`docs/testing-and-benchmarking.md`](docs/testing-and-benchmarking.md) for microbenchmark (`cargo bench --bench dataplane`) and `tests/perf/bench.sh` instructions.
 
