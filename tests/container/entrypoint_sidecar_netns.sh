@@ -1350,4 +1350,119 @@ case "$route_dump" in
 esac
 ip link del awgsplit0 2>/dev/null || true
 
+# 25. Real kernel TOCTOU insertion conflict (IPv4 + IPv6): operator route is
+#     inserted AFTER initial `ip [-6] route show exact` returns empty and
+#     BEFORE `ip [-6] route add`. Exclusive kernel insertion (`NLM_F_EXCL`)
+#     must reject the conflict, keep the operator route intact through
+#     teardown, and roll back the first container-owned route.
+reset_netns
+ip link add eth0 type dummy
+ip link set eth0 up
+ip addr add 192.0.2.2/24 dev eth0
+ip -6 addr add 2001:db8:1::2/64 dev eth0
+ip route add default via 192.0.2.1 dev eth0 metric 100
+ip -6 route add default via 2001:db8:1::1 dev eth0 metric 100
+
+REAL_IP=$(command -v ip)
+mkdir -p "$WORK/race_bin"
+cat > "$WORK/race_bin/ip" <<EOF
+#!/bin/sh
+if [ "\$*" = "route show exact 203.0.113.0/24" ] && [ ! -f "$WORK/race_v4.injected" ]; then
+    out=\$("$REAL_IP" "\$@")
+    rc=\$?
+    : > "$WORK/race_v4.injected"
+    "$REAL_IP" route add 203.0.113.0/24 via 192.0.2.1 dev eth0
+    [ -n "\$out" ] && printf '%s\n' "\$out"
+    exit "\$rc"
+fi
+if [ "\$*" = "-6 route show exact 2001:db8:42::/48" ] && [ ! -f "$WORK/race_v6.injected" ]; then
+    out=\$("$REAL_IP" "\$@")
+    rc=\$?
+    : > "$WORK/race_v6.injected"
+    "$REAL_IP" -6 route add 2001:db8:42::/48 via 2001:db8:1::1 dev eth0
+    [ -n "\$out" ] && printf '%s\n' "\$out"
+    exit "\$rc"
+fi
+exec "$REAL_IP" "\$@"
+EOF
+chmod +x "$WORK/race_bin/ip"
+
+rm -f "$WORK/race_v4.injected"
+cat > "$WORK/race_v4.conf" <<EOF
+private_key=$K_PRIV
+public_key=$K_P1
+endpoint=198.18.0.7:51820
+allowed_ip=198.51.100.0/24
+allowed_ip=203.0.113.0/24
+EOF
+race4_rc=0
+(
+    unset AWG_BIN
+    PATH="$WORK/race_bin:$PATH" \
+        AWG_CONF="$WORK/race_v4.conf" \
+        AWG_CONFIG_DIR="$WORK/empty_config" \
+        AWG_ADDR="10.8.1.2/32" \
+        AWG_NAT=off \
+        sh "$entry" awgrace4
+) > "$WORK/race_v4.log" 2>&1 || race4_rc=$?
+if [ "$race4_rc" -ne 0 ]; then
+    ok "real_toctou_v4: exited non-zero ($race4_rc)"
+else
+    fail "real_toctou_v4: exit code" "expected non-zero, got 0 (log: $(cat "$WORK/race_v4.log"))"
+fi
+if grep -q "FATAL: refusing to overwrite pre-existing IPv4 route for 203.0.113.0/24" "$WORK/race_v4.log"; then
+    ok "real_toctou_v4: logged FATAL pre-existing route conflict"
+else
+    fail "real_toctou_v4: FATAL log" "unexpected log: $(cat "$WORK/race_v4.log")"
+fi
+route4_dump=$(ip route show)
+case "$route4_dump" in
+    *"203.0.113.0/24 via 192.0.2.1 dev eth0"*) ok "real_toctou_v4: concurrent operator route intact after teardown" ;;
+    *) fail "real_toctou_v4: operator route" "missing 203.0.113.0/24 via 192.0.2.1 dev eth0 in: $route4_dump" ;;
+esac
+case "$route4_dump" in
+    *"198.51.100.0/24"*) fail "real_toctou_v4: rollback" "198.51.100.0/24 remained in: $route4_dump" ;;
+    *) ok "real_toctou_v4: first owned route 198.51.100.0/24 rolled back" ;;
+esac
+ip link del awgrace4 2>/dev/null || true
+
+rm -f "$WORK/race_v6.injected"
+cat > "$WORK/race_v6.conf" <<EOF
+private_key=$K_PRIV
+public_key=$K_P1
+endpoint=198.18.0.7:51820
+allowed_ip=2001:db8:41::/48
+allowed_ip=2001:db8:42::/48
+EOF
+race6_rc=0
+(
+    unset AWG_BIN
+    PATH="$WORK/race_bin:$PATH" \
+        AWG_CONF="$WORK/race_v6.conf" \
+        AWG_CONFIG_DIR="$WORK/empty_config" \
+        AWG_ADDR="fd00::2/128" \
+        AWG_NAT=off \
+        sh "$entry" awgrace6
+) > "$WORK/race_v6.log" 2>&1 || race6_rc=$?
+if [ "$race6_rc" -ne 0 ]; then
+    ok "real_toctou_v6: exited non-zero ($race6_rc)"
+else
+    fail "real_toctou_v6: exit code" "expected non-zero, got 0 (log: $(cat "$WORK/race_v6.log"))"
+fi
+if grep -q "FATAL: refusing to overwrite pre-existing IPv6 route for 2001:db8:42::/48" "$WORK/race_v6.log"; then
+    ok "real_toctou_v6: logged FATAL pre-existing route conflict"
+else
+    fail "real_toctou_v6: FATAL log" "unexpected log: $(cat "$WORK/race_v6.log")"
+fi
+route6_dump=$(ip -6 route show)
+case "$route6_dump" in
+    *"2001:db8:42::/48 via 2001:db8:1::1 dev eth0"*) ok "real_toctou_v6: concurrent operator route intact after teardown" ;;
+    *) fail "real_toctou_v6: operator route" "missing 2001:db8:42::/48 via 2001:db8:1::1 dev eth0 in: $route6_dump" ;;
+esac
+case "$route6_dump" in
+    *"2001:db8:41::/48"*) fail "real_toctou_v6: rollback" "2001:db8:41::/48 remained in: $route6_dump" ;;
+    *) ok "real_toctou_v6: first owned route 2001:db8:41::/48 rolled back" ;;
+esac
+ip link del awgrace6 2>/dev/null || true
+
 exit "$failed"

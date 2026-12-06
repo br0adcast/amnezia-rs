@@ -125,7 +125,7 @@ case "$*" in
         fi
         ;;
     "addr add "*) echo "$*" >> "$S_DIR/addrs" ;;
-    "route replace "*|"-6 route replace "*) echo "$*" >> "$S_DIR/routes" ;;
+    "route add "*|"-6 route add "*|"route replace "*|"-6 route replace "*) echo "$*" >> "$S_DIR/routes" ;;
     "route del "*|"-6 route del "*) echo "$*" >> "$S_DIR/routes_del" ;;
     "route get "*|"-6 route get "*) ;;
     "route show exact "*|"-6 route show exact "*) ;;
@@ -189,8 +189,8 @@ start srv_auto "AWG_CONFIG_DIR=$S_DIR/config"
 check_has "server auto: exit code" "rc=0" "$S_DIR/srv_auto"
 check_has "server auto: daemon started" "WG_MTU=1280 -f awgsrv0 --config $S_DIR/run/awgsrv0.conf" "$S_DIR/daemon"
 check_has "server auto: tun addr" "addr add 10.8.0.1/24 dev awgsrv0" "$S_DIR/addrs"
-check_has "server auto: peer 1 route" "route replace 10.8.0.2/32 dev awgsrv0" "$S_DIR/routes"
-check_has "server auto: peer 2 route" "route replace 10.8.0.3/32 dev awgsrv0" "$S_DIR/routes"
+check_has "server auto: peer 1 route" "route add 10.8.0.2/32 dev awgsrv0" "$S_DIR/routes"
+check_has "server auto: peer 2 route" "route add 10.8.0.3/32 dev awgsrv0" "$S_DIR/routes"
 check_lacks "server auto: no 0.0.0.0/0 route" "0.0.0.0/0" "$S_DIR/routes"
 check_has "server auto: egress NAT on eth0" "nat POSTROUTING -o eth0 -m comment --comment amnezia-rs:server-nat:awgsrv0 -j MASQUERADE" "$S_DIR/rules_added.iptables-legacy"
 check_lacks "server auto: no NAT on tun" "-o awgsrv0 -j" "$S_DIR/rules_added.iptables-legacy"
@@ -219,7 +219,7 @@ check_has "server default ignore: warned 0.0.0.0/0" "ignoring default allowed_ip
 check_has "server default ignore: warned ::/0" "ignoring default allowed_ip ::/0" "$S_DIR/srv_def"
 check_lacks "server default ignore: no 0.0.0.0/0 route" "0.0.0.0/0" "$S_DIR/routes"
 check_lacks "server default ignore: no ::/0 route" "::/0" "$S_DIR/routes"
-check_has "server default ignore: keeps peer route" "route replace 10.8.0.2/32 dev awgsrv0" "$S_DIR/routes"
+check_has "server default ignore: keeps peer route" "route add 10.8.0.2/32 dev awgsrv0" "$S_DIR/routes"
 check_has "server default ignore: NAT on eth0" "nat POSTROUTING -o eth0" "$S_DIR/rules_added.iptables-legacy"
 
 # 2b. Server .conf with expanded default spellings (1.2.3.4/0 and 0:0:0:0:0:0:0:0/0):
@@ -249,7 +249,7 @@ start srv_nat_off "AWG_CONFIG_DIR=$S_DIR/config" AWG_NAT=off
 check_has "server nat=off: exit code" "rc=0" "$S_DIR/srv_nat_off"
 check_has "server nat=off: logged disabled" "nat: disabled (AWG_NAT=off)" "$S_DIR/srv_nat_off"
 check_lacks "server nat=off: no nat POSTROUTING" "nat POSTROUTING" "$S_DIR/rules_added.iptables-legacy"
-check_has "server nat=off: keeps routes" "route replace 10.8.0.2/32 dev awgsrv0" "$S_DIR/routes"
+check_has "server nat=off: keeps routes" "route add 10.8.0.2/32 dev awgsrv0" "$S_DIR/routes"
 check_has "server nat=off: keeps MSS clamp" "mangle FORWARD -o awgsrv0" "$S_DIR/rules_added.iptables-legacy"
 
 # 4. Raw UAPI file in /config: detected directly (`--config <raw_path>`).
@@ -265,7 +265,7 @@ start srv_raw "AWG_CONFIG_DIR=$S_DIR/config_raw" AWG_ADDR="10.8.0.1/24"
 check_has "server raw UAPI: exit code" "rc=0" "$S_DIR/srv_raw"
 check_has "server raw UAPI: logged raw UAPI" "profile: raw UAPI $S_DIR/config_raw/awgsrv0.conf" "$S_DIR/srv_raw"
 check_has "server raw UAPI: daemon uses raw path" "WG_MTU=1280 -f awgsrv0 --config $S_DIR/config_raw/awgsrv0.conf" "$S_DIR/daemon"
-check_has "server raw UAPI: peer route installed" "route replace 10.8.0.2/32 dev awgsrv0" "$S_DIR/routes"
+check_has "server raw UAPI: peer route installed" "route add 10.8.0.2/32 dev awgsrv0" "$S_DIR/routes"
 check_has "server raw UAPI: egress NAT on eth0" "nat POSTROUTING -o eth0" "$S_DIR/rules_added.iptables-legacy"
 
 # 5. Server IPv6 tunnel + egress NAT6 + IPv6 MSS clamping.
@@ -287,7 +287,7 @@ AllowedIPs = 10.8.0.3/32, fd00::3/128
 EOF
 start srv_v6 "AWG_CONFIG_DIR=$S_DIR/config_v6"
 check_has "server v6: exit code" "rc=0" "$S_DIR/srv_v6"
-check_has "server v6: peer v6 route" "route replace fd00::3/128 dev awgsrv0" "$S_DIR/routes"
+check_has "server v6: peer v6 route" "route add fd00::3/128 dev awgsrv0" "$S_DIR/routes"
 check_has "server v6: egress NAT6 on eth0" "nat POSTROUTING -o eth0 -m comment --comment amnezia-rs:server-nat:awgsrv0 -j MASQUERADE" "$S_DIR/rules_added.ip6tables-legacy"
 check_has "server v6: outbound MSS6" "mangle FORWARD -o awgsrv0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu" "$S_DIR/rules_added.ip6tables-legacy"
 check_has "server v6: inbound MSS6" "mangle FORWARD -i awgsrv0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1220" "$S_DIR/rules_added.ip6tables-legacy"
@@ -320,8 +320,8 @@ check_lacks "server split-default: no 0.0.0.0/1 route" "0.0.0.0/1" "$S_DIR/route
 check_lacks "server split-default: no 128.0.0.0/1 route" "128.0.0.0/1" "$S_DIR/routes"
 check_lacks "server split-default: no ::/1 route" "::/1" "$S_DIR/routes"
 check_lacks "server split-default: no 8000::/1 route" "8000::/1" "$S_DIR/routes"
-check_has "server split-default: keeps normal v4 peer route" "route replace 10.8.0.2/32 dev awgsrv0" "$S_DIR/routes"
-check_has "server split-default: keeps normal v6 peer route" "route replace fd00::3/128 dev awgsrv0" "$S_DIR/routes"
+check_has "server split-default: keeps normal v4 peer route" "route add 10.8.0.2/32 dev awgsrv0" "$S_DIR/routes"
+check_has "server split-default: keeps normal v6 peer route" "route add fd00::3/128 dev awgsrv0" "$S_DIR/routes"
 
 # 6b. Redundant nested full-space covers (/1x2 on Peer 2 and /2x4 on Peer 3,
 #     for both IPv4 and IPv6) must ALL be ignored in server mode while keeping
@@ -351,8 +351,8 @@ for pfx in 0.0.0.0/1 128.0.0.0/1 0.0.0.0/2 64.0.0.0/2 128.0.0.0/2 192.0.0.0/2 ::
     check_has "server nested covers: warned $pfx" "ignoring default-covering allowed_ip $pfx" "$S_DIR/srv_nesteddef"
     check_lacks "server nested covers: no $pfx route" "$pfx" "$S_DIR/routes"
 done
-check_has "server nested covers: keeps normal v4 peer route" "route replace 10.8.0.2/32 dev awgsrv0" "$S_DIR/routes"
-check_has "server nested covers: keeps normal v6 peer route" "route replace fd00::3/128 dev awgsrv0" "$S_DIR/routes"
+check_has "server nested covers: keeps normal v4 peer route" "route add 10.8.0.2/32 dev awgsrv0" "$S_DIR/routes"
+check_has "server nested covers: keeps normal v6 peer route" "route add fd00::3/128 dev awgsrv0" "$S_DIR/routes"
 
 # 7. Server mode with AWG_NAT=on fails closed if egress interface is missing or
 #    -t nat fails; AWG_NAT=off still installs -t mangle MSS rules even when

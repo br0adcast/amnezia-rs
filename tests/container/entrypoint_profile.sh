@@ -114,7 +114,7 @@ case "$*" in
     "-4 addr show dev "*" scope global") echo "inet 10.8.1.2/32 scope global awgflow0" ;;
     "-6 addr show dev "*" scope global") ;;
     "-o addr show "*) ;;
-    "route replace "*|"-6 route replace "*) ;;
+    "route add "*|"-6 route add "*|"route replace "*|"-6 route replace "*) ;;
     "route del "*|"-6 route del "*) ;;
     "route get "*|"-6 route get "*) ;;
     "route show exact "*|"-6 route show exact "*) ;;

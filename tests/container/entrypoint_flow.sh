@@ -196,10 +196,10 @@ case "$*" in
         [ "${FLOW_V4:-1}" = 0 ] || echo "inet 10.8.1.2/32"
         [ "${FLOW_V6:-0}" = 0 ] || echo "inet6 fd00::2/128"
         ;;
-    "route replace "*|"-6 route replace "*)
+    "route add "*|"-6 route add "*|"route replace "*|"-6 route replace "*)
         if [ "${FLOW_ROUTE6_FAIL_IFACE:-0}" = 1 ]; then
             case "$*" in
-                "-6 route replace "*" dev awgflow0")
+                "-6 route add "*" dev awgflow0"|"-6 route replace "*" dev awgflow0")
                     echo "RTNETLINK answers: Permission denied" >&2
                     exit 2
                     ;;
@@ -433,7 +433,7 @@ printf 'private_key=%s\npublic_key=%s\nendpoint=198.51.100.7:51820\nallowed_ip=1
 : > "$FLOW_DIR/routes.uapi_term"
 start uapi_term AWG_CONF="$FLOW_DIR/uapi_term.conf" FLOW_ROUTES="$FLOW_DIR/routes.uapi_term"
 check_has "uapi trailing blank terminator: exit code" "rc=0" "$FLOW_DIR/uapi_term"
-check_has "uapi trailing blank terminator: route" "route replace 192.0.2.0/24 dev awgflow0" "$FLOW_DIR/routes.uapi_term"
+check_has "uapi trailing blank terminator: route" "route add 192.0.2.0/24 dev awgflow0" "$FLOW_DIR/routes.uapi_term"
 
 before_blank=$(grep -c '' "$FLOW_DIR/daemon")
 printf 'private_key=%s\n\npublic_key=%s\nendpoint=198.51.100.7:51820\nallowed_ip=192.0.2.0/24\n' \
@@ -442,7 +442,7 @@ printf 'private_key=%s\n\npublic_key=%s\nendpoint=198.51.100.7:51820\nallowed_ip
 start uapi_blank_before AWG_CONF="$FLOW_DIR/uapi_blank_before_peer.conf" FLOW_ROUTES="$FLOW_DIR/routes.uapi_blank_before"
 check_has "uapi blank before peer: FATAL" "FATAL:" "$FLOW_DIR/uapi_blank_before"
 check_has "uapi blank before peer: exit code" "rc=1" "$FLOW_DIR/uapi_blank_before"
-check "uapi blank before peer: no routes installed" 0 "$(grep -c 'route replace' "$FLOW_DIR/routes.uapi_blank_before" || true)"
+check "uapi blank before peer: no routes installed" 0 "$(grep -Ec 'route (add|replace)' "$FLOW_DIR/routes.uapi_blank_before" || true)"
 
 printf 'private_key=%s\npublic_key=%s\nendpoint=198.51.100.7:51820\nallowed_ip=192.0.2.0/24\n\npublic_key=%s\nallowed_ip=203.0.113.0/24\n' \
     "$K_PRIV" "$K_P1" "$K_P2" > "$FLOW_DIR/uapi_blank_between_peers.conf"
@@ -450,7 +450,7 @@ printf 'private_key=%s\npublic_key=%s\nendpoint=198.51.100.7:51820\nallowed_ip=1
 start uapi_blank_between AWG_CONF="$FLOW_DIR/uapi_blank_between_peers.conf" FLOW_ROUTES="$FLOW_DIR/routes.uapi_blank_between"
 check_has "uapi blank between peers: FATAL" "FATAL:" "$FLOW_DIR/uapi_blank_between"
 check_has "uapi blank between peers: exit code" "rc=1" "$FLOW_DIR/uapi_blank_between"
-check "uapi blank between peers: no routes installed" 0 "$(grep -c 'route replace' "$FLOW_DIR/routes.uapi_blank_between" || true)"
+check "uapi blank between peers: no routes installed" 0 "$(grep -Ec 'route (add|replace)' "$FLOW_DIR/routes.uapi_blank_between" || true)"
 check "uapi blank-line errors did not start daemon" "$before_blank" "$(grep -c '' "$FLOW_DIR/daemon")"
 
 # Fatal blank-line diagnostic reports line number only and never logs raw
@@ -477,7 +477,7 @@ printf 'private_key=%s\npublic_key=%s\nendpoint=198.51.100.7:51820\nallowed_ip=1
 : > "$FLOW_DIR/routes.uapi_removed"
 start uapi_removed AWG_CONF="$FLOW_DIR/uapi_removed_peer.conf" FLOW_ROUTES="$FLOW_DIR/routes.uapi_removed"
 check_has "uapi removed peer: exit code" "rc=0" "$FLOW_DIR/uapi_removed"
-check_has "uapi removed peer: active peer route" "route replace 192.0.2.0/24 dev awgflow0" "$FLOW_DIR/routes.uapi_removed"
+check_has "uapi removed peer: active peer route" "route add 192.0.2.0/24 dev awgflow0" "$FLOW_DIR/routes.uapi_removed"
 check "uapi removed peer: removed peer route skipped" 0 "$(grep -c '203.0.113.0/24' "$FLOW_DIR/routes.uapi_removed" || true)"
 
 # Effective per-peer AllowedIPs state across add-then-remove, repeated peer
@@ -488,7 +488,7 @@ printf 'private_key=%s\npublic_key=%s\nendpoint=198.51.100.7:51820\nallowed_ip=1
 : > "$FLOW_DIR/routes.uapi_add_remove"
 start uapi_add_remove AWG_CONF="$FLOW_DIR/uapi_add_remove.conf" FLOW_ROUTES="$FLOW_DIR/routes.uapi_add_remove"
 check_has "uapi add-then-remove: exit code" "rc=0" "$FLOW_DIR/uapi_add_remove"
-check_has "uapi add-then-remove: keeps remaining prefix" "route replace 198.51.100.0/24 dev awgflow0" "$FLOW_DIR/routes.uapi_add_remove"
+check_has "uapi add-then-remove: keeps remaining prefix" "route add 198.51.100.0/24 dev awgflow0" "$FLOW_DIR/routes.uapi_add_remove"
 check "uapi add-then-remove: removed prefix skipped" 0 "$(grep -c '192.0.2.0/24' "$FLOW_DIR/routes.uapi_add_remove" || true)"
 
 printf 'private_key=%s\npublic_key=%s\nendpoint=198.51.100.7:51820\nallowed_ip=192.0.2.0/24\nallowed_ip=198.51.100.0/24\npublic_key=%s\nallowed_ip=203.0.113.0/24\npublic_key=%s\nallowed_ip=-192.0.2.0/24\npublic_key=%s\nreplace_allowed_ips=true\nallowed_ip=10.99.0.0/24\n' \
@@ -496,10 +496,10 @@ printf 'private_key=%s\npublic_key=%s\nendpoint=198.51.100.7:51820\nallowed_ip=1
 : > "$FLOW_DIR/routes.uapi_repeated"
 start uapi_repeated AWG_CONF="$FLOW_DIR/uapi_repeated_peers.conf" FLOW_ROUTES="$FLOW_DIR/routes.uapi_repeated"
 check_has "uapi repeated peers: exit code" "rc=0" "$FLOW_DIR/uapi_repeated"
-check_has "uapi repeated peers: p1 kept prefix" "route replace 198.51.100.0/24 dev awgflow0" "$FLOW_DIR/routes.uapi_repeated"
+check_has "uapi repeated peers: p1 kept prefix" "route add 198.51.100.0/24 dev awgflow0" "$FLOW_DIR/routes.uapi_repeated"
 check "uapi repeated peers: p1 removed prefix skipped" 0 "$(grep -c '192.0.2.0/24' "$FLOW_DIR/routes.uapi_repeated" || true)"
 check "uapi repeated peers: p2 replaced old prefix skipped" 0 "$(grep -c '203.0.113.0/24' "$FLOW_DIR/routes.uapi_repeated" || true)"
-check_has "uapi repeated peers: p2 new prefix installed" "route replace 10.99.0.0/24 dev awgflow0" "$FLOW_DIR/routes.uapi_repeated"
+check_has "uapi repeated peers: p2 new prefix installed" "route add 10.99.0.0/24 dev awgflow0" "$FLOW_DIR/routes.uapi_repeated"
 
 printf 'private_key=%s\npublic_key=%s\nendpoint=198.51.100.7:51820\nallowed_ip=192.0.2.0/24\nallowed_ip=10.88.0.0/24\npublic_key=%s\nallowed_ip=192.0.2.0/24\nallowed_ip=-10.88.0.0/24\npublic_key=%s\nremove=true\npublic_key=%s\nupdate_only=true\nallowed_ip=10.77.0.0/24\n' \
     "$K_PRIV" "$K_P1" "$K_P2" "$K_P2" "$K_P3" > "$FLOW_DIR/uapi_transfer_remove.conf"
@@ -507,7 +507,7 @@ printf 'private_key=%s\npublic_key=%s\nendpoint=198.51.100.7:51820\nallowed_ip=1
 start uapi_transfer AWG_CONF="$FLOW_DIR/uapi_transfer_remove.conf" FLOW_ROUTES="$FLOW_DIR/routes.uapi_transfer"
 check_has "uapi transfer+remove: exit code" "rc=0" "$FLOW_DIR/uapi_transfer"
 check "uapi transfer+remove: transferred then removed skipped" 0 "$(grep -c '192.0.2.0/24' "$FLOW_DIR/routes.uapi_transfer" || true)"
-check_has "uapi transfer+remove: cross-peer remove ignored" "route replace 10.88.0.0/24 dev awgflow0" "$FLOW_DIR/routes.uapi_transfer"
+check_has "uapi transfer+remove: cross-peer remove ignored" "route add 10.88.0.0/24 dev awgflow0" "$FLOW_DIR/routes.uapi_transfer"
 check "uapi transfer+remove: update_only nonexistent peer skipped" 0 "$(grep -c '10.77.0.0/24' "$FLOW_DIR/routes.uapi_transfer" || true)"
 
 # Canonical IPv4/IPv6 CIDR normalization in AllowedIPs add/remove and ownership
@@ -524,11 +524,11 @@ check "uapi norm CIDR: uppercase+host-bit v6 removed" 0 "$(grep -c '2001:.*1::' 
 check "uapi norm CIDR: host-bit v4 removed" 0 "$(grep -c '192\.0\.2\.' "$FLOW_DIR/routes.uapi_norm_cidr" || true)"
 check "uapi norm CIDR: embedded-v4 v6 removed" 0 "$(grep -c 'ffff:' "$FLOW_DIR/routes.uapi_norm_cidr" || true)"
 check "uapi norm CIDR: transferred equivalent v6 removed with p2" 0 "$(grep -c '2001:.*3::' "$FLOW_DIR/routes.uapi_norm_cidr" || true)"
-check_has "uapi norm CIDR: kept v6 emitted canonically" "route replace 2001:db8:2::/64 dev awgflow0" "$FLOW_DIR/routes.uapi_norm_cidr"
-check_has "uapi norm CIDR: partial-word v6 masked" "route replace 2001:db8:8000::/33 dev awgflow0" "$FLOW_DIR/routes.uapi_norm_cidr"
-check_has "uapi norm CIDR: RFC 5952 leftmost tie-break" "route replace 2001:db8::1:0:0:1/128 dev awgflow0" "$FLOW_DIR/routes.uapi_norm_cidr"
-check_has "uapi norm CIDR: kept v4 emitted canonically" "route replace 198.51.100.0/24 dev awgflow0" "$FLOW_DIR/routes.uapi_norm_cidr"
-check_has "uapi norm CIDR: partial-octet v4 masked" "route replace 10.128.0.0/9 dev awgflow0" "$FLOW_DIR/routes.uapi_norm_cidr"
+check_has "uapi norm CIDR: kept v6 emitted canonically" "route add 2001:db8:2::/64 dev awgflow0" "$FLOW_DIR/routes.uapi_norm_cidr"
+check_has "uapi norm CIDR: partial-word v6 masked" "route add 2001:db8:8000::/33 dev awgflow0" "$FLOW_DIR/routes.uapi_norm_cidr"
+check_has "uapi norm CIDR: RFC 5952 leftmost tie-break" "route add 2001:db8::1:0:0:1/128 dev awgflow0" "$FLOW_DIR/routes.uapi_norm_cidr"
+check_has "uapi norm CIDR: kept v4 emitted canonically" "route add 198.51.100.0/24 dev awgflow0" "$FLOW_DIR/routes.uapi_norm_cidr"
+check_has "uapi norm CIDR: partial-octet v4 masked" "route add 10.128.0.0/9 dev awgflow0" "$FLOW_DIR/routes.uapi_norm_cidr"
 
 # Expanded IPv6 and non-canonical IPv4 default prefixes go through fail-closed
 # default-route handling, never the ordinary route path.
@@ -590,7 +590,7 @@ do
     check_has "bad CIDR ($cname): line number" "line $bad_line" "$FLOW_DIR/bad_${cname}"
     check_has "bad CIDR ($cname): exit code" "rc=1" "$FLOW_DIR/bad_${cname}"
     check_lacks "bad CIDR ($cname): value not logged" "$bad_val" "$FLOW_DIR/bad_${cname}"
-    check "bad CIDR ($cname): no routes installed" 0 "$(grep -c 'route replace' "$FLOW_DIR/routes.bad_${cname}" || true)"
+    check "bad CIDR ($cname): no routes installed" 0 "$(grep -Ec 'route (add|replace)' "$FLOW_DIR/routes.bad_${cname}" || true)"
 done
 check "bad CIDR inputs did not start daemon" "$before_bad_cidr" "$(grep -c '' "$FLOW_DIR/daemon")"
 
@@ -630,8 +630,8 @@ check_has "split-default v4: exit code" "rc=0" "$FLOW_DIR/split_v4"
 check_has "split-default v4: pins endpoint" "route replace 198.51.100.7/32 via 172.30.0.1 dev awgflowveth" "$FLOW_DIR/routes.split_v4"
 check_has "split-default v4: flushes v4 default" "route del default" "$FLOW_DIR/routes.split_v4"
 check_has "split-default v4: installs unreachable v4 guard" "route replace unreachable 0.0.0.0/0" "$FLOW_DIR/routes.split_v4"
-check_has "split-default v4: installs 0.0.0.0/1" "route replace 0.0.0.0/1 dev awgflow0" "$FLOW_DIR/routes.split_v4"
-check_has "split-default v4: installs 128.0.0.0/1" "route replace 128.0.0.0/1 dev awgflow0" "$FLOW_DIR/routes.split_v4"
+check_has "split-default v4: installs 0.0.0.0/1" "route add 0.0.0.0/1 dev awgflow0" "$FLOW_DIR/routes.split_v4"
+check_has "split-default v4: installs 128.0.0.0/1" "route add 128.0.0.0/1 dev awgflow0" "$FLOW_DIR/routes.split_v4"
 check_has "split-default v4: blocks unrouted v6" "-6 route replace unreachable ::/0" "$FLOW_DIR/routes.split_v4"
 
 export FLOW_V4=0 FLOW_V6=1
@@ -643,8 +643,8 @@ check_has "split-default v6: exit code" "rc=0" "$FLOW_DIR/split_v6"
 check_has "split-default v6: pins v6 endpoint" "-6 route replace 2001:db8::1/128 via fe80::1 dev awgflowveth" "$FLOW_DIR/routes.split_v6"
 check_has "split-default v6: flushes v6 default" "-6 route del default" "$FLOW_DIR/routes.split_v6"
 check_has "split-default v6: installs unreachable v6 guard" "-6 route replace unreachable ::/0" "$FLOW_DIR/routes.split_v6"
-check_has "split-default v6: installs ::/1" "-6 route replace ::/1 dev awgflow0" "$FLOW_DIR/routes.split_v6"
-check_has "split-default v6: installs 8000::/1" "-6 route replace 8000::/1 dev awgflow0" "$FLOW_DIR/routes.split_v6"
+check_has "split-default v6: installs ::/1" "-6 route add ::/1 dev awgflow0" "$FLOW_DIR/routes.split_v6"
+check_has "split-default v6: installs 8000::/1" "-6 route add 8000::/1 dev awgflow0" "$FLOW_DIR/routes.split_v6"
 check_has "split-default v6: blocks unrouted v4" "route replace unreachable 0.0.0.0/0" "$FLOW_DIR/routes.split_v6"
 
 export FLOW_V4=1 FLOW_V6=0
@@ -654,7 +654,7 @@ printf 'private_key=%s\npublic_key=%s\nendpoint=198.51.100.7:51820\nallowed_ip=1
 start overlap_ep AWG_CONF="$FLOW_DIR/overlap_ep.conf" FLOW_ROUTES="$FLOW_DIR/routes.overlap_ep"
 check_has "endpoint-overlap split: exit code" "rc=0" "$FLOW_DIR/overlap_ep"
 check_has "endpoint-overlap split: pins endpoint" "route replace 198.51.100.7/32 via 172.30.0.1 dev awgflowveth" "$FLOW_DIR/routes.overlap_ep"
-check_has "endpoint-overlap split: installs overlapping /24" "route replace 198.51.100.0/24 dev awgflow0" "$FLOW_DIR/routes.overlap_ep"
+check_has "endpoint-overlap split: installs overlapping /24" "route add 198.51.100.0/24 dev awgflow0" "$FLOW_DIR/routes.overlap_ep"
 check_lacks "endpoint-overlap split: does not flush default" "route del default" "$FLOW_DIR/routes.overlap_ep"
 
 before_exact=$(grep -c '' "$FLOW_DIR/daemon")
@@ -789,7 +789,7 @@ printf 'private_key=%s\npublic_key=%s\nallowed_ip=0.0.0.0/0\npublic_key=AAAAAAAA
 : > "$FLOW_DIR/routes.case_dummy"
 start case_dummy AWG_CONF="$FLOW_DIR/case_dummy.conf" FLOW_ROUTES="$FLOW_DIR/routes.case_dummy"
 check_has "case-insensitive + dummy peer: exit code" "rc=0" "$FLOW_DIR/case_dummy"
-check_has "case-insensitive + dummy peer: keeps active peer" "route replace 203.0.113.0/24 dev awgflow0" "$FLOW_DIR/routes.case_dummy"
+check_has "case-insensitive + dummy peer: keeps active peer" "route add 203.0.113.0/24 dev awgflow0" "$FLOW_DIR/routes.case_dummy"
 check_lacks "case-insensitive + dummy peer: drops case-insensitive removed peer" "192.0.2.0/24" "$FLOW_DIR/routes.case_dummy"
 check_lacks "case-insensitive + dummy peer: drops self-key dummy 0.0.0.0/0" "0.0.0.0/0" "$FLOW_DIR/routes.case_dummy"
 
@@ -797,7 +797,7 @@ printf 'private_key=%s\r\npublic_key=%s\r\nallowed_ip=192.0.2.0/24\r\n' "$K_PRIV
 : > "$FLOW_DIR/routes.crlf"
 start crlf_uapi AWG_CONF="$FLOW_DIR/crlf.conf" FLOW_ROUTES="$FLOW_DIR/routes.crlf"
 check_has "CRLF raw UAPI: exit code" "rc=0" "$FLOW_DIR/crlf_uapi"
-check_has "CRLF raw UAPI: installs route" "route replace 192.0.2.0/24 dev awgflow0" "$FLOW_DIR/routes.crlf"
+check_has "CRLF raw UAPI: installs route" "route add 192.0.2.0/24 dev awgflow0" "$FLOW_DIR/routes.crlf"
 
 printf 'private_key=%s\rfoo\npublic_key=%s\nallowed_ip=192.0.2.0/24\n' "$K_PRIV" "$K_P1" > "$FLOW_DIR/bare_cr.conf"
 start bare_cr_uapi AWG_CONF="$FLOW_DIR/bare_cr.conf"

@@ -64,7 +64,7 @@ pub enum EndpointNexthop {
     Resolved(Nexthop),
 }
 
-/// Route installed by this container (`ip [-6] route replace <args...>`).
+/// Route installed by this container (`ip [-6] route add/replace <args...>`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnedRoute {
     pub family: IpFamily,
@@ -117,6 +117,16 @@ fn run_ip(fam: IpFamily, args: &[&str], runner: &mut dyn CmdRunner) -> std::io::
         }
         None => runner.run("ip", args),
     }
+}
+
+fn add_route(fam: IpFamily, args: &[String], runner: &mut dyn CmdRunner) -> bool {
+    let mut cmd_args = Vec::with_capacity(args.len() + 2);
+    cmd_args.push("route");
+    cmd_args.push("add");
+    for arg in args {
+        cmd_args.push(arg.as_str());
+    }
+    matches!(run_ip(fam, &cmd_args, runner), Ok(out) if out.success())
 }
 
 fn replace_route(fam: IpFamily, args: &[String], runner: &mut dyn CmdRunner) -> bool {
@@ -1002,6 +1012,31 @@ fn is_identical_direct_route(line: &str, iface: &str) -> bool {
     has_dev
 }
 
+fn check_existing_non_default_routes(
+    fam: IpFamily,
+    prefix: &str,
+    iface: &str,
+    existing: &[String],
+    log: &mut dyn LogSink,
+) -> Result<bool, ContainerError> {
+    if existing.is_empty() {
+        return Ok(false);
+    }
+    if let Some(conflict) = existing
+        .iter()
+        .find(|line| !is_identical_direct_route(line, iface))
+    {
+        return Err(ContainerError::Route(format!(
+            "refusing to overwrite pre-existing {} route for {prefix}: {conflict}",
+            fam.label()
+        )));
+    }
+    log.log(&format!(
+        "route: {prefix} dev {iface} already present; preserving original ownership"
+    ));
+    Ok(true)
+}
+
 fn install_tunnel_route(
     fam: IpFamily,
     prefix: &str,
@@ -1010,31 +1045,36 @@ fn install_tunnel_route(
     state: &mut AppliedRoutes,
     log: &mut dyn LogSink,
 ) -> Result<(), ContainerError> {
-    if prefix != "0.0.0.0/0" && prefix != "::/0" {
+    let is_default = prefix == "0.0.0.0/0" || prefix == "::/0";
+    if !is_default {
         let existing = inspect_exact_routes(fam, prefix, runner)?;
-        if !existing.is_empty() {
-            if let Some(conflict) = existing
-                .iter()
-                .find(|line| !is_identical_direct_route(line, iface))
-            {
-                return Err(ContainerError::Route(format!(
-                    "refusing to overwrite pre-existing {} route for {prefix}: {conflict}",
-                    fam.label()
-                )));
-            }
-            log.log(&format!(
-                "route: {prefix} dev {iface} already present; preserving original ownership"
-            ));
+        if check_existing_non_default_routes(fam, prefix, iface, &existing, log)? {
             return Ok(());
         }
     }
 
-    log.log(&format!("route: {prefix} dev {iface}"));
     let args = vec![prefix.to_string(), "dev".to_string(), iface.to_string()];
-    if !replace_route(fam, &args, runner) {
-        return Err(ContainerError::Route(format!(
-            "could not install route {prefix} dev {iface}"
-        )));
+    if is_default {
+        log.log(&format!("route: {prefix} dev {iface}"));
+        if !replace_route(fam, &args, runner) {
+            return Err(ContainerError::Route(format!(
+                "could not install route {prefix} dev {iface}"
+            )));
+        }
+    } else {
+        // Use exclusive kernel insertion (`ip [-6] route add`, `NLM_F_CREATE | NLM_F_EXCL`)
+        // so a route created concurrently after inspection cannot be overwritten or
+        // claimed for teardown.
+        if !add_route(fam, &args, runner) {
+            let existing = inspect_exact_routes(fam, prefix, runner)?;
+            if check_existing_non_default_routes(fam, prefix, iface, &existing, log)? {
+                return Ok(());
+            }
+            return Err(ContainerError::Route(format!(
+                "could not install route {prefix} dev {iface}"
+            )));
+        }
+        log.log(&format!("route: {prefix} dev {iface}"));
     }
     state
         .owned_tunnel_routes
@@ -2247,7 +2287,8 @@ default via 172.18.0.1 dev eth2 metric 200
         state_v4.teardown(&mut runner_v4, false, &mut log_v4);
         assert!(!runner_v4.calls.iter().any(|(p, a)| {
             p == "ip"
-                && (a.starts_with(&["route".into(), "replace".into()])
+                && (a.starts_with(&["route".into(), "add".into()])
+                    || a.starts_with(&["route".into(), "replace".into()])
                     || a.starts_with(&["route".into(), "del".into()]))
                 && a.contains(&"203.0.113.0/24".to_string())
         }));
@@ -2295,7 +2336,9 @@ default via 172.18.0.1 dev eth2 metric 200
         state_v6.teardown(&mut runner_v6, false, &mut log_v6);
         assert!(!runner_v6.calls.iter().any(|(p, a)| {
             p == "ip"
-                && (a.contains(&"replace".to_string()) || a.contains(&"del".to_string()))
+                && (a.contains(&"add".to_string())
+                    || a.contains(&"replace".to_string())
+                    || a.contains(&"del".to_string()))
                 && a.contains(&"2001:db8:42::/48".to_string())
         }));
     }
@@ -2354,14 +2397,287 @@ default via 172.18.0.1 dev eth2 metric 200
         assert!(log.contains(
             "route: 10.8.0.0/24 dev awg0 already present; preserving original ownership"
         ));
-        assert!(!runner
-            .calls
-            .iter()
-            .any(|(p, a)| p == "ip" && a.starts_with(&["route".into(), "replace".into()])));
+        assert!(!runner.calls.iter().any(|(p, a)| {
+            p == "ip"
+                && (a.starts_with(&["route".into(), "add".into()])
+                    || a.starts_with(&["route".into(), "replace".into()]))
+        }));
 
         runner.calls.clear();
         state.teardown(&mut runner, false, &mut log);
         assert!(runner.calls.is_empty());
+    }
+
+    #[test]
+    fn phase2_non_default_route_uses_exclusive_add_and_handles_toctou_conflict_v4_and_v6() {
+        use std::cell::Cell;
+
+        let pk = peer_key(2);
+        let sysfs = setup_sysfs_dual_stack();
+        let proc6 = Path::new("/proc/sys/net/ipv6");
+
+        // IPv4: first prefix installs via `route add`; second prefix appears
+        // concurrently after inspection, causing `route add` to fail with EEXIST.
+        let text_v4 = base_uapi(&format!(
+            "public_key={pk}\nendpoint=198.18.0.7:51820\nallowed_ip=198.51.100.0/24\nallowed_ip=203.0.113.0/24\n"
+        ));
+        let (_, eff_v4) =
+            analyze_config_text(&text_v4, "race4.conf", ContainerMode::Client).unwrap();
+        let seen_v4_exact = Cell::new(0usize);
+        let mut runner_v4 = MockRunner::new();
+        runner_v4.set_handler(move |_, args| match args {
+            ["route", "show", "exact", "203.0.113.0/24"] => {
+                let n = seen_v4_exact.get();
+                seen_v4_exact.set(n + 1);
+                if n == 0 {
+                    Ok(CmdOutput {
+                        status_code: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    })
+                } else {
+                    Ok(CmdOutput {
+                        status_code: 0,
+                        stdout: "203.0.113.0/24 via 192.0.2.1 dev eth0\n".to_string(),
+                        stderr: String::new(),
+                    })
+                }
+            }
+            ["route", "add", "203.0.113.0/24", "dev", "awg0"] => Ok(CmdOutput {
+                status_code: 2,
+                stdout: String::new(),
+                stderr: "RTNETLINK answers: File exists\n".to_string(),
+            }),
+            _ => Ok(CmdOutput {
+                status_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+        });
+        let mut state_v4 = AppliedRoutes::default();
+        let mut log_v4 = VecLog::new();
+        let err_v4 = apply_phase2_routes(
+            &eff_v4,
+            ContainerMode::Client,
+            true,
+            Phase1Outcome::default(),
+            "awg0",
+            true,
+            false,
+            1420,
+            proc6,
+            &mut runner_v4,
+            &sysfs,
+            &mut state_v4,
+            &mut log_v4,
+        )
+        .unwrap_err();
+        assert!(err_v4
+            .to_string()
+            .contains("refusing to overwrite pre-existing IPv4 route for 203.0.113.0/24"));
+        assert!(runner_v4.calls.iter().any(|(p, a)| {
+            p == "ip" && a == &vec!["route", "add", "198.51.100.0/24", "dev", "awg0"]
+        }));
+        assert!(runner_v4.calls.iter().any(|(p, a)| {
+            p == "ip" && a == &vec!["route", "add", "203.0.113.0/24", "dev", "awg0"]
+        }));
+        assert!(!runner_v4.calls.iter().any(|(p, a)| {
+            p == "ip"
+                && a.starts_with(&["route".into(), "replace".into()])
+                && (a.contains(&"198.51.100.0/24".to_string())
+                    || a.contains(&"203.0.113.0/24".to_string()))
+        }));
+        assert_eq!(state_v4.owned_tunnel_routes.len(), 1);
+        assert_eq!(state_v4.owned_tunnel_routes[0].args[0], "198.51.100.0/24");
+
+        state_v4.teardown(&mut runner_v4, false, &mut log_v4);
+        assert!(runner_v4.calls.iter().any(|(p, a)| {
+            p == "ip" && a == &vec!["route", "del", "198.51.100.0/24", "dev", "awg0"]
+        }));
+        assert!(!runner_v4.calls.iter().any(|(p, a)| {
+            p == "ip"
+                && a.starts_with(&["route".into(), "del".into()])
+                && a.contains(&"203.0.113.0/24".to_string())
+        }));
+
+        // IPv6: concurrent operator route appears after inspection.
+        let text_v6 = base_uapi(&format!(
+            "public_key={pk}\nendpoint=198.18.0.7:51820\nallowed_ip=2001:db8:41::/48\nallowed_ip=2001:db8:42::/48\n"
+        ));
+        let (_, eff_v6) =
+            analyze_config_text(&text_v6, "race6.conf", ContainerMode::Client).unwrap();
+        let seen_v6_exact = Cell::new(0usize);
+        let mut runner_v6 = MockRunner::new();
+        runner_v6.set_handler(move |_, args| match args {
+            ["-6", "route", "show", "exact", "2001:db8:42::/48"] => {
+                let n = seen_v6_exact.get();
+                seen_v6_exact.set(n + 1);
+                if n == 0 {
+                    Ok(CmdOutput {
+                        status_code: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    })
+                } else {
+                    Ok(CmdOutput {
+                        status_code: 0,
+                        stdout: "2001:db8:42::/48 via fe80::1 dev eth0 metric 1024\n".to_string(),
+                        stderr: String::new(),
+                    })
+                }
+            }
+            ["-6", "route", "add", "2001:db8:42::/48", "dev", "awg0"] => Ok(CmdOutput {
+                status_code: 2,
+                stdout: String::new(),
+                stderr: "RTNETLINK answers: File exists\n".to_string(),
+            }),
+            _ => Ok(CmdOutput {
+                status_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+        });
+        let mut state_v6 = AppliedRoutes::default();
+        let mut log_v6 = VecLog::new();
+        let err_v6 = apply_phase2_routes(
+            &eff_v6,
+            ContainerMode::Client,
+            true,
+            Phase1Outcome::default(),
+            "awg0",
+            false,
+            true,
+            1420,
+            proc6,
+            &mut runner_v6,
+            &sysfs,
+            &mut state_v6,
+            &mut log_v6,
+        )
+        .unwrap_err();
+        assert!(err_v6
+            .to_string()
+            .contains("refusing to overwrite pre-existing IPv6 route for 2001:db8:42::/48"));
+        assert!(!runner_v6.calls.iter().any(|(p, a)| {
+            p == "ip"
+                && a.contains(&"replace".to_string())
+                && (a.contains(&"2001:db8:41::/48".to_string())
+                    || a.contains(&"2001:db8:42::/48".to_string()))
+        }));
+        state_v6.teardown(&mut runner_v6, false, &mut log_v6);
+        assert!(runner_v6.calls.iter().any(|(p, a)| {
+            p == "ip" && a == &vec!["-6", "route", "del", "2001:db8:41::/48", "dev", "awg0"]
+        }));
+        assert!(!runner_v6.calls.iter().any(|(p, a)| {
+            p == "ip"
+                && a.contains(&"del".to_string())
+                && a.contains(&"2001:db8:42::/48".to_string())
+        }));
+    }
+
+    #[test]
+    fn phase2_non_default_route_toctou_identical_and_non_conflict_failures() {
+        use std::cell::Cell;
+
+        let pk = peer_key(2);
+        let sysfs = setup_sysfs_dual_stack();
+        let proc6 = Path::new("/proc/sys/net/ipv6");
+
+        // Concurrent identical direct route on `awg0`: succeeds without taking ownership.
+        let text = base_uapi(&format!(
+            "public_key={pk}\nendpoint=198.18.0.7:51820\nallowed_ip=203.0.113.0/24\n"
+        ));
+        let (_, eff) =
+            analyze_config_text(&text, "race_ident.conf", ContainerMode::Client).unwrap();
+        let seen = Cell::new(0usize);
+        let mut runner = MockRunner::new();
+        runner.set_handler(move |_, args| match args {
+            ["route", "show", "exact", "203.0.113.0/24"] => {
+                let n = seen.get();
+                seen.set(n + 1);
+                Ok(CmdOutput {
+                    status_code: 0,
+                    stdout: if n == 0 {
+                        String::new()
+                    } else {
+                        "203.0.113.0/24 dev awg0\n".to_string()
+                    },
+                    stderr: String::new(),
+                })
+            }
+            ["route", "add", "203.0.113.0/24", "dev", "awg0"] => Ok(CmdOutput {
+                status_code: 2,
+                stdout: String::new(),
+                stderr: "RTNETLINK answers: File exists\n".to_string(),
+            }),
+            _ => Ok(CmdOutput {
+                status_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+        });
+        let mut state = AppliedRoutes::default();
+        let mut log = VecLog::new();
+        apply_phase2_routes(
+            &eff,
+            ContainerMode::Client,
+            true,
+            Phase1Outcome::default(),
+            "awg0",
+            true,
+            false,
+            1420,
+            proc6,
+            &mut runner,
+            &sysfs,
+            &mut state,
+            &mut log,
+        )
+        .unwrap();
+        assert!(state.owned_tunnel_routes.is_empty());
+        assert!(log.contains(
+            "route: 203.0.113.0/24 dev awg0 already present; preserving original ownership"
+        ));
+        runner.calls.clear();
+        state.teardown(&mut runner, false, &mut log);
+        assert!(runner.calls.is_empty());
+
+        // Non-conflict `route add` failure (e.g. ENETDOWN) with empty re-check fails closed.
+        let mut runner_err = MockRunner::new();
+        runner_err.set_handler(|_, args| match args {
+            ["route", "add", "203.0.113.0/24", "dev", "awg0"] => Ok(CmdOutput {
+                status_code: 2,
+                stdout: String::new(),
+                stderr: "RTNETLINK answers: Network is down\n".to_string(),
+            }),
+            _ => Ok(CmdOutput {
+                status_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+        });
+        let mut state_err = AppliedRoutes::default();
+        let mut log_err = VecLog::new();
+        let err = apply_phase2_routes(
+            &eff,
+            ContainerMode::Client,
+            true,
+            Phase1Outcome::default(),
+            "awg0",
+            true,
+            false,
+            1420,
+            proc6,
+            &mut runner_err,
+            &sysfs,
+            &mut state_err,
+            &mut log_err,
+        )
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("could not install route 203.0.113.0/24 dev awg0"));
+        assert!(state_err.owned_tunnel_routes.is_empty());
     }
 
     #[test]

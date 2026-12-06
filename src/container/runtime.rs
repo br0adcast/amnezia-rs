@@ -2721,17 +2721,18 @@ mod tests {
         assert!(
             log.contains("FATAL: refusing to overwrite pre-existing IPv4 route for 203.0.113.0/24")
         );
-        // First owned tunnel route was installed and then rolled back on failure.
+        // First owned tunnel route was installed exclusively via `route add` and rolled back on failure.
         assert!(runner.calls.iter().any(|(p, a)| {
-            p == "ip" && a == &vec!["route", "replace", "198.51.100.0/24", "dev", "awg0"]
+            p == "ip" && a == &vec!["route", "add", "198.51.100.0/24", "dev", "awg0"]
         }));
         assert!(runner.calls.iter().any(|(p, a)| {
             p == "ip" && a == &vec!["route", "del", "198.51.100.0/24", "dev", "awg0"]
         }));
-        // Conflicting operator route was NEVER replaced or deleted.
+        // Conflicting operator route was NEVER added, replaced, or deleted.
         assert!(!runner.calls.iter().any(|(p, a)| {
             p == "ip"
-                && (a.starts_with(&["route".into(), "replace".into()])
+                && (a.starts_with(&["route".into(), "add".into()])
+                    || a.starts_with(&["route".into(), "replace".into()])
                     || a.starts_with(&["route".into(), "del".into()]))
                 && a.contains(&"203.0.113.0/24".to_string())
         }));
