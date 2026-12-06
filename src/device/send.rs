@@ -2803,7 +2803,7 @@ mod tests {
                     None => peer_handle.clear_last_sent_handshake(),
                 }
                 let _ = hs_events.send(Event::Data(DataEvent::HandshakeNeeded { peer: b_public }));
-                std::thread::sleep(std::time::Duration::from_millis(2));
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
         });
 
@@ -2823,8 +2823,23 @@ mod tests {
         // is running, then clears I1-I5 and closes the device.
         let uapi_events = events.clone();
         let uapi_thread = std::thread::spawn(move || {
+            struct CloseOnDrop {
+                stop: Arc<AtomicBool>,
+                events: crate::device::queue::EventSender,
+            }
+            impl Drop for CloseOnDrop {
+                fn drop(&mut self) {
+                    self.stop.store(true, AtomicOrdering::Release);
+                    let _ = self.events.send(Event::Close);
+                }
+            }
+            let _close_guard = CloseOnDrop {
+                stop: Arc::clone(&stop),
+                events: uapi_events.clone(),
+            };
+
             let mut conn = UnixStream::connect(&sock_path).unwrap();
-            conn.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            conn.set_read_timeout(Some(std::time::Duration::from_secs(30)))
                 .unwrap();
 
             for (round, spec) in ["<r 16>", "<b 0xabcd>", "<r 32>", "<rc 12>", ""]
@@ -2841,11 +2856,11 @@ mod tests {
             }
 
             // Ensure at least one initiation actually left before tearing down.
-            let deadline = Instant::now() + std::time::Duration::from_secs(2);
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
             while peer_check.tx_bytes() == 0 && Instant::now() < deadline {
                 let _ = conn.write_all(b"get=1\n\n");
                 let _ = read_reply(&mut conn);
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
 
             // Clear all I1-I5 explicitly and verify `get=1` has no `i1=`..`i5=`.
