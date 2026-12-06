@@ -3904,10 +3904,17 @@ mod tests {
             bind_ref.recv_batch_call_count()
         );
 
+        // With `workers = 2`, the socket fd belongs to `run_rx` (which drops
+        // short garbage datagrams without waking the control loop). Send an
+        // authenticated keepalive so `run_rx` reports to the control thread
+        // via its wake eventfd and `b.run()` observes `Event::Close`.
         control.send(Event::Close).unwrap();
-        let _ = a.bind.as_ref().unwrap().send(
-            &[0u8; 4],
-            &Endpoint::parse(&format!("127.0.0.1:{b_port}")).unwrap(),
+        assert!(
+            wait_until(|| {
+                a.send_keepalive(&b_pub);
+                handle.is_finished()
+            }),
+            "B did not shut down after Event::Close"
         );
         let b = handle.join().unwrap();
         assert!(b.is_closed());

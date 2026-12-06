@@ -2794,16 +2794,28 @@ mod tests {
         let hs_events = events.clone();
 
         // Thread 1: repeatedly triggers handshake initiations (which read and
-        // execute I1-I5) while rewinding the rate-limit stamp.
+        // execute I1-I5) while rewinding the rate-limit stamp. Uses the real
+        // per-peer `claim_handshake_needed` coalescing gate so at most one
+        // `HandshakeNeeded` sits in the control queue at a time and slower
+        // environments (such as QEMU user-mode emulation) never build a
+        // multi-batch backlog that starves UAPI servicing.
         let hs_thread = std::thread::spawn(move || {
             let old = Instant::now().checked_sub(std::time::Duration::from_secs(60));
             while !stop_hs.load(AtomicOrdering::Acquire) {
-                match old {
-                    Some(ts) => peer_handle.set_last_sent_handshake(ts),
-                    None => peer_handle.clear_last_sent_handshake(),
+                if peer_handle.claim_handshake_needed() {
+                    match old {
+                        Some(ts) => peer_handle.set_last_sent_handshake(ts),
+                        None => peer_handle.clear_last_sent_handshake(),
+                    }
+                    if hs_events
+                        .try_send(Event::Data(DataEvent::HandshakeNeeded { peer: b_public }))
+                        .is_err()
+                    {
+                        peer_handle.clear_handshake_needed();
+                    }
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
                 }
-                let _ = hs_events.send(Event::Data(DataEvent::HandshakeNeeded { peer: b_public }));
-                std::thread::sleep(std::time::Duration::from_millis(10));
             }
         });
 
@@ -2826,21 +2838,29 @@ mod tests {
             struct CloseOnDrop {
                 stop: Arc<AtomicBool>,
                 events: crate::device::queue::EventSender,
+                conn: Option<UnixStream>,
             }
             impl Drop for CloseOnDrop {
                 fn drop(&mut self) {
                     self.stop.store(true, AtomicOrdering::Release);
-                    let _ = self.events.send(Event::Close);
+                    let _ = self.events.try_send(Event::Close);
+                    if let Some(mut conn) = self.conn.take() {
+                        // Wake `epoll_wait` after `Event::Close` is queued so
+                        // `device.run()` exits promptly even on test panic.
+                        let _ = conn.write_all(b"get=1\n\n");
+                    }
                 }
             }
-            let _close_guard = CloseOnDrop {
-                stop: Arc::clone(&stop),
-                events: uapi_events.clone(),
-            };
 
-            let mut conn = UnixStream::connect(&sock_path).unwrap();
+            let conn = UnixStream::connect(&sock_path).unwrap();
             conn.set_read_timeout(Some(std::time::Duration::from_secs(30)))
                 .unwrap();
+            let mut close_guard = CloseOnDrop {
+                stop: Arc::clone(&stop),
+                events: uapi_events.clone(),
+                conn: Some(conn),
+            };
+            let conn = close_guard.conn.as_mut().unwrap();
 
             for (round, spec) in ["<r 16>", "<b 0xabcd>", "<r 32>", "<rc 12>", ""]
                 .iter()
@@ -2851,7 +2871,7 @@ mod tests {
                 let key = format!("i{}", (round % 5) + 1);
                 let req = format!("set=1\n{key}={spec}\n\n");
                 conn.write_all(req.as_bytes()).unwrap();
-                let resp = read_reply(&mut conn);
+                let resp = read_reply(conn);
                 assert_eq!(resp, "errno=0\n\n", "failed setting {key}={spec}: {resp:?}");
             }
 
@@ -2859,17 +2879,17 @@ mod tests {
             let deadline = Instant::now() + std::time::Duration::from_secs(10);
             while peer_check.tx_bytes() == 0 && Instant::now() < deadline {
                 let _ = conn.write_all(b"get=1\n\n");
-                let _ = read_reply(&mut conn);
+                let _ = read_reply(conn);
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
 
             // Clear all I1-I5 explicitly and verify `get=1` has no `i1=`..`i5=`.
             conn.write_all(b"set=1\ni1=\ni2=\ni3=\ni4=\ni5=\n\n")
                 .unwrap();
-            assert_eq!(read_reply(&mut conn), "errno=0\n\n");
+            assert_eq!(read_reply(conn), "errno=0\n\n");
 
             conn.write_all(b"get=1\n\n").unwrap();
-            let cfg = read_reply(&mut conn);
+            let cfg = read_reply(conn);
             assert!(cfg.ends_with("errno=0\n\n"), "{cfg:?}");
             for k in ["i1=", "i2=", "i3=", "i4=", "i5="] {
                 assert!(!cfg.contains(k), "{k} was not cleared:\n{cfg}");
@@ -2878,7 +2898,8 @@ mod tests {
             stop.store(true, AtomicOrdering::Release);
             let _ = uapi_events.send(Event::Close);
             let _ = conn.write_all(b"get=1\n\n");
-            let _ = read_reply(&mut conn);
+            let _ = read_reply(conn);
+            close_guard.conn.take();
         });
 
         device.run().unwrap();

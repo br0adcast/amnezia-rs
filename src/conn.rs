@@ -991,7 +991,9 @@ impl UdpBind {
     }
 
     /// Test seam: returns a `UdpBind` holding a non-socket eventfd so
-    /// socket-specific `setsockopt` calls (`SO_MARK`) reliably fail with `ENOTSOCK`.
+    /// socket-specific `setsockopt` calls (`SO_MARK`) reliably fail with
+    /// `ENOTSOCK` on native Linux (or `ENOPROTOOPT` under `qemu-user`, which
+    /// intercepts `SO_MARK` before forwarding to the host kernel).
     #[cfg(test)]
     pub(crate) fn non_socket_for_test() -> UdpBind {
         // SAFETY: plain syscall creating an owned eventfd closed on Drop.
