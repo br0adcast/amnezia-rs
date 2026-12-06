@@ -236,7 +236,7 @@ impl Coalescer {
             } else {
                 self.buf[2..4].copy_from_slice(&(total as u16).to_be_bytes());
                 self.buf[10..12].copy_from_slice(&[0, 0]);
-                let sum = ones_complement(&self.buf[..iph_len], 0);
+                let sum = ipv4_header_sum(&self.buf[..iph_len]);
                 self.buf[10..12].copy_from_slice(&(!fold(sum)).to_be_bytes());
             }
 
@@ -379,13 +379,50 @@ fn same_headers(
         && first[tcp + 20..tcp + tcph_len] == packet[tcp + 20..tcp + tcph_len]
 }
 
+/// Fast inline one's-complement sum over an IPv4 header (direct 5-word sum
+/// for the standard 20-byte header; falls back to `ones_complement` when IP
+/// options are present).
+#[inline]
+fn ipv4_header_sum(hdr: &[u8]) -> u32 {
+    if let Ok(hdr20) = <&[u8; 20]>::try_from(hdr) {
+        let sum = u64::from(u32::from_le_bytes([hdr20[0], hdr20[1], hdr20[2], hdr20[3]]))
+            + u64::from(u32::from_le_bytes([hdr20[4], hdr20[5], hdr20[6], hdr20[7]]))
+            + u64::from(u32::from_le_bytes([
+                hdr20[8], hdr20[9], hdr20[10], hdr20[11],
+            ]))
+            + u64::from(u32::from_le_bytes([
+                hdr20[12], hdr20[13], hdr20[14], hdr20[15],
+            ]))
+            + u64::from(u32::from_le_bytes([
+                hdr20[16], hdr20[17], hdr20[18], hdr20[19],
+            ]));
+        return u32::from(fold64(sum).swap_bytes());
+    }
+    ones_complement(hdr, 0)
+}
+
+/// Sum of the TCP pseudo-header over `(src, dst, TCP_PROTO, tcp_len)`, unfolded.
+#[inline]
+fn tcp_pseudo_sum(src: &[u8], dst: &[u8], v6: bool, tcp_len: usize) -> u32 {
+    let addr_sum = if v6 {
+        let s0 = u64::from_le_bytes(src[0..8].try_into().unwrap());
+        let s1 = u64::from_le_bytes(src[8..16].try_into().unwrap());
+        let d0 = u64::from_le_bytes(dst[0..8].try_into().unwrap());
+        let d1 = u64::from_le_bytes(dst[8..16].try_into().unwrap());
+        let sum = u128::from(s0) + u128::from(s1) + u128::from(d0) + u128::from(d1);
+        u32::from(fold128(sum).swap_bytes())
+    } else {
+        let s = u32::from_le_bytes(src[..4].try_into().unwrap());
+        let d = u32::from_le_bytes(dst[..4].try_into().unwrap());
+        u32::from(fold64(u64::from(s) + u64::from(d)).swap_bytes())
+    };
+    addr_sum + (TCP_PROTO as u32) + (tcp_len as u32)
+}
+
 /// Sum of the TCP pseudo-header, unfolded.
+#[inline]
 fn pseudo_header_sum(key: &Key, tcp_len: usize) -> u32 {
-    let addr_len = if key.v6 { 16 } else { 4 };
-    let mut sum = ones_complement(&key.src[..addr_len], 0);
-    sum = ones_complement(&key.dst[..addr_len], sum);
-    sum += (TCP_PROTO as u32) + (tcp_len as u32);
-    sum
+    tcp_pseudo_sum(&key.src, &key.dst, key.v6, tcp_len)
 }
 
 /// Validates the IPv4 header and TCP checksums of a plain TCP/IPv4 packet
@@ -406,7 +443,7 @@ pub fn ones_complement_checksum(data: &[u8]) -> u16 {
 /// Whether the stack would take `packet` as it is: its IPv4 header checksum,
 /// and its TCP checksum over the pseudo-header, header and payload.
 fn checksums_valid(packet: &[u8], key: &Key, iph_len: usize) -> bool {
-    if !key.v6 && fold(ones_complement(&packet[..iph_len], 0)) != 0xffff {
+    if !key.v6 && fold(ipv4_header_sum(&packet[..iph_len])) != 0xffff {
         return false;
     }
     let pseudo = pseudo_header_sum(key, packet.len() - iph_len);
@@ -415,40 +452,130 @@ fn checksums_valid(packet: &[u8], key: &Key, iph_len: usize) -> bool {
 
 /// One's-complement sum of `data`, continuing from `start`, folded to 16 bits
 /// (0 only when both are 0). The sum does not depend on byte order (RFC 1071,
-/// 2.B), so the 16-bit words are summed as the little-endian values they are
-/// in memory, with no byte swap per word and in vector registers, and the
-/// folded result is swapped once. A block of 32 768 words cannot overflow its
-/// 32-bit sum.
+/// 2.B), so wider little-endian words are summed without byte swaps and folded
+/// modulo `2^16 - 1` before a single final byte swap.
 fn ones_complement(data: &[u8], start: u32) -> u32 {
-    let mut sum = u64::from(fold64(u64::from(start)).swap_bytes());
-    let (words, last) = data.as_chunks::<2>();
-    for block in words.chunks(32_768) {
-        let mut part = 0u32;
-        for word in block {
-            part += u32::from(u16::from_le_bytes(*word));
-        }
-        sum += u64::from(part);
+    #[cfg(target_arch = "x86_64")]
+    if data.len() >= 64 && has_avx2() {
+        // SAFETY: `has_avx2()` verified AVX2 support on this CPU.
+        return unsafe { ones_complement_avx2(data, start) };
+    }
+    ones_complement_portable(data, start)
+}
+
+#[inline]
+fn finish_tail(rem: &[u8], mut acc: u128) -> u32 {
+    let (chunks8, rem) = rem.as_chunks::<8>();
+    for chunk in chunks8 {
+        acc += u128::from(u64::from_le_bytes(*chunk));
+    }
+    let (chunks2, last) = rem.as_chunks::<2>();
+    for word in chunks2 {
+        acc += u128::from(u16::from_le_bytes(*word));
     }
     if let [last] = last {
-        sum += u64::from(*last);
+        acc += u128::from(*last);
     }
-    u32::from(fold64(sum).swap_bytes())
+    u32::from(fold128(acc).swap_bytes())
+}
+
+fn ones_complement_portable(data: &[u8], start: u32) -> u32 {
+    let acc = u128::from(fold64(u64::from(start)).swap_bytes());
+    let (chunks32, rem) = data.as_chunks::<32>();
+    let (mut s0, mut s1, mut s2, mut s3) = (0u128, 0u128, 0u128, 0u128);
+    for chunk in chunks32 {
+        s0 += u128::from(u64::from_le_bytes(chunk[0..8].try_into().unwrap()));
+        s1 += u128::from(u64::from_le_bytes(chunk[8..16].try_into().unwrap()));
+        s2 += u128::from(u64::from_le_bytes(chunk[16..24].try_into().unwrap()));
+        s3 += u128::from(u64::from_le_bytes(chunk[24..32].try_into().unwrap()));
+    }
+    finish_tail(rem, acc + s0 + s1 + s2 + s3)
+}
+
+#[cfg(target_arch = "x86_64")]
+static AVX2_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx2() -> bool {
+    use std::sync::atomic::Ordering;
+    match AVX2_CACHE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let detected = std::arch::is_x86_feature_detected!("avx2");
+            AVX2_CACHE.store(if detected { 2 } else { 1 }, Ordering::Relaxed);
+            detected
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn ones_complement_avx2(data: &[u8], start: u32) -> u32 {
+    use core::arch::x86_64::*;
+
+    let mut acc = u128::from(fold64(u64::from(start)).swap_bytes());
+    let (chunks64, rem) = data.as_chunks::<64>();
+    let mask32 = _mm256_set1_epi64x(0xffff_ffff);
+
+    // Chunk at `1 << 24` 64B blocks (1 GiB) so the combined 8-way 64-bit
+    // lane sum (`<= 8 * 2^24 * (2^32 - 1) < 2^59`) can never overflow `u64`.
+    for block in chunks64.chunks(1 << 24) {
+        let mut acc0 = _mm256_setzero_si256();
+        let mut acc1 = _mm256_setzero_si256();
+        let mut acc2 = _mm256_setzero_si256();
+        let mut acc3 = _mm256_setzero_si256();
+
+        for chunk in block {
+            let ptr = chunk.as_ptr();
+            // SAFETY: `chunk` is 64 bytes (`2 * 32`), valid for unaligned loads.
+            let v0 = unsafe { _mm256_loadu_si256(ptr.cast::<__m256i>()) };
+            let v1 = unsafe { _mm256_loadu_si256(ptr.add(32).cast::<__m256i>()) };
+
+            acc0 = _mm256_add_epi64(acc0, _mm256_and_si256(v0, mask32));
+            acc1 = _mm256_add_epi64(acc1, _mm256_srli_epi64(v0, 32));
+            acc2 = _mm256_add_epi64(acc2, _mm256_and_si256(v1, mask32));
+            acc3 = _mm256_add_epi64(acc3, _mm256_srli_epi64(v1, 32));
+        }
+
+        let sum01 = _mm256_add_epi64(acc0, acc1);
+        let sum23 = _mm256_add_epi64(acc2, acc3);
+        let sum_all = _mm256_add_epi64(sum01, sum23);
+        let lo128 = _mm256_castsi256_si128(sum_all);
+        let hi128 = _mm256_extracti128_si256(sum_all, 1);
+        let sum128 = _mm_add_epi64(lo128, hi128);
+        let l0 = _mm_cvtsi128_si64(sum128) as u64;
+        let l1 = _mm_extract_epi64(sum128, 1) as u64;
+        acc += u128::from(l0) + u128::from(l1);
+    }
+
+    finish_tail(rem, acc)
+}
+
+/// Fold a 128-bit running sum into 16 bits.
+#[inline]
+fn fold128(sum: u128) -> u16 {
+    let lo = sum as u64;
+    let hi = (sum >> 64) as u64;
+    let (s, carry) = lo.overflowing_add(hi);
+    fold64(s.wrapping_add(u64::from(carry)))
 }
 
 /// Fold a 64-bit running sum into 16 bits.
+#[inline]
 fn fold64(mut sum: u64) -> u16 {
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    sum as u16
+    sum = (sum & 0xffff_ffff) + (sum >> 32);
+    sum = (sum & 0xffff_ffff) + (sum >> 32);
+    sum = (sum & 0xffff) + (sum >> 16);
+    ((sum & 0xffff) + (sum >> 16)) as u16
 }
 
 /// Fold a running sum into 16 bits.
+#[inline]
 fn fold(mut sum: u32) -> u16 {
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    sum as u16
+    sum = (sum & 0xffff) + (sum >> 16);
+    ((sum & 0xffff) + (sum >> 16)) as u16
 }
 
 /// Reasons a super-packet cannot be split.
@@ -669,7 +796,7 @@ fn split_target(
             buf[2..4].copy_from_slice(&(total as u16).to_be_bytes());
             buf[4..6].copy_from_slice(&base_id.wrapping_add(index as u16).to_be_bytes());
             buf[10..12].copy_from_slice(&[0, 0]);
-            let sum = !fold(ones_complement(&buf[..csum_start], 0));
+            let sum = !fold(ipv4_header_sum(&buf[..csum_start]));
             buf[10..12].copy_from_slice(&sum.to_be_bytes());
         }
 
@@ -741,10 +868,13 @@ fn zero_and_finish_checksum(
         (12usize, 16usize)
     };
     let addr_len = if v6 { 16 } else { 4 };
-    let mut sum = ones_complement(&packet[src..src + addr_len], 0);
-    sum = ones_complement(&packet[dst..dst + addr_len], sum);
-    sum += TCP_PROTO as u32 + tcp_len as u32;
-    sum = ones_complement(&packet[csum_start..], sum);
+    let pseudo = tcp_pseudo_sum(
+        &packet[src..src + addr_len],
+        &packet[dst..dst + addr_len],
+        v6,
+        tcp_len,
+    );
+    let sum = ones_complement(&packet[csum_start..], pseudo);
     let value = !fold(sum);
     // A zero checksum means "not computed" for UDP; TCP has no such rule, but
     // the canonical form is 0xffff either way.
@@ -1449,7 +1579,7 @@ mod tests {
     #[test]
     fn the_wide_sum_folds_like_the_plain_one() {
         let mut state = 0x2545_f491_4f6c_dd1du64;
-        let data: Vec<u8> = (0..65_535)
+        let data: Vec<u8> = (0..65_540)
             .map(|_| {
                 state ^= state << 13;
                 state ^= state >> 7;
@@ -1457,17 +1587,89 @@ mod tests {
                 state as u8
             })
             .collect();
-        for len in (0..=80).chain([1399, 1400, 1401, 65_534, 65_535]) {
-            for start in [0u32, 1, 0xffff, 0x1_0000, 0x7fff_ffff] {
-                assert_eq!(
-                    fold(ones_complement(&data[..len], start)),
-                    fold16(sum16(&data[..len], u64::from(start))),
-                    "length {len}, start {start:#x}"
-                );
+        let starts = [0u32, 1, 0xffff, 0x1_0000, 0x7fff_ffff, u32::MAX];
+        for len in (0..=512).chain([1399, 1400, 1401, 1420, 1500, 65_534, 65_535]) {
+            for offset in [0usize, 1, 3] {
+                let slice = &data[offset..offset + len];
+                for start in starts {
+                    let expected = fold16(sum16(slice, u64::from(start)));
+                    let dispatched = ones_complement(slice, start);
+                    let portable = ones_complement_portable(slice, start);
+                    assert_eq!(
+                        fold(dispatched),
+                        expected,
+                        "dispatched len={len}, offset={offset}, start={start:#x}"
+                    );
+                    assert_eq!(
+                        fold(portable),
+                        expected,
+                        "portable len={len}, offset={offset}, start={start:#x}"
+                    );
+                    assert_eq!(
+                        dispatched, portable,
+                        "exact u32 mismatch len={len}, offset={offset}, start={start:#x}"
+                    );
+                    #[cfg(target_arch = "x86_64")]
+                    if has_avx2() {
+                        // SAFETY: `has_avx2()` verified AVX2 support.
+                        let avx2 = unsafe { ones_complement_avx2(slice, start) };
+                        assert_eq!(
+                            avx2, portable,
+                            "avx2 mismatch len={len}, offset={offset}, start={start:#x}"
+                        );
+                    }
+                }
             }
         }
         assert_eq!(ones_complement(&[0; 9], 0), 0, "zeros sum to zero");
+        assert_eq!(ones_complement(&[0; 129], 0), 0, "zeros sum to zero");
         assert_eq!(fold(ones_complement(&[0xff; 64], 0)), 0xffff);
+        assert_eq!(fold(ones_complement(&[0xff; 192], 0)), 0xffff);
+        assert_eq!(
+            fold(ones_complement(&[0xff; 193], 0)),
+            fold16(sum16(&[0xff; 193], 0))
+        );
+        assert_eq!(
+            fold(ones_complement(&[0xff; 193], 0xffff)),
+            fold16(sum16(&[0xff; 193], 0xffff))
+        );
+    }
+
+    #[test]
+    fn inline_ipv4_header_and_pseudo_sums_match_ones_complement() {
+        for len in [20usize, 24, 60] {
+            for offset in [0usize, 1, 3] {
+                let mut buf = vec![0u8; offset + len];
+                for (i, b) in buf[offset..].iter_mut().enumerate() {
+                    *b = (i as u8).wrapping_mul(29).wrapping_add(7);
+                }
+                assert_eq!(
+                    fold(ipv4_header_sum(&buf[offset..])),
+                    fold(ones_complement(&buf[offset..], 0)),
+                    "ipv4_header_sum len={len}, offset={offset}"
+                );
+            }
+        }
+
+        let src4 = [192, 0, 2, 10];
+        let dst4 = [198, 51, 100, 20];
+        let ref4 = ones_complement(&dst4, ones_complement(&src4, 0)) + TCP_PROTO as u32 + 1400;
+        assert_eq!(
+            fold(tcp_pseudo_sum(&src4, &dst4, false, 1400)),
+            fold(ref4),
+            "v4 tcp_pseudo_sum"
+        );
+
+        let src6 = [0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6];
+        let dst6 = [
+            0x20, 0x01, 0x0d, 0xb8, 0xff, 0xfe, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+        ];
+        let ref6 = ones_complement(&dst6, ones_complement(&src6, 0)) + TCP_PROTO as u32 + 1400;
+        assert_eq!(
+            fold(tcp_pseudo_sum(&src6, &dst6, true, 1400)),
+            fold(ref6),
+            "v6 tcp_pseudo_sum"
+        );
     }
 
     /// A segment joins a run only if the stack would take it alone; a damaged

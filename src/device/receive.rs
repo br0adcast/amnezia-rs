@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use super::gso::{Coalescer, Push};
 use crate::awg::hdrprot;
 use crate::conn::{Endpoint, IpFamily, RecvBatch, RECV_BATCH};
-use crate::crypto::{PublicKey, KEY_SIZE, TAG_SIZE};
+use crate::crypto::{PublicKey, KEY_SIZE};
 use crate::device::device::AwgParams;
 use crate::util::UintRange;
 
@@ -875,17 +875,11 @@ fn resolve_inline<'a, S: Sink>(
 /// Opens a transport message's content (`[ciphertext][tag]`, counter nonce,
 /// empty AAD) into `plain`; `false` when it does not authenticate.
 fn open_transport(keypair: &Keypair, counter: u64, content: &[u8], plain: &mut Vec<u8>) -> bool {
-    if content.len() < TAG_SIZE {
-        return false;
-    }
-    // `resize` keeps the existing allocation: in steady state this neither
-    // allocates nor zeroes, because `open` overwrites every byte anyway.
-    plain.resize(content.len() - TAG_SIZE, 0);
     let mut nonce = [0u8; 12];
     nonce[4..].copy_from_slice(&counter.to_le_bytes());
     keypair
         .recv_cipher()
-        .open(plain, &nonce, &[], content)
+        .open_into_vec(plain, &nonce, &[], content)
         .is_ok()
 }
 
@@ -2414,7 +2408,7 @@ impl Device {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::HeaderCipherKey;
+    use crate::crypto::{HeaderCipherKey, TAG_SIZE};
 
     const KEY_BYTES: [u8; 32] = [
         0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,

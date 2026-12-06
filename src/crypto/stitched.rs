@@ -482,6 +482,31 @@ impl Stitched {
         ciphertext: &[u8],
         plaintext: &mut [u8],
     ) -> [u8; 16] {
+        // SAFETY: `MaybeUninit<u8>` has identical layout to `u8`, and
+        // `open_uninit` writes initialized bytes to every slot `0..ciphertext.len()`.
+        let uninit = unsafe {
+            core::slice::from_raw_parts_mut(
+                plaintext.as_mut_ptr().cast::<core::mem::MaybeUninit<u8>>(),
+                plaintext.len(),
+            )
+        };
+        self.open_uninit(key, nonce, aad, ciphertext, uninit)
+    }
+
+    /// Decrypts `ciphertext` into an uninitialized `plaintext` buffer of the
+    /// same length and returns the computed tag over `aad` and `ciphertext`.
+    ///
+    /// Every byte `0..ciphertext.len()` of `plaintext` is initialized upon
+    /// return; the caller must still verify the returned tag before exposing
+    /// `plaintext` (or wipe it with `volatile_zero_uninit` on mismatch).
+    pub(super) fn open_uninit(
+        self,
+        key: &[u8; 32],
+        nonce: &[u8; 12],
+        aad: &[u8],
+        ciphertext: &[u8],
+        plaintext: &mut [core::mem::MaybeUninit<u8>],
+    ) -> [u8; 16] {
         #[cfg(not(any(
             all(
                 target_arch = "x86_64",
@@ -525,11 +550,14 @@ impl Stitched {
                     nonce: *nonce,
                 },
             });
-            // SAFETY: the routine reads `ciphertext.len()` bytes of `ciphertext`
-            // and writes as many into `plaintext` (a separate, exclusive buffer),
-            // reads `aad.len()` bytes of `aad`, and reads `data.0.input` before it
-            // leaves the tag in `data.0.output`; `data.0` has the alignment and
-            // layout the routine expects.
+            let out = plaintext.as_mut_ptr().cast::<u8>();
+            // SAFETY: BoringSSL's `chacha20_poly1305_open_*` assembly is
+            // write-only on `out` (it never reads uninitialized bytes from
+            // `out`) and initializes every byte `0..ciphertext.len()` in that
+            // separate, exclusive buffer. It reads `ciphertext.len()` bytes of
+            // `ciphertext`, `aad.len()` bytes of `aad`, and `data.0.input`
+            // before writing the tag to `data.0.output`; `data.0` matches the
+            // expected ABI layout and alignment.
             unsafe {
                 match self {
                     #[cfg(all(
@@ -538,7 +566,7 @@ impl Stitched {
                         target_os = "linux"
                     ))]
                     Self::Sse41 => awg_chacha20_poly1305_open_sse41(
-                        plaintext.as_mut_ptr(),
+                        out,
                         ciphertext.as_ptr(),
                         ciphertext.len(),
                         aad.as_ptr(),
@@ -551,7 +579,7 @@ impl Stitched {
                         target_os = "linux"
                     ))]
                     Self::Avx2 => awg_chacha20_poly1305_open_avx2(
-                        plaintext.as_mut_ptr(),
+                        out,
                         ciphertext.as_ptr(),
                         ciphertext.len(),
                         aad.as_ptr(),
@@ -565,7 +593,7 @@ impl Stitched {
                         target_os = "linux"
                     ))]
                     Self::Neon => awg_chacha20_poly1305_open(
-                        plaintext.as_mut_ptr(),
+                        out,
                         ciphertext.as_ptr(),
                         ciphertext.len(),
                         aad.as_ptr(),

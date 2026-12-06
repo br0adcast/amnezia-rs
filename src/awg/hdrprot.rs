@@ -40,7 +40,9 @@
 //! `apply` is its own inverse. Choosing the correct slice per message kind and
 //! wiring it into the send/receive data path is T2.5.
 
-use crate::crypto::{chacha20_xor, HeaderCipherKey};
+use crate::crypto::{
+    chacha20_block0, chacha20_block0_x4, chacha20_xor, chacha20_xor_16_x4, HeaderCipherKey,
+};
 
 /// `HeaderCipherNonceSize` (`noise-types.go:23`): the ChaCha20 nonce length,
 /// also the minimum `S1`-`S4` enforced when a header-protection key is set.
@@ -101,9 +103,7 @@ impl HeaderProtectionCipher {
     /// header both start the keystream afresh and fit in it, so one block
     /// serves a whole transport message.
     pub fn keystream_block(&self) -> [u8; 64] {
-        let mut block = [0u8; 64];
-        self.apply(&mut block);
-        block
+        chacha20_block0(self.key.as_bytes(), &self.nonce)
     }
 }
 
@@ -139,9 +139,58 @@ pub(crate) fn fill_keystream_from_pad(
         return false;
     };
     let salt: &[u8; HEADER_CIPHER_NONCE_SIZE] = salt.try_into().unwrap();
-    out.fill(0);
-    chacha20_xor(key.as_bytes(), salt, out);
+    *out = chacha20_block0(key.as_bytes(), salt);
     true
+}
+
+/// Applies 16-byte header protection to 4 transport headers sharing a
+/// pre-validated `key` across 4 distinct salts.
+#[inline]
+pub(crate) fn apply_16_x4(
+    key: &HeaderCipherKey,
+    salts: [&[u8; HEADER_CIPHER_NONCE_SIZE]; 4],
+    targets: [&mut [u8; 16]; 4],
+) {
+    chacha20_xor_16_x4(key.as_bytes(), salts, targets);
+}
+
+/// Fills 4 64-byte keystream blocks sharing a pre-validated `key` across 4
+/// distinct salts.
+#[inline]
+pub(crate) fn fill_keystream_x4(
+    key: &HeaderCipherKey,
+    salts: [&[u8; HEADER_CIPHER_NONCE_SIZE]; 4],
+    out: &mut [[u8; 64]; 4],
+) {
+    chacha20_block0_x4(key.as_bytes(), salts, out);
+}
+
+/// Applies 16-byte header protection to 4 transport headers in place. No-op
+/// when `key` is zero.
+#[inline]
+pub fn apply_batch_16(
+    key: &HeaderCipherKey,
+    salts: [&[u8; HEADER_CIPHER_NONCE_SIZE]; 4],
+    targets: [&mut [u8; 16]; 4],
+) {
+    if !key.is_zero() {
+        apply_16_x4(key, salts, targets);
+    }
+}
+
+/// Derives 4 64-byte header-protection keystream blocks in one batched pass.
+/// Returns `None` when `key` is zero.
+#[inline]
+pub fn keystream_blocks_x4(
+    key: &HeaderCipherKey,
+    salts: [&[u8; HEADER_CIPHER_NONCE_SIZE]; 4],
+) -> Option<[[u8; 64]; 4]> {
+    if key.is_zero() {
+        return None;
+    }
+    let mut out = [[0u8; 64]; 4];
+    fill_keystream_x4(key, salts, &mut out);
+    Some(out)
 }
 
 /// `unprotect`: the inverse of [`protect`]. Identical, since XOR is involutive.
@@ -390,5 +439,41 @@ mod tests {
             "fill_keystream_from_pad must zero out dirty buffers before applying keystream"
         );
         assert!(!fill_keystream_from_pad(&k, &pad[..11], &mut dirty));
+    }
+
+    #[test]
+    fn batched_x4_helpers_match_single_block_and_respect_zero_key() {
+        let k = key();
+        let salts: [[u8; HEADER_CIPHER_NONCE_SIZE]; 4] = [
+            [0x10; HEADER_CIPHER_NONCE_SIZE],
+            [0x21; HEADER_CIPHER_NONCE_SIZE],
+            [0x32; HEADER_CIPHER_NONCE_SIZE],
+            [0x43; HEADER_CIPHER_NONCE_SIZE],
+        ];
+        let salt_refs = [&salts[0], &salts[1], &salts[2], &salts[3]];
+
+        let blocks = keystream_blocks_x4(&k, salt_refs).unwrap();
+        for (i, salt) in salts.iter().enumerate() {
+            let expected = HeaderProtectionCipher::new(&k, salt)
+                .unwrap()
+                .keystream_block();
+            assert_eq!(blocks[i], expected, "keystream_blocks_x4[{i}]");
+        }
+        assert!(keystream_blocks_x4(&zero_key(), salt_refs).is_none());
+
+        let initial: [[u8; 16]; 4] = [[0xaa; 16], [0xbb; 16], [0xcc; 16], [0xdd; 16]];
+        let mut batched = initial;
+        let [t0, t1, t2, t3] = &mut batched;
+        apply_batch_16(&k, salt_refs, [t0, t1, t2, t3]);
+        for (i, salt) in salts.iter().enumerate() {
+            let mut single = initial[i];
+            protect(&k, salt, &mut single);
+            assert_eq!(batched[i], single, "apply_batch_16[{i}]");
+        }
+
+        let mut untouched = initial;
+        let [u0, u1, u2, u3] = &mut untouched;
+        apply_batch_16(&zero_key(), salt_refs, [u0, u1, u2, u3]);
+        assert_eq!(untouched, initial);
     }
 }

@@ -396,6 +396,28 @@ impl ChaCha20Poly1305Cipher {
         self.seal_in_place(dst, nonce, aad, msg_len)
     }
 
+    /// Encrypts `message` in place and returns the 16-byte authentication tag.
+    pub fn seal_in_place_detached(
+        &self,
+        message: &mut [u8],
+        nonce: &[u8; 12],
+        aad: &[u8],
+    ) -> Result<[u8; TAG_SIZE], CryptoError> {
+        if message.len() as u64 > MAX_MESSAGE_LEN {
+            return Err(CryptoError::BufferSize);
+        }
+        match self.stitched {
+            Some(stitched) => Ok(stitched.seal(&self.key, nonce, aad, message)),
+            None => {
+                let (mut stream, mac) = self.start(nonce);
+                stream
+                    .try_apply_keystream(message)
+                    .map_err(|_| CryptoError::BufferSize)?;
+                Ok(Self::tag(mac, aad, message))
+            }
+        }
+    }
+
     /// Encrypts `buf[..msg_len]` where it already sits and writes the tag into
     /// the `TAG_SIZE` bytes that follow.
     ///
@@ -409,21 +431,80 @@ impl ChaCha20Poly1305Cipher {
         aad: &[u8],
         msg_len: usize,
     ) -> Result<(), CryptoError> {
-        if buf.len().checked_sub(TAG_SIZE) != Some(msg_len) || msg_len as u64 > MAX_MESSAGE_LEN {
+        if buf.len().checked_sub(TAG_SIZE) != Some(msg_len) {
             return Err(CryptoError::BufferSize);
         }
         let (message, tag_slot) = buf.split_at_mut(msg_len);
-        let tag = match self.stitched {
-            Some(stitched) => stitched.seal(&self.key, nonce, aad, message),
+        let tag = self.seal_in_place_detached(message, nonce, aad)?;
+        tag_slot.copy_from_slice(&tag);
+        Ok(())
+    }
+
+    /// Authenticates and decrypts `ciphertext` (ciphertext followed by the
+    /// 16-byte tag) into `dst`, overwriting any prior contents without
+    /// zero-initializing spare capacity upfront.
+    ///
+    /// Always clears `dst` first. On authentication failure, `dst` remains
+    /// empty and any unauthenticated bytes written to spare capacity are wiped
+    /// with volatile writes before returning [`CryptoError::AuthenticationFailed`].
+    pub fn open_into_vec(
+        &self,
+        dst: &mut Vec<u8>,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<(), CryptoError> {
+        dst.clear();
+        if ciphertext.len() < TAG_SIZE {
+            return Err(CryptoError::BufferSize);
+        }
+        let msg_len = ciphertext.len() - TAG_SIZE;
+        if msg_len as u64 > MAX_MESSAGE_LEN {
+            return Err(CryptoError::BufferSize);
+        }
+        let (ct, tag) = ciphertext.split_at(msg_len);
+        let tag: &[u8; TAG_SIZE] = tag
+            .try_into()
+            .map_err(|_| CryptoError::AuthenticationFailed)?;
+        dst.reserve(msg_len);
+        match self.stitched {
+            Some(stitched) => {
+                // One pass decrypts while it authenticates, so a forgery is
+                // already written into spare capacity when its tag turns out
+                // wrong: wipe those bytes and keep `dst.len() == 0`.
+                let computed = stitched.open_uninit(
+                    &self.key,
+                    nonce,
+                    aad,
+                    ct,
+                    &mut dst.spare_capacity_mut()[..msg_len],
+                );
+                if !constant_time_eq(&computed, tag) {
+                    crate::util::volatile_zero_uninit(&mut dst.spare_capacity_mut()[..msg_len]);
+                    return Err(CryptoError::AuthenticationFailed);
+                }
+                // SAFETY: `dst.reserve(msg_len)` ensured spare capacity >= `msg_len`
+                // while `dst.len() == 0`, and `stitched.open_uninit` initialized
+                // every byte `0..msg_len` of `dst.spare_capacity_mut()[..msg_len]`.
+                unsafe {
+                    dst.set_len(msg_len);
+                }
+            }
             None => {
                 let (mut stream, mac) = self.start(nonce);
-                stream
-                    .try_apply_keystream(message)
-                    .map_err(|_| CryptoError::BufferSize)?;
-                Self::tag(mac, aad, message)
+                // Authenticated before anything is decrypted: a forgery
+                // leaves `dst` empty and spare capacity untouched.
+                if !constant_time_eq(&Self::tag(mac, aad, ct), tag) {
+                    return Err(CryptoError::AuthenticationFailed);
+                }
+                dst.extend_from_slice(ct);
+                if stream.try_apply_keystream(dst).is_err() {
+                    crate::util::volatile_zero(dst);
+                    dst.clear();
+                    return Err(CryptoError::BufferSize);
+                }
             }
-        };
-        tag_slot.copy_from_slice(&tag);
+        }
         Ok(())
     }
 
@@ -631,10 +712,510 @@ pub fn blake2s128(key: &[u8], input: &[u8]) -> [u8; 16] {
     result
 }
 
+/// ChaCha20 RFC 8439 block 0 (`counter = 0`) keystream generator.
+#[inline]
+fn quarter_round_rows(r0: &mut [u32; 4], r1: &mut [u32; 4], r2: &mut [u32; 4], r3: &mut [u32; 4]) {
+    for i in 0..4 {
+        r0[i] = r0[i].wrapping_add(r1[i]);
+        r3[i] = (r3[i] ^ r0[i]).rotate_left(16);
+        r2[i] = r2[i].wrapping_add(r3[i]);
+        r1[i] = (r1[i] ^ r2[i]).rotate_left(12);
+        r0[i] = r0[i].wrapping_add(r1[i]);
+        r3[i] = (r3[i] ^ r0[i]).rotate_left(8);
+        r2[i] = r2[i].wrapping_add(r3[i]);
+        r1[i] = (r1[i] ^ r2[i]).rotate_left(7);
+    }
+}
+
+#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
+fn chacha20_block0_portable(key: &[u8; KEY_SIZE], nonce: &[u8; 12]) -> [u8; 64] {
+    const CONSTANTS: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
+
+    #[repr(C)]
+    struct WorkState {
+        init1: [u32; 4],
+        init2: [u32; 4],
+        r0: [u32; 4],
+        r1: [u32; 4],
+        r2: [u32; 4],
+        r3: [u32; 4],
+    }
+
+    let init1 = [
+        u32::from_le_bytes(key[0..4].try_into().unwrap()),
+        u32::from_le_bytes(key[4..8].try_into().unwrap()),
+        u32::from_le_bytes(key[8..12].try_into().unwrap()),
+        u32::from_le_bytes(key[12..16].try_into().unwrap()),
+    ];
+    let init2 = [
+        u32::from_le_bytes(key[16..20].try_into().unwrap()),
+        u32::from_le_bytes(key[20..24].try_into().unwrap()),
+        u32::from_le_bytes(key[24..28].try_into().unwrap()),
+        u32::from_le_bytes(key[28..32].try_into().unwrap()),
+    ];
+    let init3 = [
+        0u32,
+        u32::from_le_bytes(nonce[0..4].try_into().unwrap()),
+        u32::from_le_bytes(nonce[4..8].try_into().unwrap()),
+        u32::from_le_bytes(nonce[8..12].try_into().unwrap()),
+    ];
+
+    let mut work = WorkState {
+        init1,
+        init2,
+        r0: CONSTANTS,
+        r1: init1,
+        r2: init2,
+        r3: init3,
+    };
+
+    for _ in 0..10 {
+        quarter_round_rows(&mut work.r0, &mut work.r1, &mut work.r2, &mut work.r3);
+        work.r1 = [work.r1[1], work.r1[2], work.r1[3], work.r1[0]];
+        work.r2 = [work.r2[2], work.r2[3], work.r2[0], work.r2[1]];
+        work.r3 = [work.r3[3], work.r3[0], work.r3[1], work.r3[2]];
+        quarter_round_rows(&mut work.r0, &mut work.r1, &mut work.r2, &mut work.r3);
+        work.r1 = [work.r1[3], work.r1[0], work.r1[1], work.r1[2]];
+        work.r2 = [work.r2[2], work.r2[3], work.r2[0], work.r2[1]];
+        work.r3 = [work.r3[1], work.r3[2], work.r3[3], work.r3[0]];
+    }
+
+    for i in 0..4 {
+        work.r0[i] = work.r0[i].wrapping_add(CONSTANTS[i]);
+        work.r1[i] = work.r1[i].wrapping_add(work.init1[i]);
+        work.r2[i] = work.r2[i].wrapping_add(work.init2[i]);
+        work.r3[i] = work.r3[i].wrapping_add(init3[i]);
+    }
+
+    let mut out = [0u8; 64];
+    for (row_idx, row) in [work.r0, work.r1, work.r2, work.r3].iter().enumerate() {
+        for (col_idx, &word) in row.iter().enumerate() {
+            let off = (row_idx * 4 + col_idx) * 4;
+            out[off..off + 4].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+
+    crate::util::volatile_zero_bytes_of(&mut work);
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+static SSSE3_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_ssse3() -> bool {
+    use std::sync::atomic::Ordering;
+    match SSSE3_CACHE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let detected = std::arch::is_x86_feature_detected!("ssse3");
+            SSSE3_CACHE.store(if detected { 2 } else { 1 }, Ordering::Relaxed);
+            detected
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! chacha20_block0_sse_rounds {
+    ($key:expr, $nonce:expr, $rot16:expr, $rot8:expr) => {{
+        use core::arch::x86_64::*;
+
+        let init0 = _mm_set_epi32(
+            0x6b20_6574_u32 as i32,
+            0x7962_2d32_u32 as i32,
+            0x3320_646e_u32 as i32,
+            0x6170_7865_u32 as i32,
+        );
+        // SAFETY: `key` is 32 bytes, so both 16-byte halves are valid for
+        // unaligned loads directly into XMM registers without spilling key
+        // material to the stack.
+        let init1 = _mm_loadu_si128($key.as_ptr().cast::<__m128i>());
+        let init2 = _mm_loadu_si128($key[16..].as_ptr().cast::<__m128i>());
+        let n_lo = u64::from_le_bytes($nonce[0..8].try_into().unwrap());
+        let n_hi = u32::from_le_bytes($nonce[8..12].try_into().unwrap());
+        let init3 = _mm_set_epi32(n_hi as i32, (n_lo >> 32) as i32, n_lo as i32, 0);
+
+        let mut r0 = init0;
+        let mut r1 = init1;
+        let mut r2 = init2;
+        let mut r3 = init3;
+
+        macro_rules! qround {
+            () => {
+                r0 = _mm_add_epi32(r0, r1);
+                r3 = $rot16(_mm_xor_si128(r3, r0));
+                r2 = _mm_add_epi32(r2, r3);
+                let t = _mm_xor_si128(r1, r2);
+                r1 = _mm_or_si128(_mm_slli_epi32(t, 12), _mm_srli_epi32(t, 20));
+
+                r0 = _mm_add_epi32(r0, r1);
+                r3 = $rot8(_mm_xor_si128(r3, r0));
+                r2 = _mm_add_epi32(r2, r3);
+                let t = _mm_xor_si128(r1, r2);
+                r1 = _mm_or_si128(_mm_slli_epi32(t, 7), _mm_srli_epi32(t, 25));
+            };
+        }
+
+        for _ in 0..10 {
+            qround!();
+            r1 = _mm_shuffle_epi32(r1, 0x39);
+            r2 = _mm_shuffle_epi32(r2, 0x4e);
+            r3 = _mm_shuffle_epi32(r3, 0x93);
+            qround!();
+            r1 = _mm_shuffle_epi32(r1, 0x93);
+            r2 = _mm_shuffle_epi32(r2, 0x4e);
+            r3 = _mm_shuffle_epi32(r3, 0x39);
+        }
+
+        ([init0, init1, init2, init3], [r0, r1, r2, r3])
+    }};
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn chacha20_block0_ssse3(key: &[u8; KEY_SIZE], nonce: &[u8; 12]) -> [u8; 64] {
+    use core::arch::x86_64::*;
+
+    let rot16_mask = _mm_set_epi8(13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2);
+    let rot8_mask = _mm_set_epi8(14, 13, 12, 15, 10, 9, 8, 11, 6, 5, 4, 7, 2, 1, 0, 3);
+    // SAFETY: `ssse3` target feature is enabled and `key`/`nonce` have fixed sizes.
+    let (init, r) = unsafe {
+        chacha20_block0_sse_rounds!(key, nonce, |x| _mm_shuffle_epi8(x, rot16_mask), |x| {
+            _mm_shuffle_epi8(x, rot8_mask)
+        })
+    };
+    let mut out = [0u8; 64];
+    let ptr = out.as_mut_ptr().cast::<__m128i>();
+    // SAFETY: `out` is 64 bytes (`4 * 16`), valid for unaligned 16-byte stores.
+    unsafe {
+        _mm_storeu_si128(ptr, _mm_add_epi32(r[0], init[0]));
+        _mm_storeu_si128(ptr.add(1), _mm_add_epi32(r[1], init[1]));
+        _mm_storeu_si128(ptr.add(2), _mm_add_epi32(r[2], init[2]));
+        _mm_storeu_si128(ptr.add(3), _mm_add_epi32(r[3], init[3]));
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn chacha20_block0_sse2(key: &[u8; KEY_SIZE], nonce: &[u8; 12]) -> [u8; 64] {
+    use core::arch::x86_64::*;
+
+    // SAFETY: SSE2 is baseline on x86_64 and `key`/`nonce` have fixed sizes.
+    let (init, r) = unsafe {
+        chacha20_block0_sse_rounds!(
+            key,
+            nonce,
+            |x| _mm_or_si128(_mm_slli_epi32(x, 16), _mm_srli_epi32(x, 16)),
+            |x| _mm_or_si128(_mm_slli_epi32(x, 8), _mm_srli_epi32(x, 24))
+        )
+    };
+    let mut out = [0u8; 64];
+    let ptr = out.as_mut_ptr().cast::<__m128i>();
+    // SAFETY: `out` is 64 bytes (`4 * 16`), valid for unaligned 16-byte stores.
+    unsafe {
+        _mm_storeu_si128(ptr, _mm_add_epi32(r[0], init[0]));
+        _mm_storeu_si128(ptr.add(1), _mm_add_epi32(r[1], init[1]));
+        _mm_storeu_si128(ptr.add(2), _mm_add_epi32(r[2], init[2]));
+        _mm_storeu_si128(ptr.add(3), _mm_add_epi32(r[3], init[3]));
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn chacha20_xor_16_ssse3(key: &[u8; KEY_SIZE], nonce: &[u8; 12], buf: &mut [u8; 16]) {
+    use core::arch::x86_64::*;
+
+    let rot16_mask = _mm_set_epi8(13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2);
+    let rot8_mask = _mm_set_epi8(14, 13, 12, 15, 10, 9, 8, 11, 6, 5, 4, 7, 2, 1, 0, 3);
+    // SAFETY: `ssse3` target feature is enabled and `buf` is `[u8; 16]`.
+    unsafe {
+        let (init, r) =
+            chacha20_block0_sse_rounds!(key, nonce, |x| _mm_shuffle_epi8(x, rot16_mask), |x| {
+                _mm_shuffle_epi8(x, rot8_mask)
+            });
+        let keystream0 = _mm_add_epi32(r[0], init[0]);
+        let ptr = buf.as_mut_ptr().cast::<__m128i>();
+        let v = _mm_loadu_si128(ptr);
+        _mm_storeu_si128(ptr, _mm_xor_si128(v, keystream0));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn chacha20_xor_16_sse2(key: &[u8; KEY_SIZE], nonce: &[u8; 12], buf: &mut [u8; 16]) {
+    use core::arch::x86_64::*;
+
+    // SAFETY: SSE2 is baseline on x86_64 and `buf` is `[u8; 16]`.
+    unsafe {
+        let (init, r) = chacha20_block0_sse_rounds!(
+            key,
+            nonce,
+            |x| _mm_or_si128(_mm_slli_epi32(x, 16), _mm_srli_epi32(x, 16)),
+            |x| _mm_or_si128(_mm_slli_epi32(x, 8), _mm_srli_epi32(x, 24))
+        );
+        let keystream0 = _mm_add_epi32(r[0], init[0]);
+        let ptr = buf.as_mut_ptr().cast::<__m128i>();
+        let v = _mm_loadu_si128(ptr);
+        _mm_storeu_si128(ptr, _mm_xor_si128(v, keystream0));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+static AVX2_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx2() -> bool {
+    use std::sync::atomic::Ordering;
+    match AVX2_CACHE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let detected = std::arch::is_x86_feature_detected!("avx2");
+            AVX2_CACHE.store(if detected { 2 } else { 1 }, Ordering::Relaxed);
+            detected
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! chacha20_block0_x4_avx2_rounds {
+    ($key:expr, $nonces:expr) => {{
+        use core::arch::x86_64::*;
+
+        #[inline(always)]
+        fn nonce_lane(nonce: &[u8; 12]) -> __m128i {
+            let n_lo = u64::from_le_bytes(nonce[0..8].try_into().unwrap());
+            let n_hi = u32::from_le_bytes(nonce[8..12].try_into().unwrap());
+            // SAFETY: `_mm_set_epi32` only operates on registers.
+            unsafe { _mm_set_epi32(n_hi as i32, (n_lo >> 32) as i32, n_lo as i32, 0) }
+        }
+
+        let init0_128 = _mm_set_epi32(
+            0x6b20_6574_u32 as i32,
+            0x7962_2d32_u32 as i32,
+            0x3320_646e_u32 as i32,
+            0x6170_7865_u32 as i32,
+        );
+        let init0 = _mm256_broadcastsi128_si256(init0_128);
+        // SAFETY: `key` is 32 bytes; each 16-byte half is loaded directly into
+        // XMM and broadcast to both 128-bit lanes of YMM with zero stack key copies.
+        let init1 = _mm256_broadcastsi128_si256(_mm_loadu_si128($key.as_ptr().cast::<__m128i>()));
+        let init2 =
+            _mm256_broadcastsi128_si256(_mm_loadu_si128($key[16..].as_ptr().cast::<__m128i>()));
+        let init3_a = _mm256_set_m128i(nonce_lane($nonces[1]), nonce_lane($nonces[0]));
+        let init3_b = _mm256_set_m128i(nonce_lane($nonces[3]), nonce_lane($nonces[2]));
+
+        let rot16_mask = _mm256_broadcastsi128_si256(_mm_set_epi8(
+            13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2,
+        ));
+        let rot8_mask = _mm256_broadcastsi128_si256(_mm_set_epi8(
+            14, 13, 12, 15, 10, 9, 8, 11, 6, 5, 4, 7, 2, 1, 0, 3,
+        ));
+
+        let (mut a0, mut a1, mut a2, mut a3) = (init0, init1, init2, init3_a);
+        let (mut b0, mut b1, mut b2, mut b3) = (init0, init1, init2, init3_b);
+
+        macro_rules! qround_x2 {
+            () => {
+                a0 = _mm256_add_epi32(a0, a1);
+                b0 = _mm256_add_epi32(b0, b1);
+                a3 = _mm256_shuffle_epi8(_mm256_xor_si256(a3, a0), rot16_mask);
+                b3 = _mm256_shuffle_epi8(_mm256_xor_si256(b3, b0), rot16_mask);
+                a2 = _mm256_add_epi32(a2, a3);
+                b2 = _mm256_add_epi32(b2, b3);
+                let ta = _mm256_xor_si256(a1, a2);
+                let tb = _mm256_xor_si256(b1, b2);
+                a1 = _mm256_or_si256(_mm256_slli_epi32(ta, 12), _mm256_srli_epi32(ta, 20));
+                b1 = _mm256_or_si256(_mm256_slli_epi32(tb, 12), _mm256_srli_epi32(tb, 20));
+
+                a0 = _mm256_add_epi32(a0, a1);
+                b0 = _mm256_add_epi32(b0, b1);
+                a3 = _mm256_shuffle_epi8(_mm256_xor_si256(a3, a0), rot8_mask);
+                b3 = _mm256_shuffle_epi8(_mm256_xor_si256(b3, b0), rot8_mask);
+                a2 = _mm256_add_epi32(a2, a3);
+                b2 = _mm256_add_epi32(b2, b3);
+                let ta = _mm256_xor_si256(a1, a2);
+                let tb = _mm256_xor_si256(b1, b2);
+                a1 = _mm256_or_si256(_mm256_slli_epi32(ta, 7), _mm256_srli_epi32(ta, 25));
+                b1 = _mm256_or_si256(_mm256_slli_epi32(tb, 7), _mm256_srli_epi32(tb, 25));
+            };
+        }
+
+        for _ in 0..10 {
+            qround_x2!();
+            a1 = _mm256_shuffle_epi32(a1, 0x39);
+            b1 = _mm256_shuffle_epi32(b1, 0x39);
+            a2 = _mm256_shuffle_epi32(a2, 0x4e);
+            b2 = _mm256_shuffle_epi32(b2, 0x4e);
+            a3 = _mm256_shuffle_epi32(a3, 0x93);
+            b3 = _mm256_shuffle_epi32(b3, 0x93);
+            qround_x2!();
+            a1 = _mm256_shuffle_epi32(a1, 0x93);
+            b1 = _mm256_shuffle_epi32(b1, 0x93);
+            a2 = _mm256_shuffle_epi32(a2, 0x4e);
+            b2 = _mm256_shuffle_epi32(b2, 0x4e);
+            a3 = _mm256_shuffle_epi32(a3, 0x39);
+            b3 = _mm256_shuffle_epi32(b3, 0x39);
+        }
+
+        (
+            [init0, init1, init2, init3_a, init3_b],
+            [a0, a1, a2, a3],
+            [b0, b1, b2, b3],
+        )
+    }};
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn chacha20_block0_x4_avx2(
+    key: &[u8; KEY_SIZE],
+    nonces: [&[u8; 12]; 4],
+    out: &mut [[u8; 64]; 4],
+) {
+    use core::arch::x86_64::*;
+
+    // SAFETY: `avx2` is enabled; `key` is 32B, `nonces` are 12B, `out` has 4×64B blocks.
+    unsafe {
+        let ([init0, init1, init2, init3_a, init3_b], a, b) =
+            chacha20_block0_x4_avx2_rounds!(key, nonces);
+
+        let rows_a = [
+            _mm256_add_epi32(a[0], init0),
+            _mm256_add_epi32(a[1], init1),
+            _mm256_add_epi32(a[2], init2),
+            _mm256_add_epi32(a[3], init3_a),
+        ];
+        let rows_b = [
+            _mm256_add_epi32(b[0], init0),
+            _mm256_add_epi32(b[1], init1),
+            _mm256_add_epi32(b[2], init2),
+            _mm256_add_epi32(b[3], init3_b),
+        ];
+
+        let p0 = out[0].as_mut_ptr().cast::<__m128i>();
+        let p1 = out[1].as_mut_ptr().cast::<__m128i>();
+        let p2 = out[2].as_mut_ptr().cast::<__m128i>();
+        let p3 = out[3].as_mut_ptr().cast::<__m128i>();
+        for i in 0..4 {
+            _mm_storeu_si128(p0.add(i), _mm256_castsi256_si128(rows_a[i]));
+            _mm_storeu_si128(p1.add(i), _mm256_extracti128_si256(rows_a[i], 1));
+            _mm_storeu_si128(p2.add(i), _mm256_castsi256_si128(rows_b[i]));
+            _mm_storeu_si128(p3.add(i), _mm256_extracti128_si256(rows_b[i], 1));
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn chacha20_xor_16_x4_avx2(
+    key: &[u8; KEY_SIZE],
+    nonces: [&[u8; 12]; 4],
+    bufs: [&mut [u8; 16]; 4],
+) {
+    use core::arch::x86_64::*;
+
+    // SAFETY: `avx2` is enabled; `key` is 32B, `nonces` are 12B, `bufs` are 4×16B.
+    unsafe {
+        let ([init0, ..], a, b) = chacha20_block0_x4_avx2_rounds!(key, nonces);
+        let ks_a = _mm256_add_epi32(a[0], init0);
+        let ks_b = _mm256_add_epi32(b[0], init0);
+
+        let k0 = _mm256_castsi256_si128(ks_a);
+        let k1 = _mm256_extracti128_si256(ks_a, 1);
+        let k2 = _mm256_castsi256_si128(ks_b);
+        let k3 = _mm256_extracti128_si256(ks_b, 1);
+
+        for (buf, ks) in bufs.into_iter().zip([k0, k1, k2, k3]) {
+            let ptr = buf.as_mut_ptr().cast::<__m128i>();
+            let v = _mm_loadu_si128(ptr);
+            _mm_storeu_si128(ptr, _mm_xor_si128(v, ks));
+        }
+    }
+}
+
+/// Computes block 0 (`counter = 0`) of the raw RFC 8439 ChaCha20 keystream.
+pub(crate) fn chacha20_block0(key: &[u8; KEY_SIZE], nonce: &[u8; 12]) -> [u8; 64] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_ssse3() {
+            // SAFETY: `has_ssse3()` verified SSSE3 support on this CPU.
+            return unsafe { chacha20_block0_ssse3(key, nonce) };
+        }
+        // SAFETY: SSE2 is part of the x86_64 baseline.
+        unsafe { chacha20_block0_sse2(key, nonce) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        chacha20_block0_portable(key, nonce)
+    }
+}
+
+/// Computes 4 independent ChaCha20 block-0 keystream blocks sharing `key`
+/// across 4 distinct nonces.
+pub(crate) fn chacha20_block0_x4(
+    key: &[u8; KEY_SIZE],
+    nonces: [&[u8; 12]; 4],
+    out: &mut [[u8; 64]; 4],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        // SAFETY: `has_avx2()` verified AVX2 support on this CPU.
+        unsafe { chacha20_block0_x4_avx2(key, nonces, out) };
+        return;
+    }
+    for (slot, nonce) in out.iter_mut().zip(nonces) {
+        *slot = chacha20_block0(key, nonce);
+    }
+}
+
+/// XORs 4 independent 16-byte buffers in place using ChaCha20 block 0 sharing
+/// `key` across 4 distinct nonces.
+pub(crate) fn chacha20_xor_16_x4(
+    key: &[u8; KEY_SIZE],
+    nonces: [&[u8; 12]; 4],
+    bufs: [&mut [u8; 16]; 4],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        // SAFETY: `has_avx2()` verified AVX2 support on this CPU.
+        unsafe { chacha20_xor_16_x4_avx2(key, nonces, bufs) };
+        return;
+    }
+    for (buf, nonce) in bufs.into_iter().zip(nonces) {
+        chacha20_xor(key, nonce, buf);
+    }
+}
+
 /// XORs `buf` in place with the raw ChaCha20 keystream (counter starts at 0).
 ///
 /// Used for WireGuard header protection.
 pub fn chacha20_xor(key: &[u8; KEY_SIZE], nonce: &[u8; 12], buf: &mut [u8]) {
+    if buf.is_empty() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if let Ok(buf16) = <&mut [u8; 16]>::try_from(&mut *buf) {
+        if has_ssse3() {
+            // SAFETY: `has_ssse3()` verified SSSE3 support.
+            unsafe { chacha20_xor_16_ssse3(key, nonce, buf16) };
+        } else {
+            // SAFETY: SSE2 is baseline on x86_64.
+            unsafe { chacha20_xor_16_sse2(key, nonce, buf16) };
+        }
+        return;
+    }
+    if buf.len() <= 64 {
+        let mut block = chacha20_block0(key, nonce);
+        for (b, &k) in buf.iter_mut().zip(&block) {
+            *b ^= k;
+        }
+        crate::util::volatile_zero(&mut block);
+        return;
+    }
     let mut key = chacha20::Key::from(*key);
     let nonce = chacha20::Nonce::from(*nonce);
     let mut cipher = ChaCha20::new(&key, &nonce);
@@ -882,6 +1463,146 @@ mod symmetric_tests {
     }
 
     #[test]
+    fn open_into_vec_matches_open_for_stitched_and_portable() {
+        let mut state = 0x4f70_656e_5665_6321_u64;
+        let mut fill = |out: &mut [u8]| {
+            for chunk in out.chunks_mut(8) {
+                let word = crate::util::splitmix64(&mut state).to_le_bytes();
+                chunk.copy_from_slice(&word[..chunk.len()]);
+            }
+        };
+
+        let mut variants: Vec<(&str, Option<Stitched>)> = Stitched::supported()
+            .into_iter()
+            .map(|(name, variant)| (name, Some(variant)))
+            .collect();
+        variants.push(("portable", None));
+
+        for len in [0usize, 1, 15, 16, 64, 1420, 4096] {
+            let mut key = [0u8; 32];
+            let mut nonce = [0u8; 12];
+            let mut aad = vec![0u8; len % 29];
+            let mut plaintext = vec![0u8; len];
+            fill(&mut key);
+            fill(&mut nonce);
+            fill(&mut aad);
+            fill(&mut plaintext);
+
+            let mut sealed = vec![0u8; len + TAG_SIZE];
+            ChaCha20Poly1305Cipher::portable(&key)
+                .seal(&mut sealed, &nonce, &aad, &plaintext)
+                .unwrap();
+
+            for &(name, stitched) in &variants {
+                let cipher = ChaCha20Poly1305Cipher::with_variant(&key, stitched);
+                let mut expected = vec![0u8; len];
+                cipher.open(&mut expected, &nonce, &aad, &sealed).unwrap();
+
+                // Reuse a non-empty Vec with pre-existing capacity and dirty spare bytes.
+                let mut dst = vec![0xdeu8; len + 64];
+                dst.truncate(13.min(dst.len()));
+                cipher
+                    .open_into_vec(&mut dst, &nonce, &aad, &sealed)
+                    .unwrap();
+                assert_eq!(dst, expected, "{name}, len={len}");
+                assert_eq!(dst, plaintext, "{name}, len={len}");
+            }
+        }
+    }
+
+    #[test]
+    fn open_into_vec_wipes_on_auth_failure_and_rejects_short_ciphertext() {
+        let mut variants: Vec<(&str, Option<Stitched>)> = Stitched::supported()
+            .into_iter()
+            .map(|(name, variant)| (name, Some(variant)))
+            .collect();
+        variants.push(("portable", None));
+
+        let valid = ciphertext_with_tag(&CIPHERTEXT, &TAG);
+        let msg_len = PLAINTEXT.len();
+
+        let mut bad_ct = valid.clone();
+        bad_ct[0] ^= 0x01;
+        let mut bad_tag = valid.clone();
+        let last = bad_tag.len() - 1;
+        bad_tag[last] ^= 0x01;
+
+        for (name, stitched) in variants {
+            let cipher = ChaCha20Poly1305Cipher::with_variant(&KEY, stitched);
+
+            for (case, tampered) in [("ciphertext", &bad_ct), ("tag", &bad_tag)] {
+                let mut dst = vec![0xa5u8; msg_len + 32];
+                dst.truncate(7);
+                assert_eq!(
+                    cipher.open_into_vec(&mut dst, &NONCE, &AAD, tampered),
+                    Err(CryptoError::AuthenticationFailed),
+                    "{name} {case}"
+                );
+                assert_eq!(dst.len(), 0, "{name} {case}: dst must be empty on error");
+
+                let expected_spare = if stitched.is_some() { 0u8 } else { 0xa5u8 };
+                // SAFETY: `dst` was allocated with `msg_len + 32` initialized bytes
+                // and every byte in `0..msg_len` was either overwritten by
+                // `volatile_zero_uninit` (stitched) or left untouched (portable).
+                let spare_bytes: Vec<u8> = unsafe {
+                    dst.spare_capacity_mut()[..msg_len]
+                        .iter()
+                        .map(|b| b.assume_init())
+                        .collect()
+                };
+                assert!(
+                    spare_bytes.iter().all(|&b| b == expected_spare),
+                    "{name} {case}: unexpected spare bytes"
+                );
+            }
+
+            let mut short_dst = vec![0x55u8; 16];
+            assert_eq!(
+                cipher.open_into_vec(&mut short_dst, &NONCE, &AAD, &[0u8; TAG_SIZE - 1]),
+                Err(CryptoError::BufferSize),
+                "{name} short"
+            );
+            assert!(short_dst.is_empty(), "{name} short: dst must be cleared");
+        }
+    }
+
+    #[test]
+    fn seal_in_place_detached_matches_seal_and_seal_in_place() {
+        let mut variants: Vec<(&str, Option<Stitched>)> = Stitched::supported()
+            .into_iter()
+            .map(|(name, variant)| (name, Some(variant)))
+            .collect();
+        variants.push(("portable", None));
+
+        for (name, stitched) in variants {
+            let cipher = ChaCha20Poly1305Cipher::with_variant(&KEY, stitched);
+            for len in [0usize, 1, 15, 16, 17, 1420] {
+                let plaintext: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
+
+                let mut via_seal = vec![0u8; len + TAG_SIZE];
+                cipher
+                    .seal(&mut via_seal, &NONCE, &AAD, &plaintext)
+                    .unwrap();
+
+                let mut via_in_place = vec![0u8; len + TAG_SIZE];
+                via_in_place[..len].copy_from_slice(&plaintext);
+                cipher
+                    .seal_in_place(&mut via_in_place, &NONCE, &AAD, len)
+                    .unwrap();
+
+                let mut detached = plaintext.clone();
+                let tag = cipher
+                    .seal_in_place_detached(&mut detached, &NONCE, &AAD)
+                    .unwrap();
+
+                assert_eq!(&via_seal[..len], &detached[..], "{name} ct len={len}");
+                assert_eq!(&via_seal[len..], &tag[..], "{name} tag len={len}");
+                assert_eq!(via_seal, via_in_place, "{name} in_place len={len}");
+            }
+        }
+    }
+
+    #[test]
     fn xchacha20poly1305_draft_vector_seal_and_open() {
         let cipher = XChaCha20Poly1305Cipher::new(&KEY);
         let mut sealed = vec![0u8; PLAINTEXT.len() + TAG_SIZE];
@@ -957,7 +1678,7 @@ mod symmetric_tests {
 
     #[test]
     fn chacha20_xor_matches_crate_across_short_and_multi_block_lengths() {
-        for len in 0..=128 {
+        for len in (0..=128).chain([148, 200]) {
             let mut ours: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
             let mut expected = ours.clone();
             let mut ref_cipher = ChaCha20::new(
@@ -967,6 +1688,129 @@ mod symmetric_tests {
             ref_cipher.apply_keystream(&mut expected);
             chacha20_xor(&RFC_KEY, &RFC_NONCE, &mut ours);
             assert_eq!(ours, expected, "mismatch at len={len}");
+        }
+    }
+
+    #[test]
+    fn chacha20_block0_backends_match_rfc8439_and_crate() {
+        let mut rfc_block0 = [0u8; 64];
+        ChaCha20::new(
+            &chacha20::Key::from(RFC_KEY),
+            &chacha20::Nonce::from(RFC_NONCE),
+        )
+        .apply_keystream(&mut rfc_block0);
+
+        let vectors = [
+            ([0u8; 32], [0u8; 12], A1_KEYSTREAM),
+            (RFC_KEY, RFC_NONCE, rfc_block0),
+            (KEY, NONCE, {
+                let mut b = [0u8; 64];
+                ChaCha20::new(&chacha20::Key::from(KEY), &chacha20::Nonce::from(NONCE))
+                    .apply_keystream(&mut b);
+                b
+            }),
+        ];
+
+        for (key, nonce, expected) in vectors {
+            assert_eq!(chacha20_block0_portable(&key, &nonce), expected);
+            assert_eq!(chacha20_block0(&key, &nonce), expected);
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                // SAFETY: SSE2 is baseline on x86_64.
+                let sse2_block = unsafe { chacha20_block0_sse2(&key, &nonce) };
+                assert_eq!(sse2_block, expected, "sse2 block0");
+
+                let input16 = [0xa5u8; 16];
+                let mut expected16 = input16;
+                for (b, &k) in expected16.iter_mut().zip(&expected[..16]) {
+                    *b ^= k;
+                }
+                let mut sse2_16 = input16;
+                // SAFETY: SSE2 is baseline on x86_64 and `sse2_16.len() == 16`.
+                unsafe { chacha20_xor_16_sse2(&key, &nonce, &mut sse2_16) };
+                assert_eq!(sse2_16, expected16, "sse2 xor 16");
+
+                if has_ssse3() {
+                    // SAFETY: `has_ssse3()` verified SSSE3 support.
+                    let ssse3_block = unsafe { chacha20_block0_ssse3(&key, &nonce) };
+                    assert_eq!(ssse3_block, expected, "ssse3 block0");
+
+                    let mut ssse3_16 = input16;
+                    // SAFETY: `has_ssse3()` verified SSSE3 and `ssse3_16.len() == 16`.
+                    unsafe { chacha20_xor_16_ssse3(&key, &nonce, &mut ssse3_16) };
+                    assert_eq!(ssse3_16, expected16, "ssse3 xor 16");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chacha20_xor_unaligned_and_boundary_lengths_match_crate() {
+        for len in [0usize, 1, 4, 15, 16, 17, 32, 63, 64, 65, 92, 148, 200] {
+            for offset in [0usize, 1, 3] {
+                let mut buf = vec![0u8; offset + len];
+                for (i, b) in buf[offset..].iter_mut().enumerate() {
+                    *b = (i as u8).wrapping_mul(19).wrapping_add(5);
+                }
+                let mut expected = buf[offset..].to_vec();
+                ChaCha20::new(&chacha20::Key::from(KEY), &chacha20::Nonce::from(NONCE))
+                    .apply_keystream(&mut expected);
+
+                chacha20_xor(&KEY, &NONCE, &mut buf[offset..]);
+                assert_eq!(&buf[offset..], &expected[..], "len={len}, offset={offset}");
+            }
+        }
+    }
+
+    #[test]
+    fn chacha20_x4_backends_match_crate() {
+        let nonces = [
+            [
+                0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b,
+            ],
+            [
+                0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
+            ],
+            RFC_NONCE,
+            NONCE,
+        ];
+        let nonce_refs = [&nonces[0], &nonces[1], &nonces[2], &nonces[3]];
+
+        let mut expected_blocks = [[0u8; 64]; 4];
+        for (slot, nonce) in expected_blocks.iter_mut().zip(&nonces) {
+            ChaCha20::new(&chacha20::Key::from(KEY), &chacha20::Nonce::from(*nonce))
+                .apply_keystream(slot);
+        }
+
+        let mut out = [[0xffu8; 64]; 4];
+        chacha20_block0_x4(&KEY, nonce_refs, &mut out);
+        assert_eq!(out, expected_blocks);
+
+        let initial16: [[u8; 16]; 4] = [[0x11u8; 16], [0x22u8; 16], [0x33u8; 16], [0x44u8; 16]];
+        let mut expected16 = initial16;
+        for (buf, nonce) in expected16.iter_mut().zip(&nonces) {
+            ChaCha20::new(&chacha20::Key::from(KEY), &chacha20::Nonce::from(*nonce))
+                .apply_keystream(buf);
+        }
+
+        let mut actual16 = initial16;
+        let [b0, b1, b2, b3] = &mut actual16;
+        chacha20_xor_16_x4(&KEY, nonce_refs, [b0, b1, b2, b3]);
+        assert_eq!(actual16, expected16);
+
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2() {
+            let mut avx_out = [[0xaau8; 64]; 4];
+            // SAFETY: `has_avx2()` verified AVX2 support.
+            unsafe { chacha20_block0_x4_avx2(&KEY, nonce_refs, &mut avx_out) };
+            assert_eq!(avx_out, expected_blocks);
+
+            let mut avx16 = initial16;
+            let [b0, b1, b2, b3] = &mut avx16;
+            // SAFETY: `has_avx2()` verified AVX2 support.
+            unsafe { chacha20_xor_16_x4_avx2(&KEY, nonce_refs, [b0, b1, b2, b3]) };
+            assert_eq!(avx16, expected16);
         }
     }
 
