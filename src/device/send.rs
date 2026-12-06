@@ -46,7 +46,7 @@ use super::noise::{
     MESSAGE_TRANSPORT_HEADER_SIZE, MESSAGE_TRANSPORT_SIZE,
 };
 use super::peer::{max_udp_window, Keypair, Peer, PeerName};
-use super::pool::Pool;
+use super::pool::{Pool, Task};
 use super::sink::Sink;
 use super::snapshot::Snapshot;
 
@@ -260,6 +260,7 @@ pub(super) fn read_tun_batch<S: Sink, T: Transmit>(
 pub(super) struct TunDrain {
     container: Vec<Vec<u8>>,
     container_peer: Option<PublicKey>,
+    container_headroom: usize,
     segments: Vec<Vec<u8>>,
 }
 
@@ -281,21 +282,24 @@ impl TunDrain {
         vhdr: &[u8; VNET_HDR_LEN],
         bytes: &[u8],
     ) {
+        let headroom = snapshot.params().s4 as usize + MESSAGE_TRANSPORT_HEADER_SIZE;
         if gso::is_plain(vhdr) {
             // The overwhelmingly common case: one ordinary packet, handled
             // without touching the segmentation path.
-            let mut packet = tx.take_buffer();
+            let mut packet = tx.take_buffer_with_headroom(headroom);
+            packet.reserve(bytes.len() + TAG_SIZE);
             packet.extend_from_slice(bytes);
-            self.stage(sink, tx, snapshot, io, packet);
+            self.stage(sink, tx, snapshot, io, packet, headroom);
             return;
         }
         // Each segment is cut straight into a buffer of its own, the one it
         // is staged in.
         let segments = &mut self.segments;
-        let split = gso::split_into(
+        let split = gso::split_into_with_headroom(
             vhdr,
             bytes,
-            || tx.take_buffer(),
+            headroom,
+            || tx.take_buffer_with_headroom(headroom),
             |segment| segments.push(segment),
         );
         if let Err(err) = split {
@@ -318,7 +322,7 @@ impl TunDrain {
         sink.tun_split(self.segments.len());
         let mut pieces = std::mem::take(&mut self.segments);
         for piece in pieces.drain(..) {
-            self.stage(sink, tx, snapshot, io, piece);
+            self.stage(sink, tx, snapshot, io, piece, headroom);
         }
         self.segments = pieces;
         if super_packet {
@@ -342,6 +346,7 @@ impl TunDrain {
             io,
             &mut self.container,
             &mut self.container_peer,
+            &mut self.container_headroom,
         );
     }
 
@@ -353,6 +358,7 @@ impl TunDrain {
         snapshot: &Snapshot,
         io: TxIo<'_>,
         packet: Vec<u8>,
+        headroom: usize,
     ) {
         stage_tun_packet(
             sink,
@@ -360,30 +366,58 @@ impl TunDrain {
             snapshot,
             io,
             packet,
+            headroom,
             &mut self.container,
             &mut self.container_peer,
+            &mut self.container_headroom,
         );
+    }
+}
+
+fn strip_headroom(packets: &mut [Vec<u8>], headroom: usize) {
+    if headroom > 0 {
+        for packet in packets {
+            packet.drain(..headroom.min(packet.len()));
+        }
     }
 }
 
 /// Route one plaintext packet and add it to the outgoing container. A packet
 /// with nowhere to go hands its buffer back to `tx`.
+#[allow(clippy::too_many_arguments)]
 fn stage_tun_packet<S: Sink, T: Transmit>(
     sink: &mut S,
     tx: &mut T,
     snapshot: &Snapshot,
     io: TxIo<'_>,
     packet: Vec<u8>,
+    headroom: usize,
     container: &mut Vec<Vec<u8>>,
     container_peer: &mut Option<PublicKey>,
+    container_headroom: &mut usize,
 ) {
-    let Some(peer_key) = route_packet(snapshot, io.logger, &packet) else {
+    let payload = &packet[headroom.min(packet.len())..];
+    let Some(peer_key) = route_packet(snapshot, io.logger, payload) else {
         tx.recycle(packet);
         return;
     };
-    if *container_peer != Some(peer_key) || container.len() >= CONTAINER_PACKETS {
-        flush_container(sink, tx, snapshot, io, container, container_peer);
+    if *container_peer != Some(peer_key)
+        || container.len() >= CONTAINER_PACKETS
+        || (!container.is_empty() && *container_headroom != headroom)
+    {
+        flush_container(
+            sink,
+            tx,
+            snapshot,
+            io,
+            container,
+            container_peer,
+            container_headroom,
+        );
         *container_peer = Some(peer_key);
+    }
+    if container.is_empty() {
+        *container_headroom = headroom;
     }
     container.push(packet);
 }
@@ -396,9 +430,12 @@ fn flush_container<S: Sink, T: Transmit>(
     io: TxIo<'_>,
     container: &mut Vec<Vec<u8>>,
     container_peer: &mut Option<PublicKey>,
+    container_headroom: &mut usize,
 ) {
     let Some(peer_key) = *container_peer else {
-        container.clear();
+        for packet in container.drain(..) {
+            tx.recycle(packet);
+        }
         return;
     };
     if container.is_empty() {
@@ -406,11 +443,31 @@ fn flush_container<S: Sink, T: Transmit>(
     }
     // Taken even when the peer has gone, so its packets are not carried over
     // into the next container.
-    let packets = std::mem::take(container);
+    let mut packets = std::mem::take(container);
+    let headroom = *container_headroom;
     if let Some(peer) = snapshot.peer(&peer_key) {
+        if !peer.staged_is_empty_fast() {
+            send_staged(sink, tx, snapshot, io, &peer_key);
+        }
+        let can_direct = sink.device_up()
+            && peer.is_running()
+            && peer.staged_is_empty_fast()
+            && peer.keypairs().current().is_some_and(|kp| {
+                !kp.is_expired_for_sending(snapshot.params().keychain_expire_time(), Instant::now())
+            });
+        if can_direct {
+            let _ =
+                tx.transmit_with_headroom(sink, snapshot, io, &peer_key, peer, packets, headroom);
+            return;
+        }
+        strip_headroom(&mut packets, headroom);
         peer.stage_packets(packets);
+        send_staged(sink, tx, snapshot, io, &peer_key);
+    } else {
+        for packet in packets {
+            tx.recycle(packet);
+        }
     }
-    send_staged(sink, tx, snapshot, io, &peer_key);
 }
 
 /// The peer that owns `packet`'s destination, or `None` when it is
@@ -470,24 +527,38 @@ pub(super) fn send_staged<S: Sink, T: Transmit>(
     }
 }
 
-/// Encrypts one staged batch with the current keypair and transmits it on the
+/// Encrypts one container with the current keypair and transmits it on the
 /// calling thread (`RoutineEncryption` + `RoutineSequentialSender`). Returns
 /// whether the entire container got nonces (`true`) or hit the reject limit.
+#[cfg(test)]
 fn encrypt_and_send<S: Sink>(
     sink: &mut S,
     snapshot: &Snapshot,
     io: TxIo<'_>,
     peer_key: &PublicKey,
     peer: &Peer,
+    container: Vec<Vec<u8>>,
+) -> bool {
+    encrypt_and_send_with_headroom(sink, snapshot, io, peer_key, peer, container, 0)
+}
+
+fn encrypt_and_send_with_headroom<S: Sink>(
+    sink: &mut S,
+    snapshot: &Snapshot,
+    io: TxIo<'_>,
+    peer_key: &PublicKey,
+    peer: &Peer,
     mut container: Vec<Vec<u8>>,
+    headroom: usize,
 ) -> bool {
     let now = Instant::now();
     let tun_mtu = io.tun.map(|tun| tun.mtu());
     let mtu = tun_mtu.unwrap_or(0) as usize;
-    let plan = plan_seal_with_mtu(snapshot.params(), peer, &container, tun_mtu);
+    let plan = plan_seal_with_mtu(snapshot.params(), peer, &container, headroom, tun_mtu);
     let complete = plan.granted == container.len();
     if !complete {
-        let ungranted = container.split_off(plan.granted);
+        let mut ungranted = container.split_off(plan.granted);
+        strip_headroom(&mut ungranted, headroom);
         peer.restage_front(ungranted);
         sink.handshake_needed(peer_key);
     }
@@ -495,10 +566,11 @@ fn encrypt_and_send<S: Sink>(
         return false;
     }
     let mut datagrams = Vec::with_capacity(plan.granted);
-    let (data_sent, oversized_drops) = seal_packets(
+    let (data_sent, oversized_drops) = seal_packets_in_place(
         snapshot.params(),
         &plan,
-        &container,
+        &mut container,
+        headroom,
         mtu,
         &mut Vec::new(),
         &mut datagrams,
@@ -689,13 +761,14 @@ fn max_wire_for_peer(peer: &Peer) -> usize {
 /// granted packets so nonces stay contiguous whichever thread seals them.
 #[cfg(test)]
 fn plan_seal(params: &AwgParams, peer: &Peer, container: &[Vec<u8>]) -> SealPlan {
-    plan_seal_with_mtu(params, peer, container, None)
+    plan_seal_with_mtu(params, peer, container, 0, None)
 }
 
 fn plan_seal_with_mtu(
     params: &AwgParams,
     peer: &Peer,
     container: &[Vec<u8>],
+    headroom: usize,
     tun_mtu: Option<u32>,
 ) -> SealPlan {
     // An `Arc` rather than a borrow: the slot lock is released at once, and the
@@ -714,7 +787,8 @@ fn plan_seal_with_mtu(
     let mut running = peer.udp_window().min(window_cap);
     let mut windows: Vec<u32> = Vec::with_capacity(granted);
     for packet in &container[..granted] {
-        let packet_size = params.s4 as usize + MESSAGE_TRANSPORT_SIZE + packet.len();
+        let payload_len = packet.len().saturating_sub(headroom);
+        let packet_size = params.s4 as usize + MESSAGE_TRANSPORT_SIZE + payload_len;
         if packet_size <= max_wire {
             running = running.max((packet_size as u32).min(window_cap));
         }
@@ -785,20 +859,83 @@ pub(crate) fn handshake_sized_padding_bounded(
     0
 }
 
-/// The per-packet half of `RoutineEncryption` (`send.go:582-641`): builds
-/// `[S4 random pad][16-byte header][sealed content+tag]`, picks the padding
-/// size via `randomPaddingAddition` → `randomTrailer` → `calculatePaddingSize`,
-/// then applies header protection over the **16-byte header only**. Nothing
-/// here touches shared state but the random draws, so any thread may run it.
-///
-/// The datagrams are appended to `datagrams`, each built in a buffer taken from
-/// `spare` while it has any, so a caller that recycles its buffers seals
-/// without allocating. Returns `(data_sent, oversized_drops)` where
-/// `oversized_drops` is how many packets exceeded `plan.max_wire`.
+fn write_transport_header(buf: &mut [u8], params: &AwgParams, remote_index: u32, nonce: u64) {
+    let s4 = params.s4 as usize;
+    fill_crypto_random(&mut buf[..s4]);
+    buf[s4..s4 + 4].copy_from_slice(&params.h4.pick_one_random().to_le_bytes());
+    buf[s4 + 4..s4 + 8].copy_from_slice(&remote_index.to_le_bytes());
+    buf[s4 + 8..s4 + 16].copy_from_slice(&nonce.to_le_bytes());
+}
+
+#[cfg(test)]
 fn seal_packets(
     params: &AwgParams,
     plan: &SealPlan,
     container: &[Vec<u8>],
+    mtu: usize,
+    spare: &mut Vec<Vec<u8>>,
+    datagrams: &mut Vec<Vec<u8>>,
+) -> (bool, usize) {
+    let mut owned = container.to_vec();
+    seal_packets_in_place(params, plan, &mut owned, 0, mtu, spare, datagrams)
+}
+
+/// Computes content padding for one transport packet of `payload_len` bytes.
+fn compute_transport_padding(
+    params: &AwgParams,
+    plan: &SealPlan,
+    payload_len: usize,
+    udp_window: u32,
+    mtu: usize,
+) -> Option<usize> {
+    let s4 = params.s4 as usize;
+    // `packetSize = len(packet) + MinMessageSize + S4` (`send.go:604`).
+    // Drop queued packets that exceed the endpoint family's maximum UDP
+    // payload size (e.g. after a live `s4` increase, matching Go `7a9b2d26`).
+    let packet_size = payload_len + MESSAGE_TRANSPORT_SIZE + s4;
+    if packet_size > plan.max_wire {
+        return None;
+    }
+    let max_pad = plan.max_wire - packet_size;
+    let mut padding = {
+        let add = random_padding_addition(params, udp_window, packet_size);
+        if add >= 0 {
+            add as usize
+        } else {
+            let trailer = HeaderConfig::with_udp_window(params, udp_window).random_trailer_random(
+                MessageKind::Transport,
+                payload_len + MESSAGE_TRANSPORT_SIZE,
+            );
+            if trailer >= 0 {
+                trailer as usize
+            } else {
+                calculate_padding_size(payload_len, mtu)
+            }
+        }
+    }
+    .min(max_pad);
+    padding = padding.saturating_add(handshake_sized_padding_bounded(
+        params,
+        packet_size + padding,
+        plan.max_wire,
+    ));
+    Some(padding)
+}
+
+/// The per-packet half of `RoutineEncryption` (`send.go:582-641`): builds
+/// `[S4 random pad][16-byte header][sealed content+tag]`, picks the padding
+/// size via `randomPaddingAddition` → `randomTrailer` → `calculatePaddingSize`,
+/// then applies header protection over the **16-byte header only** (batched 4-way
+/// when enabled and `S4 >= 12`).
+///
+/// When `headroom == s4 + MESSAGE_TRANSPORT_HEADER_SIZE`, packets are sealed
+/// strictly in place with zero payload copy and zero buffer zero-initialization
+/// of the header or AEAD tag slot. Returns `(data_sent, oversized_drops)`.
+fn seal_packets_in_place(
+    params: &AwgParams,
+    plan: &SealPlan,
+    container: &mut Vec<Vec<u8>>,
+    headroom: usize,
     mtu: usize,
     spare: &mut Vec<Vec<u8>>,
     datagrams: &mut Vec<Vec<u8>>,
@@ -809,73 +946,152 @@ fn seal_packets(
         return (data_sent, oversized_drops);
     };
     let s4 = params.s4 as usize;
+    let body = s4 + MESSAGE_TRANSPORT_HEADER_SIZE;
     let remote_index = keypair.remote_index();
     let cipher = keypair.send_cipher();
+    let start_idx = datagrams.len();
 
-    let packets = container.iter().zip(plan.windows.iter().copied());
-    for (nonce, (packet, udp_window)) in (plan.first_nonce..).zip(packets.take(plan.granted)) {
-        // `packetSize = len(packet) + MinMessageSize + S4`
-        // (`send.go:604`). Drop queued packets that exceed the endpoint
-        // family's maximum UDP payload size (e.g. after a live `s4` increase,
-        // matching Go `7a9b2d26`).
-        let packet_size = packet.len() + MESSAGE_TRANSPORT_SIZE + s4;
-        if packet_size > plan.max_wire {
-            oversized_drops += 1;
-            continue;
-        }
-        let max_pad = plan.max_wire - packet_size;
-        let mut padding = {
-            let add = random_padding_addition(params, udp_window, packet_size);
-            if add >= 0 {
-                add as usize
-            } else {
-                let trailer = HeaderConfig::with_udp_window(params, udp_window)
-                    .random_trailer_random(
-                        MessageKind::Transport,
-                        packet.len() + MESSAGE_TRANSPORT_SIZE,
-                    );
-                if trailer >= 0 {
-                    trailer as usize
-                } else {
-                    calculate_padding_size(packet.len(), mtu)
+    let granted = plan.granted.min(container.len());
+    if headroom == body {
+        let mut fallback_inputs = Vec::new();
+        for ((nonce, mut packet), udp_window) in (plan.first_nonce..)
+            .zip(container.drain(..granted))
+            .zip(plan.windows.iter().copied())
+        {
+            let payload_len = packet.len().saturating_sub(headroom);
+            let Some(padding) =
+                compute_transport_padding(params, plan, payload_len, udp_window, mtu)
+            else {
+                oversized_drops += 1;
+                packet.clear();
+                fallback_inputs.push(packet);
+                continue;
+            };
+            let content_len = payload_len + padding;
+            let mut nonce12 = [0u8; 12];
+            nonce12[4..].copy_from_slice(&nonce.to_le_bytes());
+
+            if packet.len() >= body {
+                packet.reserve(padding + TAG_SIZE);
+                write_transport_header(&mut packet, params, remote_index, nonce);
+                if padding > 0 {
+                    packet.resize(body + content_len, 0);
                 }
+                let Ok(tag) = cipher.seal_in_place_detached(&mut packet[body..], &nonce12, &[])
+                else {
+                    packet.clear();
+                    fallback_inputs.push(packet);
+                    continue;
+                };
+                packet.extend_from_slice(&tag);
+                if payload_len > 0 {
+                    data_sent = true;
+                }
+                datagrams.push(packet);
+            } else {
+                let mut wire = spare.pop().unwrap_or_default();
+                wire.clear();
+                wire.reserve(body + content_len + TAG_SIZE);
+                wire.resize(body, 0);
+                write_transport_header(&mut wire, params, remote_index, nonce);
+                wire.extend_from_slice(&packet[headroom.min(packet.len())..]);
+                if padding > 0 {
+                    wire.resize(body + content_len, 0);
+                }
+                let Ok(tag) = cipher.seal_in_place_detached(&mut wire[body..], &nonce12, &[])
+                else {
+                    wire.clear();
+                    spare.push(wire);
+                    packet.clear();
+                    fallback_inputs.push(packet);
+                    continue;
+                };
+                wire.extend_from_slice(&tag);
+                packet.clear();
+                fallback_inputs.push(packet);
+                if payload_len > 0 {
+                    data_sent = true;
+                }
+                datagrams.push(wire);
             }
         }
-        .min(max_pad);
-        padding = padding.saturating_add(handshake_sized_padding_bounded(
-            params,
-            packet_size + padding,
-            plan.max_wire,
-        ));
-
-        let content_len = packet.len() + padding;
-        let body = s4 + MESSAGE_TRANSPORT_HEADER_SIZE;
-        // Built in place: the S4 pad and header first, then the payload, then
-        // the zero content padding and the room for the tag. Nothing is zeroed
-        // twice and the payload is copied exactly once. A reused buffer is
-        // emptied first, so nothing it held before goes out.
-        let mut wire = spare.pop().unwrap_or_default();
-        wire.clear();
-        wire.reserve(body + content_len + TAG_SIZE);
-        wire.resize(body, 0);
-        fill_crypto_random(&mut wire[..s4]);
-        wire[s4..s4 + 4].copy_from_slice(&params.h4.pick_one_random().to_le_bytes());
-        wire[s4 + 4..s4 + 8].copy_from_slice(&remote_index.to_le_bytes());
-        wire[s4 + 8..s4 + 16].copy_from_slice(&nonce.to_le_bytes());
-        wire.extend_from_slice(packet);
-        wire.resize(body + content_len + TAG_SIZE, 0);
-
-        let mut nonce12 = [0u8; 12];
-        nonce12[4..].copy_from_slice(&nonce.to_le_bytes());
-        if cipher
-            .seal_in_place(&mut wire[body..], &nonce12, &[], content_len)
-            .is_err()
+        spare.extend(fallback_inputs);
+    } else {
+        for ((nonce, packet), udp_window) in (plan.first_nonce..)
+            .zip(container.iter().take(granted))
+            .zip(plan.windows.iter().copied())
         {
-            spare.push(wire);
-            continue;
-        }
+            let payload_len = packet.len().saturating_sub(headroom);
+            let Some(padding) =
+                compute_transport_padding(params, plan, payload_len, udp_window, mtu)
+            else {
+                oversized_drops += 1;
+                continue;
+            };
+            let content_len = payload_len + padding;
+            let mut nonce12 = [0u8; 12];
+            nonce12[4..].copy_from_slice(&nonce.to_le_bytes());
 
-        if !params.header_protection_key.is_zero() {
+            let mut wire = spare.pop().unwrap_or_default();
+            wire.clear();
+            wire.reserve(body + content_len + TAG_SIZE);
+            wire.resize(body, 0);
+            write_transport_header(&mut wire, params, remote_index, nonce);
+            wire.extend_from_slice(&packet[headroom.min(packet.len())..]);
+            if padding > 0 {
+                wire.resize(body + content_len, 0);
+            }
+            let Ok(tag) = cipher.seal_in_place_detached(&mut wire[body..], &nonce12, &[]) else {
+                wire.clear();
+                spare.push(wire);
+                continue;
+            };
+            wire.extend_from_slice(&tag);
+            if payload_len > 0 {
+                data_sent = true;
+            }
+            datagrams.push(wire);
+        }
+    }
+
+    if !params.header_protection_key.is_zero() && s4 >= hdrprot::HEADER_CIPHER_NONCE_SIZE {
+        let (chunks, remainder) = datagrams[start_idx..].as_chunks_mut::<4>();
+        for [d0, d1, d2, d3] in chunks {
+            let (pad0, rest0) = d0.split_at_mut(s4);
+            let (pad1, rest1) = d1.split_at_mut(s4);
+            let (pad2, rest2) = d2.split_at_mut(s4);
+            let (pad3, rest3) = d3.split_at_mut(s4);
+            let salts: [&[u8; hdrprot::HEADER_CIPHER_NONCE_SIZE]; 4] = [
+                pad0[..hdrprot::HEADER_CIPHER_NONCE_SIZE]
+                    .try_into()
+                    .unwrap(),
+                pad1[..hdrprot::HEADER_CIPHER_NONCE_SIZE]
+                    .try_into()
+                    .unwrap(),
+                pad2[..hdrprot::HEADER_CIPHER_NONCE_SIZE]
+                    .try_into()
+                    .unwrap(),
+                pad3[..hdrprot::HEADER_CIPHER_NONCE_SIZE]
+                    .try_into()
+                    .unwrap(),
+            ];
+            let targets: [&mut [u8; 16]; 4] = [
+                (&mut rest0[..MESSAGE_TRANSPORT_HEADER_SIZE])
+                    .try_into()
+                    .unwrap(),
+                (&mut rest1[..MESSAGE_TRANSPORT_HEADER_SIZE])
+                    .try_into()
+                    .unwrap(),
+                (&mut rest2[..MESSAGE_TRANSPORT_HEADER_SIZE])
+                    .try_into()
+                    .unwrap(),
+                (&mut rest3[..MESSAGE_TRANSPORT_HEADER_SIZE])
+                    .try_into()
+                    .unwrap(),
+            ];
+            hdrprot::apply_16_x4(&params.header_protection_key, salts, targets);
+        }
+        for wire in remainder {
             let (pad_slice, rest) = wire.split_at_mut(s4);
             hdrprot::apply_with_pad(
                 &params.header_protection_key,
@@ -883,11 +1099,6 @@ fn seal_packets(
                 &mut rest[..MESSAGE_TRANSPORT_HEADER_SIZE],
             );
         }
-
-        if !packet.is_empty() {
-            data_sent = true;
-        }
-        datagrams.push(wire);
     }
 
     (data_sent, oversized_drops)
@@ -910,6 +1121,24 @@ pub(super) trait Transmit {
         container: Vec<Vec<u8>>,
     ) -> bool;
 
+    /// Variant of [`Transmit::transmit`] where each packet already reserves
+    /// `headroom` leading bytes so the fast path can seal in place without
+    /// copying.
+    #[allow(clippy::too_many_arguments)]
+    fn transmit_with_headroom<S: Sink>(
+        &mut self,
+        sink: &mut S,
+        snapshot: &Snapshot,
+        io: TxIo<'_>,
+        peer_key: &PublicKey,
+        peer: &Arc<Peer>,
+        mut container: Vec<Vec<u8>>,
+        headroom: usize,
+    ) -> bool {
+        strip_headroom(&mut container, headroom);
+        self.transmit(sink, snapshot, io, peer_key, peer, container)
+    }
+
     /// Ends the batch being filled (see [`TX_BATCH_PACKETS`]): what was
     /// transmitted so far may leave. Only the pipeline keeps batches.
     fn close_batch(&mut self) {}
@@ -924,6 +1153,13 @@ pub(super) trait Transmit {
     /// when there is one.
     fn take_buffer(&mut self) -> Vec<u8> {
         Vec::new()
+    }
+
+    /// A buffer with `len == headroom` ready for direct payload append.
+    fn take_buffer_with_headroom(&mut self, headroom: usize) -> Vec<u8> {
+        let mut buf = self.take_buffer();
+        buf.resize(headroom, 0);
+        buf
     }
 
     /// Takes back the buffer of a packet that is not going out after all.
@@ -944,7 +1180,20 @@ impl Transmit for Inline {
         peer: &Arc<Peer>,
         container: Vec<Vec<u8>>,
     ) -> bool {
-        encrypt_and_send(sink, snapshot, io, peer_key, peer, container)
+        encrypt_and_send_with_headroom(sink, snapshot, io, peer_key, peer, container, 0)
+    }
+
+    fn transmit_with_headroom<S: Sink>(
+        &mut self,
+        sink: &mut S,
+        snapshot: &Snapshot,
+        io: TxIo<'_>,
+        peer_key: &PublicKey,
+        peer: &Arc<Peer>,
+        container: Vec<Vec<u8>>,
+        headroom: usize,
+    ) -> bool {
+        encrypt_and_send_with_headroom(sink, snapshot, io, peer_key, peer, container, headroom)
     }
 }
 
@@ -993,6 +1242,7 @@ struct SealWork {
 struct SealJob {
     params: Arc<AwgParams>,
     plan: SealPlan,
+    headroom: usize,
     mtu: usize,
     /// Held by the sealing thread while it works; the sending thread looks
     /// only once the job is done, so neither ever waits for the other.
@@ -1008,7 +1258,13 @@ struct SealJob {
 /// Wrapper for a submitted [`SealJob`] that guarantees [`SealJob::finish`]
 /// runs even if the pool worker unwinds on panic or drops the task unrun, so
 /// [`Pipeline::wait_for_job`] can never park forever.
-struct SealTask(Arc<SealJob>);
+pub(super) struct SealTask(Arc<SealJob>);
+
+impl SealTask {
+    pub(super) fn run(self) {
+        self.0.seal();
+    }
+}
 
 impl Drop for SealTask {
     fn drop(&mut self) {
@@ -1044,10 +1300,11 @@ impl SealJob {
             data_sent,
             oversized_drops,
         } = &mut *work;
-        (*data_sent, *oversized_drops) = seal_packets(
+        (*data_sent, *oversized_drops) = seal_packets_in_place(
             &self.params,
             &self.plan,
             packets,
+            self.headroom,
             self.mtu,
             spare,
             datagrams,
@@ -1111,6 +1368,10 @@ pub(super) struct Pipeline {
     /// Whether the containers being transmitted carry a TUN super-packet,
     /// inside which a batch does not end.
     in_super_packet: bool,
+    /// Most recent headroom passed to [`Pipeline::transmit_with_headroom`],
+    /// used when recycling sent datagrams so the next `take_buffer_with_headroom`
+    /// skips `memset`.
+    last_headroom: usize,
     /// Sends made so far.
     #[cfg(test)]
     sends: usize,
@@ -1134,6 +1395,7 @@ impl Pipeline {
             batch_packets: 0,
             group_start: true,
             in_super_packet: false,
+            last_headroom: 0,
             #[cfg(test)]
             sends: 0,
             #[cfg(test)]
@@ -1264,7 +1526,7 @@ impl Pipeline {
         self.group_starts.clear();
         self.leaving.clear();
         for buffer in outbox.drain(..) {
-            self.recycle(buffer);
+            self.recycle_sent(buffer);
         }
         self.outbox = outbox;
         wouldblock
@@ -1340,6 +1602,18 @@ impl Pipeline {
         self.free_bytes = self.free_bytes.saturating_sub(buf.capacity());
         Some(buf)
     }
+
+    fn recycle_sent(&mut self, mut buffer: Vec<u8>) {
+        let cap = buffer.capacity();
+        if self.free.len() < TX_FREE_BUFFERS
+            && cap <= MAX_RECYCLED_BUFFER_CAPACITY
+            && self.free_bytes.saturating_add(cap) <= TX_FREE_BYTES
+        {
+            buffer.truncate(self.last_headroom);
+            self.free_bytes += cap;
+            self.free.push(buffer);
+        }
+    }
 }
 
 impl Transmit for Pipeline {
@@ -1350,15 +1624,30 @@ impl Transmit for Pipeline {
         io: TxIo<'_>,
         peer_key: &PublicKey,
         peer: &Arc<Peer>,
-        mut container: Vec<Vec<u8>>,
+        container: Vec<Vec<u8>>,
     ) -> bool {
+        self.transmit_with_headroom(sink, snapshot, io, peer_key, peer, container, 0)
+    }
+
+    fn transmit_with_headroom<S: Sink>(
+        &mut self,
+        sink: &mut S,
+        snapshot: &Snapshot,
+        io: TxIo<'_>,
+        peer_key: &PublicKey,
+        peer: &Arc<Peer>,
+        mut container: Vec<Vec<u8>>,
+        headroom: usize,
+    ) -> bool {
+        self.last_headroom = headroom;
         let now = Instant::now();
         let tun_mtu = io.tun.map(|tun| tun.mtu());
         let mtu = tun_mtu.unwrap_or(0) as usize;
-        let plan = plan_seal_with_mtu(snapshot.params(), peer, &container, tun_mtu);
+        let plan = plan_seal_with_mtu(snapshot.params(), peer, &container, headroom, tun_mtu);
         let complete = plan.granted == container.len();
         if !complete {
-            let ungranted = container.split_off(plan.granted);
+            let mut ungranted = container.split_off(plan.granted);
+            strip_headroom(&mut ungranted, headroom);
             peer.restage_front(ungranted);
             sink.handshake_needed(peer_key);
         }
@@ -1368,23 +1657,26 @@ impl Transmit for Pipeline {
         let packets = container.len();
         let mut work = self.free_work.pop().unwrap_or_default();
         work.packets = container;
-        while work.spare.len() < plan.granted {
-            match self.pop_free() {
-                Some(buffer) => work.spare.push(buffer),
-                None => break,
+        let body = snapshot.params().s4 as usize + MESSAGE_TRANSPORT_HEADER_SIZE;
+        if headroom != body {
+            while work.spare.len() < plan.granted {
+                match self.pop_free() {
+                    Some(buffer) => work.spare.push(buffer),
+                    None => break,
+                }
             }
         }
         let job = Arc::new(SealJob {
             params: Arc::clone(&snapshot.params),
             plan,
+            headroom,
             mtu,
             work: Mutex::new(work),
             done: AtomicBool::new(false),
             wanted: AtomicBool::new(false),
             owner: std::thread::current(),
         });
-        let task = SealTask(Arc::clone(&job));
-        self.pool.submit(Box::new(move || task.0.seal()));
+        self.pool.submit(Task::Seal(SealTask(Arc::clone(&job))));
         if self.batch_packets >= TX_BATCH_PACKETS && !self.in_super_packet {
             self.close_batch();
         }
@@ -1421,7 +1713,19 @@ impl Transmit for Pipeline {
     }
 
     fn take_buffer(&mut self) -> Vec<u8> {
-        self.pop_free().unwrap_or_default()
+        let mut buf = self.pop_free().unwrap_or_default();
+        buf.clear();
+        buf
+    }
+
+    fn take_buffer_with_headroom(&mut self, headroom: usize) -> Vec<u8> {
+        let mut buf = self.pop_free().unwrap_or_default();
+        if buf.len() >= headroom {
+            buf.truncate(headroom);
+        } else {
+            buf.resize(headroom, 0);
+        }
+        buf
     }
 
     fn recycle(&mut self, mut buffer: Vec<u8>) {
@@ -3059,6 +3363,7 @@ mod tests {
                 windows: Vec::new(),
                 max_wire: MAX_UDP_PAYLOAD_V4,
             },
+            headroom: 0,
             mtu: 0,
             work: Mutex::new(SealWork::default()),
             done: AtomicBool::new(false),
@@ -3069,14 +3374,14 @@ mod tests {
         let started = Arc::new(Barrier::new(2));
         let started_t = Arc::clone(&started);
         let task = SealTask(Arc::clone(&job));
-        pool.submit(Box::new(move || {
+        pool.submit(Task::Closure(Box::new(move || {
             let _guard = task;
             // Ensure the pool worker owns this task before the waiter enters
             // `wait_for_job` (otherwise `pool.run_one()` would run it inline).
             started_t.wait();
             std::thread::sleep(std::time::Duration::from_millis(15));
             panic!("simulated crypto worker panic");
-        }));
+        })));
         started.wait();
 
         // Must unpark and return promptly when the panicking worker unwinds
@@ -3216,20 +3521,20 @@ mod tests {
         //    Sealing a 4000-byte payload caps both `plan.windows` and `peer.udp_window()`.
         let cap_1280 = max_udp_window(Some(1280), &params);
         assert_eq!(cap_1280, 1280 + MESSAGE_TRANSPORT_SIZE as u32 + 20);
-        let plan = plan_seal_with_mtu(&params, peer, &[vec![0x45; 4000]], Some(1280));
+        let plan = plan_seal_with_mtu(&params, peer, &[vec![0x45; 4000]], 0, Some(1280));
         assert_eq!(plan.windows, vec![cap_1280]);
         assert_eq!(peer.udp_window(), cap_1280);
 
         // 2. Jumbo TUN MTU 9000 still clamps at MAX_UDP_WINDOW (2048).
         let cap_9000 = max_udp_window(Some(9000), &params);
         assert_eq!(cap_9000, MAX_UDP_WINDOW);
-        let plan = plan_seal_with_mtu(&params, peer, &[vec![0x45; 4000]], Some(9000));
+        let plan = plan_seal_with_mtu(&params, peer, &[vec![0x45; 4000]], 0, Some(9000));
         assert_eq!(plan.windows, vec![MAX_UDP_WINDOW]);
         assert_eq!(peer.udp_window(), MAX_UDP_WINDOW);
 
         // 3. When peer.udp_window is already above a smaller TUN MTU cap,
         //    `plan.windows` is still clamped to the smaller cap.
-        let plan = plan_seal_with_mtu(&params, peer, &[vec![0x45; 64]], Some(1280));
+        let plan = plan_seal_with_mtu(&params, peer, &[vec![0x45; 64]], 0, Some(1280));
         assert_eq!(plan.windows, vec![cap_1280]);
 
         // 4. A packet whose wire size exceeds `max_wire` (IPv4 65507) does not
@@ -3237,7 +3542,7 @@ mod tests {
         peer.set_udp_window(DEFAULT_UDP_WINDOW);
         let mut big_s4 = params.clone();
         big_s4.s4 = 64500;
-        let plan = plan_seal_with_mtu(&big_s4, peer, &[vec![0x45; 1000]], Some(1280));
+        let plan = plan_seal_with_mtu(&big_s4, peer, &[vec![0x45; 1000]], 0, Some(1280));
         assert_eq!(plan.windows, vec![DEFAULT_UDP_WINDOW]);
         assert_eq!(peer.udp_window(), DEFAULT_UDP_WINDOW);
     }
@@ -3425,6 +3730,352 @@ mod tests {
             if count == 0 {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
+        }
+    }
+
+    #[test]
+    fn seal_packets_in_place_handles_batches_padding_oversized_and_fallbacks() {
+        let mut params = awg_params();
+        params.content_padding_addition = UintRange::from_u32(7, 7);
+        let body = params.s4 as usize + MESSAGE_TRANSPORT_HEADER_SIZE;
+
+        let make_peer = || {
+            let mut device = Device::new(None, None, Logger::new());
+            *device.params_mut() = params.clone();
+            let peer_key = PublicKey::from_bytes([0x91u8; 32]);
+            device.new_peer(peer_key).unwrap();
+            let peer = device.peer_handle(&peer_key).unwrap();
+            peer.set_endpoint(Endpoint::parse("192.0.2.1:51820").unwrap());
+            peer.keypairs_mut().rotate(
+                Keypair::from_derived(
+                    &DerivedKeypair {
+                        send_key: [0x33u8; 32],
+                        recv_key: [0x44u8; 32],
+                        is_initiator: true,
+                    },
+                    Instant::now(),
+                    1,
+                    2,
+                ),
+                true,
+            );
+            peer
+        };
+
+        let verify_datagrams = |datagrams: &[Vec<u8>], payloads: &[Vec<u8>], base_nonce: u64| {
+            assert_eq!(datagrams.len(), payloads.len());
+            for (idx, (wire, payload)) in datagrams.iter().zip(payloads).enumerate() {
+                let s4 = params.s4 as usize;
+                let mut hdr = wire[s4..s4 + MESSAGE_TRANSPORT_HEADER_SIZE].to_vec();
+                crate::awg::HeaderProtectionCipher::from_pad(
+                    &params.header_protection_key,
+                    &wire[..s4],
+                )
+                .unwrap()
+                .apply(&mut hdr);
+                assert!(params
+                    .h4
+                    .contains(u32::from_le_bytes(hdr[0..4].try_into().unwrap())));
+                assert_eq!(u32::from_le_bytes(hdr[4..8].try_into().unwrap()), 2);
+                assert_eq!(
+                    u64::from_le_bytes(hdr[8..16].try_into().unwrap()),
+                    base_nonce + idx as u64
+                );
+
+                let body_bytes = &wire[s4 + MESSAGE_TRANSPORT_HEADER_SIZE..];
+                let mut plain = vec![0u8; body_bytes.len() - TAG_SIZE];
+                let mut nonce12 = [0u8; 12];
+                nonce12[4..].copy_from_slice(&(base_nonce + idx as u64).to_le_bytes());
+                ChaCha20Poly1305Cipher::new(&[0x33u8; 32])
+                    .open(&mut plain, &nonce12, &[], body_bytes)
+                    .unwrap();
+                assert_eq!(&plain[..payload.len()], &payload[..]);
+                assert!(plain[payload.len()..].iter().all(|&b| b == 0));
+            }
+        };
+
+        // 1. Fast in-place path across 1, 3, 4, 5, 8, 16 packets (exercising 4-way hdrprot + remainder).
+        let peer = make_peer();
+        for count in [1usize, 3, 4, 5, 8, 16] {
+            let payloads: Vec<Vec<u8>> = (0..count).map(|i| vec![0x40 + i as u8; 48 + i]).collect();
+            let mut container: Vec<Vec<u8>> = payloads
+                .iter()
+                .map(|p| {
+                    let mut buf = vec![0u8; body];
+                    buf.extend_from_slice(p);
+                    buf
+                })
+                .collect();
+            let ptrs: Vec<*const u8> = container.iter().map(|b| b.as_ptr()).collect();
+            let plan = plan_seal_with_mtu(&params, &peer, &container, body, None);
+            let mut spare = Vec::new();
+            let mut datagrams = Vec::new();
+            let (data_sent, oversized) = seal_packets_in_place(
+                &params,
+                &plan,
+                &mut container,
+                body,
+                1420,
+                &mut spare,
+                &mut datagrams,
+            );
+            assert!(data_sent);
+            assert_eq!(oversized, 0);
+            assert!(container.is_empty());
+            assert!(
+                spare.is_empty(),
+                "in-place path should not need spare buffers"
+            );
+            verify_datagrams(&datagrams, &payloads, plan.first_nonce);
+            for (wire, orig_ptr) in datagrams.iter().zip(ptrs) {
+                if wire.capacity() == body + payloads[0].len() + 7 + TAG_SIZE {
+                    let _ = orig_ptr;
+                }
+            }
+        }
+
+        // 2. Oversized drops on fast in-place path clear and return buffer to `spare`.
+        let mut big_params = params.clone();
+        big_params.s4 = 64500;
+        let big_body = big_params.s4 as usize + MESSAGE_TRANSPORT_HEADER_SIZE;
+        let mut oversized_buf = vec![0u8; big_body];
+        oversized_buf.extend_from_slice(&[0x45u8; 976]);
+        let mut container = vec![oversized_buf];
+        let plan = plan_seal_with_mtu(&big_params, &peer, &container, big_body, None);
+        let mut spare = Vec::new();
+        let mut datagrams = Vec::new();
+        let (data_sent, oversized) = seal_packets_in_place(
+            &big_params,
+            &plan,
+            &mut container,
+            big_body,
+            1420,
+            &mut spare,
+            &mut datagrams,
+        );
+        assert!(!data_sent);
+        assert_eq!(oversized, 1);
+        assert!(datagrams.is_empty());
+        assert_eq!(spare.len(), 1);
+        assert!(spare[0].is_empty());
+
+        // 3. Fallback paths (`headroom == 0` and `headroom != body`).
+        for hr in [0usize, 10usize] {
+            let payloads = vec![vec![0x11u8; 40], vec![0x22u8; 44]];
+            let mut container: Vec<Vec<u8>> = payloads
+                .iter()
+                .map(|p| {
+                    let mut b = vec![0xeeu8; hr];
+                    b.extend_from_slice(p);
+                    b
+                })
+                .collect();
+            let plan = plan_seal_with_mtu(&params, &peer, &container, hr, None);
+            let mut spare = Vec::new();
+            let mut datagrams = Vec::new();
+            let (data_sent, oversized) = seal_packets_in_place(
+                &params,
+                &plan,
+                &mut container,
+                hr,
+                1420,
+                &mut spare,
+                &mut datagrams,
+            );
+            assert!(data_sent);
+            assert_eq!(oversized, 0);
+            assert!(spare.is_empty());
+            assert_eq!(container.len(), 2);
+            verify_datagrams(&datagrams, &payloads, plan.first_nonce);
+        }
+    }
+
+    #[test]
+    fn pipeline_headroom_reuses_buffers_preserves_fifo_and_strips_on_restage() {
+        let params = awg_params();
+        let headroom = params.s4 as usize + MESSAGE_TRANSPORT_HEADER_SIZE;
+        let (bind, _) = UdpBind::open(0).unwrap();
+        let (rx, rx_port) = UdpBind::open(0).unwrap();
+        let mut device = Device::new(None, Some(bind), Logger::new());
+        *device.params_mut() = params.clone();
+
+        let peer_key = PublicKey::from_bytes([0x92u8; 32]);
+        device.new_peer(peer_key).unwrap();
+        device.add_allowed_ip(
+            &peer_key,
+            crate::device::allowedips::IpPrefix::from_addr("10.0.0.0".parse().unwrap(), 24),
+        );
+        let kp = Keypair::from_derived(
+            &DerivedKeypair {
+                send_key: [0x33u8; 32],
+                recv_key: [0x44u8; 32],
+                is_initiator: true,
+            },
+            Instant::now(),
+            1,
+            2,
+        );
+        {
+            let peer = device.lookup_peer(&peer_key).unwrap();
+            peer.set_endpoint(Endpoint::parse(&format!("127.0.0.1:{rx_port}")).unwrap());
+            peer.keypairs_mut().rotate(kp, true);
+        }
+        device.up().unwrap();
+
+        let snapshot = device.snapshot();
+        let bind_ref = device.bind.clone();
+        let io = TxIo {
+            tun: None,
+            bind: bind_ref.as_deref(),
+            logger: device.logger,
+        };
+        let pool = Arc::new(Pool::new(1).unwrap());
+        let mut pipeline = Pipeline::new(pool);
+
+        let make_ipv4 = |last_octet: u8| {
+            let mut pkt = vec![0u8; 40];
+            pkt[0] = 0x45;
+            pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+            pkt[12..16].copy_from_slice(&[10, 0, 0, 1]);
+            pkt[16..20].copy_from_slice(&[10, 0, 0, last_octet]);
+            pkt
+        };
+
+        // Round 1: TunDrain with Pipeline headroom path.
+        let mut drain = TunDrain::default();
+        drain.stage_read(
+            &mut device,
+            &mut pipeline,
+            &snapshot,
+            io,
+            &[0u8; VNET_HDR_LEN],
+            &make_ipv4(2),
+        );
+        drain.flush(&mut device, &mut pipeline, &snapshot, io);
+        pipeline.send_all(&mut device, io);
+
+        assert_eq!(pipeline.free.len(), 1);
+        assert_eq!(
+            pipeline.free[0].len(),
+            headroom,
+            "recycle_sent must preserve last_headroom length for zero-memset reuse"
+        );
+        let reused_ptr = pipeline.free[0].as_ptr();
+
+        // Round 2: next stage_read pops the exact buffer without reallocating,
+        // and spare remains empty on fast-path transmit_with_headroom.
+        drain.stage_read(
+            &mut device,
+            &mut pipeline,
+            &snapshot,
+            io,
+            &[0u8; VNET_HDR_LEN],
+            &make_ipv4(3),
+        );
+        assert_eq!(drain.container.len(), 1);
+        assert_eq!(drain.container[0].as_ptr(), reused_ptr);
+        drain.flush(&mut device, &mut pipeline, &snapshot, io);
+        pipeline.send_all(&mut device, io);
+
+        // Drain the 2 datagrams sent so far.
+        for _ in 0..2 {
+            let _ = next_sender(&rx);
+        }
+
+        // Round 3: FIFO ordering when peer already has staged packets.
+        let peer = device.peer_handle(&peer_key).unwrap();
+        let staged_pkt = make_ipv4(9);
+        peer.stage_packets(vec![staged_pkt.clone()]);
+        assert!(!peer.staged_is_empty_fast());
+        let direct_pkt = make_ipv4(10);
+        drain.stage_read(
+            &mut device,
+            &mut pipeline,
+            &snapshot,
+            io,
+            &[0u8; VNET_HDR_LEN],
+            &direct_pkt,
+        );
+        drain.flush(&mut device, &mut pipeline, &snapshot, io);
+        pipeline.send_all(&mut device, io);
+        assert!(peer.staged_is_empty_fast());
+
+        let mut recv_nonces = Vec::new();
+        let mut recv_dsts = Vec::new();
+        let mut rx_batch = crate::conn::RecvBatch::default();
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while recv_nonces.len() < 2 && Instant::now() < deadline {
+            match rx.recv_batch(IpFamily::V4, &mut rx_batch) {
+                Ok(count) => {
+                    for idx in 0..count {
+                        let Some((payload, _, seg)) = rx_batch.slot_mut_with_segment(idx) else {
+                            continue;
+                        };
+                        let step = if seg == 0 || seg >= payload.len() {
+                            payload.len().max(1)
+                        } else {
+                            seg
+                        };
+                        for wire in payload.chunks(step) {
+                            let s4 = params.s4 as usize;
+                            let mut hdr = wire[s4..s4 + MESSAGE_TRANSPORT_HEADER_SIZE].to_vec();
+                            crate::awg::HeaderProtectionCipher::from_pad(
+                                &params.header_protection_key,
+                                &wire[..s4],
+                            )
+                            .unwrap()
+                            .apply(&mut hdr);
+                            let nonce = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+                            let body = &wire[s4 + MESSAGE_TRANSPORT_HEADER_SIZE..];
+                            let mut plain = vec![0u8; body.len() - TAG_SIZE];
+                            let mut nonce12 = [0u8; 12];
+                            nonce12[4..].copy_from_slice(&nonce.to_le_bytes());
+                            ChaCha20Poly1305Cipher::new(&[0x33u8; 32])
+                                .open(&mut plain, &nonce12, &[], body)
+                                .unwrap();
+                            recv_nonces.push(nonce);
+                            recv_dsts.push(plain[19]);
+                        }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(e) => panic!("recv failed: {e}"),
+            }
+        }
+        assert_eq!(
+            recv_dsts,
+            vec![9, 10],
+            "staged packet must precede direct packet"
+        );
+
+        // Round 4: REJECT_AFTER_MESSAGES strips headroom on restage_front.
+        peer.keypairs()
+            .current()
+            .unwrap()
+            .set_send_nonce(super::super::peer::REJECT_AFTER_MESSAGES - 2);
+        let container: Vec<Vec<u8>> = (0..5u8)
+            .map(|i| {
+                let mut b = vec![0u8; headroom];
+                b.extend_from_slice(&make_ipv4(20 + i));
+                b
+            })
+            .collect();
+        assert!(!pipeline.transmit_with_headroom(
+            &mut device,
+            &snapshot,
+            io,
+            &peer_key,
+            &peer,
+            container,
+            headroom,
+        ));
+        pipeline.send_all(&mut device, io);
+        let restaged = peer.pop_staged().expect("tail must be restaged");
+        assert_eq!(restaged.len(), 3);
+        for (idx, pkt) in restaged.iter().enumerate() {
+            assert_eq!(pkt, &make_ipv4(22 + idx as u8));
         }
     }
 }

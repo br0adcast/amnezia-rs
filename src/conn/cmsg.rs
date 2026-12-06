@@ -51,7 +51,7 @@ fn cmsg_align(len: usize) -> usize {
 
 /// Writes one control message, of `data`, into `ctrl` at byte `at` (a
 /// multiple of the `cmsghdr` alignment) and returns where the next one goes.
-fn put_cmsg(
+pub(super) fn put_cmsg(
     ctrl: &mut [u64],
     at: usize,
     level: libc::c_int,

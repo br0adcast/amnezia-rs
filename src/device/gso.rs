@@ -633,7 +633,7 @@ pub fn split(
             *self.scratch = segment;
         }
     }
-    split_target(hdr, packet, &mut BorrowedTarget { scratch, emit })
+    split_target(hdr, packet, 0, &mut BorrowedTarget { scratch, emit })
 }
 
 /// Split a `virtio_net_hdr` super-packet directly into caller-provided buffers.
@@ -644,6 +644,19 @@ pub fn split(
 pub fn split_into(
     hdr: &[u8; VNET_HDR_LEN],
     packet: &[u8],
+    alloc: impl FnMut() -> Vec<u8>,
+    emit: impl FnMut(Vec<u8>),
+) -> Result<(), SplitError> {
+    split_into_with_headroom(hdr, packet, 0, alloc, emit)
+}
+
+/// Split a `virtio_net_hdr` super-packet directly into caller-provided buffers,
+/// leaving `headroom` leading bytes before each segment so TX callers can seal
+/// the segment in place without copying.
+pub fn split_into_with_headroom(
+    hdr: &[u8; VNET_HDR_LEN],
+    packet: &[u8],
+    headroom: usize,
     alloc: impl FnMut() -> Vec<u8>,
     emit: impl FnMut(Vec<u8>),
 ) -> Result<(), SplitError> {
@@ -659,7 +672,7 @@ pub fn split_into(
             (self.emit)(segment);
         }
     }
-    split_target(hdr, packet, &mut OwnedTarget { alloc, emit })
+    split_target(hdr, packet, headroom, &mut OwnedTarget { alloc, emit })
 }
 
 trait SegmentTarget {
@@ -667,9 +680,20 @@ trait SegmentTarget {
     fn emit(&mut self, segment: Vec<u8>);
 }
 
+#[inline]
+fn prepare_buf(buf: &mut Vec<u8>, headroom: usize, extra: usize) {
+    if buf.len() >= headroom {
+        buf.truncate(headroom);
+    } else {
+        buf.resize(headroom, 0);
+    }
+    buf.reserve(extra);
+}
+
 fn split_target(
     hdr: &[u8; VNET_HDR_LEN],
     packet: &[u8],
+    headroom: usize,
     target: &mut impl SegmentTarget,
 ) -> Result<(), SplitError> {
     let flags = hdr[0];
@@ -679,7 +703,7 @@ fn split_target(
     if gso_type == VIRTIO_NET_HDR_GSO_NONE {
         if !needs_csum {
             let mut buf = target.take_buf();
-            buf.clear();
+            prepare_buf(&mut buf, headroom, packet.len());
             buf.extend_from_slice(packet);
             target.emit(buf);
             return Ok(());
@@ -688,9 +712,10 @@ fn split_target(
         let csum_offset = u16::from_le_bytes([hdr[8], hdr[9]]) as usize;
         check_csum_bounds(packet.len(), csum_start, csum_offset).ok_or(SplitError::Malformed)?;
         let mut buf = target.take_buf();
-        buf.clear();
+        prepare_buf(&mut buf, headroom, packet.len());
         buf.extend_from_slice(packet);
-        finish_checksum(&mut buf, csum_start, csum_offset).ok_or(SplitError::Malformed)?;
+        finish_checksum(&mut buf[headroom..], csum_start, csum_offset)
+            .ok_or(SplitError::Malformed)?;
         target.emit(buf);
         return Ok(());
     }
@@ -748,11 +773,12 @@ fn split_target(
         }
         // Nothing to cut: one segment, but the checksum still needs finishing.
         let mut buf = target.take_buf();
-        buf.clear();
+        prepare_buf(&mut buf, headroom, packet.len());
         buf.extend_from_slice(packet);
         if needs_csum {
             // `check_csum_bounds` above guarantees `finish_checksum` cannot fail.
-            finish_checksum(&mut buf, csum_start, csum_offset).ok_or(SplitError::Malformed)?;
+            finish_checksum(&mut buf[headroom..], csum_start, csum_offset)
+                .ok_or(SplitError::Malformed)?;
         }
         target.emit(buf);
         return Ok(());
@@ -783,25 +809,25 @@ fn split_target(
     for (index, chunk) in payload.chunks(gso_size).enumerate() {
         let last = (index + 1) * gso_size >= payload.len();
         let mut buf = target.take_buf();
-        buf.clear();
-        buf.reserve(hdr_len + chunk.len());
+        prepare_buf(&mut buf, headroom, hdr_len + chunk.len());
         buf.extend_from_slice(&packet[..hdr_len]);
         buf.extend_from_slice(chunk);
 
+        let seg = &mut buf[headroom..];
         let total = hdr_len + chunk.len();
         if v6 {
             let len = (total - 40) as u16;
-            buf[4..6].copy_from_slice(&len.to_be_bytes());
+            seg[4..6].copy_from_slice(&len.to_be_bytes());
         } else {
-            buf[2..4].copy_from_slice(&(total as u16).to_be_bytes());
-            buf[4..6].copy_from_slice(&base_id.wrapping_add(index as u16).to_be_bytes());
-            buf[10..12].copy_from_slice(&[0, 0]);
-            let sum = !fold(ipv4_header_sum(&buf[..csum_start]));
-            buf[10..12].copy_from_slice(&sum.to_be_bytes());
+            seg[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+            seg[4..6].copy_from_slice(&base_id.wrapping_add(index as u16).to_be_bytes());
+            seg[10..12].copy_from_slice(&[0, 0]);
+            let sum = !fold(ipv4_header_sum(&seg[..csum_start]));
+            seg[10..12].copy_from_slice(&sum.to_be_bytes());
         }
 
         let seq = base_seq.wrapping_add((index * gso_size) as u32);
-        buf[tcp_at + 4..tcp_at + 8].copy_from_slice(&seq.to_be_bytes());
+        seg[tcp_at + 4..tcp_at + 8].copy_from_slice(&seq.to_be_bytes());
         // Per RFC 3168 §6.1.2 / Linux `tcp_gso_segment`: CWR belongs only on
         // segment 0, while FIN and PSH belong only on the last segment.
         let mut seg_flags = base_flags;
@@ -811,13 +837,12 @@ fn split_target(
         if !last {
             seg_flags &= !(TCP_FIN | TCP_PSH);
         }
-        buf[tcp_at + 13] = seg_flags;
+        seg[tcp_at + 13] = seg_flags;
         // Every segment carries a complete checksum: whatever the kernel left
         // in the field describes the whole run, not this piece.
         // Guaranteed not to fail after `take_buf()` because the upfront checks
         // above verified `csum_offset + 2 <= tcp_header_len` and `total >= hdr_len`.
-        zero_and_finish_checksum(&mut buf, csum_start, csum_offset, v6)
-            .ok_or(SplitError::Malformed)?;
+        zero_and_finish_checksum(seg, csum_start, csum_offset, v6).ok_or(SplitError::Malformed)?;
         target.emit(buf);
     }
     Ok(())
@@ -1998,5 +2023,78 @@ mod tests {
         udp_hdr[8..10].copy_from_slice(&6u16.to_le_bytes());
         let parts = collect(&udp_hdr, &udp_pkt);
         assert_eq!(parts.len(), 1);
+    }
+
+    #[test]
+    fn split_into_with_headroom_matches_split_into_across_variants_and_reused_buffers() {
+        const HEADROOM: usize = 36;
+
+        let check_case = |name: &str, hdr: &[u8; VNET_HDR_LEN], pkt: &[u8]| {
+            let mut expected = Vec::new();
+            split_into(hdr, pkt, Vec::new, |seg| expected.push(seg)).expect(name);
+
+            // Exercise dirty buffers with len > headroom, len == headroom, and len < headroom.
+            let mut dirty_pool = vec![
+                vec![0xAAu8; 8],
+                vec![0xBBu8; HEADROOM],
+                vec![0xCCu8; HEADROOM + 128],
+            ];
+            let mut got = Vec::new();
+            split_into_with_headroom(
+                hdr,
+                pkt,
+                HEADROOM,
+                || dirty_pool.pop().unwrap_or_default(),
+                |seg| got.push(seg),
+            )
+            .expect(name);
+
+            assert_eq!(got.len(), expected.len(), "{name}: segment count");
+            for (i, (seg, want)) in got.iter().zip(expected.iter()).enumerate() {
+                assert_eq!(
+                    &seg[HEADROOM..],
+                    &want[..],
+                    "{name}: segment {i} payload mismatch"
+                );
+            }
+        };
+
+        // 1. Plain packet (GSO_NONE, no NEEDS_CSUM).
+        let plain = v4(1000, 100, TCP_ACK, 1234);
+        check_case("plain", &[0u8; VNET_HDR_LEN], &plain);
+
+        // 2. Single packet with NEEDS_CSUM.
+        let mut csum_pkt = v4(2000, 200, TCP_ACK, 1234);
+        let pseudo = expected_pseudo_v4((20 + 200) as u16);
+        csum_pkt[36..38].copy_from_slice(&pseudo.to_be_bytes());
+        let mut csum_hdr = [0u8; VNET_HDR_LEN];
+        csum_hdr[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+        csum_hdr[6..8].copy_from_slice(&20u16.to_le_bytes());
+        csum_hdr[8..10].copy_from_slice(&16u16.to_le_bytes());
+        check_case("needs_csum", &csum_hdr, &csum_pkt);
+
+        // 3. Single-segment GSO (payload <= gso_size) with NEEDS_CSUM.
+        let mut single_gso_hdr = csum_hdr;
+        single_gso_hdr[1] = VIRTIO_NET_HDR_GSO_TCPV4;
+        single_gso_hdr[4..6].copy_from_slice(&1400u16.to_le_bytes());
+        check_case("single_gso_v4", &single_gso_hdr, &csum_pkt);
+
+        // 4. Multi-segment IPv4 GSO.
+        let mut c4 = Coalescer::new();
+        for i in 0..4 {
+            absorb(&mut c4, &v4(1000 + i * 1000, 1000, TCP_ACK, 1234));
+        }
+        let (h4, p4) = c4.finish().unwrap();
+        let (h4, p4) = (*h4, p4.to_vec());
+        check_case("multi_gso_v4", &h4, &p4);
+
+        // 5. Multi-segment IPv6 GSO.
+        let mut c6 = Coalescer::new();
+        for i in 0..4 {
+            absorb(&mut c6, &v6(1000 + i * 1000, 1000));
+        }
+        let (h6, p6) = c6.finish().unwrap();
+        let (h6, p6) = (*h6, p6.to_vec());
+        check_case("multi_gso_v6", &h6, &p6);
     }
 }

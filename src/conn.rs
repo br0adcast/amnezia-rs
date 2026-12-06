@@ -499,15 +499,27 @@ impl RecvBatch {
     }
 
     /// The sender of filled slot `index`, with the local end the datagram
-    /// came in on as its source.
-    fn endpoint(&self, index: usize) -> Option<Endpoint> {
+    /// came in on as its source, plus the `UDP_GRO` segment size from a single
+    /// control-message parse.
+    fn endpoint_with_segment(&self, index: usize) -> Option<(Endpoint, usize)> {
         let msg = self.msgs.get(index)?;
         // SAFETY: the kernel wrote a valid sockaddr of `msg_namelen` bytes.
         let addr = unsafe { sockaddr_to_socket_addr(&self.addrs[index], msg.msg_hdr.msg_namelen) };
-        Some(Endpoint {
-            addr: unmap_socket_addr(addr.ok()?),
-            src: self.control(index).1,
-        })
+        let (segment_size, src) = self.control(index);
+        Some((
+            Endpoint {
+                addr: unmap_socket_addr(addr.ok()?),
+                src,
+            },
+            segment_size,
+        ))
+    }
+
+    /// The sender of filled slot `index`, with the local end the datagram
+    /// came in on as its source.
+    fn endpoint(&self, index: usize) -> Option<Endpoint> {
+        self.endpoint_with_segment(index)
+            .map(|(endpoint, _)| endpoint)
     }
 
     /// The payload and source of filled slot `index`.
@@ -542,14 +554,21 @@ impl RecvBatch {
     /// The receive path un-masks the obfuscated header where it lands, so the
     /// datagram never has to be copied out of the batch.
     pub fn slot_mut(&mut self, index: usize) -> Option<(&mut [u8], Endpoint)> {
+        let (payload, endpoint, _) = self.slot_mut_with_segment(index)?;
+        Some((payload, endpoint))
+    }
+
+    /// Like [`RecvBatch::slot_mut`], also returning the `UDP_GRO` segment size
+    /// from a single control-message parse.
+    pub fn slot_mut_with_segment(&mut self, index: usize) -> Option<(&mut [u8], Endpoint, usize)> {
         let msg = self.msgs.get(index)?;
         let len = msg.msg_len as usize;
         if len > RECV_SLOT_BYTES {
             return None;
         }
-        let endpoint = self.endpoint(index)?;
+        let (endpoint, segment_size) = self.endpoint_with_segment(index)?;
         let start = index * RECV_SLOT_BYTES;
-        Some((&mut self.bufs[start..start + len], endpoint))
+        Some((&mut self.bufs[start..start + len], endpoint, segment_size))
     }
 
     /// The datagram length of filled slot `index` when the kernel coalesced
@@ -3482,5 +3501,75 @@ mod tests {
         );
         // SAFETY: `ss6` is initialized; testing short length rejection.
         assert!(unsafe { sockaddr_to_socket_addr(&ss6, len6 - 1) }.is_err());
+    }
+
+    #[test]
+    fn slot_mut_with_segment_matches_slot_mut_and_segment_size() {
+        // Real loopback receive.
+        let (a, _a_port) = UdpBind::open(0).unwrap();
+        let (b, b_port) = UdpBind::open(0).unwrap();
+        let to_b = ep(&format!("127.0.0.1:{b_port}"));
+        let payloads = vec![vec![0x5au8; 128]; 4];
+        assert_eq!(a.send_batch(&payloads, &to_b).unwrap(), 4);
+
+        let mut batch = RecvBatch::new(RECV_BATCH);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let count = loop {
+            match b.recv_batch(IpFamily::V4, &mut batch) {
+                Ok(n) if n > 0 => break n,
+                Err(err)
+                    if err.kind() == io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                other => panic!("unexpected recv_batch result: {other:?}"),
+            }
+        };
+        for i in 0..count {
+            let seg = batch.segment_size(i);
+            let (expected_bytes, expected_ep) = {
+                let (data, ep) = batch.slot_mut(i).expect("slot_mut");
+                (data.to_vec(), ep)
+            };
+            let (got_data, got_ep, got_seg) = batch
+                .slot_mut_with_segment(i)
+                .expect("slot_mut_with_segment");
+            assert_eq!(got_data, expected_bytes.as_slice());
+            assert_eq!(got_ep, expected_ep);
+            assert_eq!(got_seg, seg);
+        }
+
+        // Synthetic slot with UDP_GRO control message.
+        let mut synthetic = RecvBatch::new(2);
+        let addr: SocketAddr = "192.0.2.42:51820".parse().unwrap();
+        let (ss, ss_len) = sockaddr_from(&addr);
+        synthetic.addrs[0] = ss;
+        synthetic.msgs[0].msg_hdr.msg_namelen = ss_len;
+        synthetic.msgs[0].msg_len = 256;
+        synthetic.bufs[..256].fill(0x33);
+
+        let mut ctrl = [0u64; CTRL_WORDS];
+        let total_ctrl = cmsg::put_cmsg(
+            &mut ctrl,
+            0,
+            libc::SOL_UDP,
+            libc::UDP_GRO,
+            &128i32.to_ne_bytes(),
+        );
+        synthetic.ctrl[..CTRL_WORDS].copy_from_slice(&ctrl);
+        synthetic.msgs[0].msg_hdr.msg_controllen = total_ctrl as _;
+
+        let exp_seg = synthetic.segment_size(0);
+        let (exp_bytes, exp_ep) = {
+            let (d, ep) = synthetic.slot_mut(0).unwrap();
+            (d.to_vec(), ep)
+        };
+        let (got_d, got_ep, got_seg) = synthetic.slot_mut_with_segment(0).unwrap();
+        assert_eq!(got_d, exp_bytes.as_slice());
+        assert_eq!(got_ep, exp_ep);
+        assert_eq!(got_seg, exp_seg);
+        assert_eq!(got_seg, 128);
+        assert!(synthetic.slot_mut_with_segment(99).is_none());
     }
 }

@@ -121,6 +121,40 @@ impl<const N: usize> Zeroize for [u8; N] {
     }
 }
 
+impl<const M: usize, const N: usize> Zeroize for [[u8; N]; M] {
+    fn zeroize(&mut self) {
+        for block in self {
+            volatile_zero(block);
+        }
+    }
+}
+
+/// Pads and aligns `T` to a 64-byte cache line so hot fields mutated by
+/// different threads do not false-share the same cache line.
+#[repr(align(64))]
+#[derive(Debug, Default)]
+pub(crate) struct CachePadded<T>(T);
+
+impl<T> CachePadded<T> {
+    pub(crate) const fn new(val: T) -> Self {
+        Self(val)
+    }
+}
+
+impl<T> Deref for CachePadded<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> DerefMut for CachePadded<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
 impl Zeroize for [u8] {
     fn zeroize(&mut self) {
         volatile_zero(self);
@@ -1381,5 +1415,25 @@ mod tests {
                 "{bad:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn cache_padded_aligns_and_sizes_to_64_bytes() {
+        assert_eq!(core::mem::align_of::<CachePadded<AtomicU64>>(), 64);
+        assert_eq!(core::mem::size_of::<CachePadded<AtomicU64>>(), 64);
+
+        let mut padded = CachePadded::new(AtomicU64::new(7));
+        assert_eq!(padded.load(Ordering::Relaxed), 7);
+        *padded.get_mut() = 11;
+        assert_eq!(padded.load(Ordering::Relaxed), 11);
+
+        let mut blocks = [[0x5au8; 64]; 4];
+        blocks.zeroize();
+        assert_eq!(blocks, [[0u8; 64]; 4]);
+
+        let owned_blocks = [[0x3cu8; 64]; 4];
+        let mut owned_guard = ZeroizeGuard::new(owned_blocks);
+        owned_guard[3][63] = 0x7f;
+        drop(owned_guard);
     }
 }
