@@ -25,3 +25,6 @@ docker/*.meta
 
 # Local performance runs and one-off experiment evidence
 /docs/performance/
+
+# Local design drafts and future-project notes
+/docs/drafts/
