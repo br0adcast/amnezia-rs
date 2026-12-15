@@ -9,6 +9,7 @@
 # manifest.json entries, dangling/traversal hardlinks, FIFO layer replacement,
 # trailing-slash non-directory entries, and missing runtime tools
 # (`/config/README.txt`, `/bin/sh`, `/sbin/ip`, iptables) fail.
+# Also exercises the packagers and smoke check with Cargo and Docker stand-ins.
 #
 #   bash tools/release/test-check-archive.sh
 set -uo pipefail
@@ -20,9 +21,9 @@ failed=0
 printf '#!/bin/sh\nexit 0\n' > "$work/fake-bin"
 printf 'different-binary\n' > "$work/other-bin"
 
-# archive NAME ARCH VARIANT CMD [FLAG]: a docker save archive with runtime layer(s).
+# archive NAME ARCH VARIANT CMD [FLAG [BINARY]]: a docker save archive with runtime layer(s).
 archive() {
-    if ! python3 - "$work/$1.tar" "$2" "$3" "$4" "${5:-}" "$work/fake-bin" <<'EOF'
+    if ! python3 - "$work/$1.tar" "$2" "$3" "$4" "${5:-}" "${6:-$work/fake-bin}" <<'EOF'
 import hashlib, io, json, sys, tarfile
 
 path, arch, variant, cmd, flag, bin_path = sys.argv[1:7]
@@ -387,4 +388,139 @@ expect "missing index.json fails" fail noindex amd64
 expect "baked /etc/amneziawg/awg0.conf fails" fail bakedconf amd64
 expect "baked /etc/amneziawg/awg0.conf passes with --allow-baked-config" pass bakedconf amd64 --allow-baked-config
 expect "non-directory ancestor /usr/local before child fails" fail fileancestor amd64
+
+# Run the actual scripts from outside a scratch checkout. No release artifacts
+# in the source tree, local Cargo settings or Docker daemon are needed.
+set -e
+work="$(cd "$work" && pwd)"
+repo="$work/checkout"
+release="$repo/tools/release"
+mkdir -p "$release" "$repo/docker" "$work/bin"
+cp "$here"/{common.sh,build-binaries.sh,build-images.sh,check-archive.py,smoke-archive.sh} "$release/"
+cp "$here"/../../docker/{build-image.sh,entrypoint.sh,config-README.txt} "$repo/docker/"
+cp "$here"/../../{Dockerfile,LICENSE,THIRD-PARTY-NOTICES} "$repo/"
+version=1.2.3-rc.4
+printf '[package]\nversion = "%s"\n' "$version" > "$repo/Cargo.toml"
+cd "$work"
+
+cat > bin/cargo <<'EOF'
+#!/usr/bin/env bash
+set -eu
+[ "$1" = build ]
+dir="$CARGO_TARGET_DIR"
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --target) target="$2"; shift ;;
+        --target-dir) dir="$2"; shift ;;
+    esac
+    shift
+done
+mkdir -p "$dir/$target/release"
+printf 'built %s\n' "$target" > "$dir/$target/release/amnezia-rs"
+chmod +x "$dir/$target/release/amnezia-rs"
+EOF
+cat > bin/docker <<'EOF'
+#!/usr/bin/env bash
+set -eu
+case "$1" in
+    build)
+        if [ "$2" = --help ]; then exit 0; fi
+        cmp "$work/expected-$AWG_ARCH" "${!#}/amnezia-rs"
+        ;;
+    save) cat "$work/expected-$AWG_ARCH.tar" ;;
+    load) echo 'Loaded image: amnezia-rs:local' ;;
+    run)
+        case "$6" in
+            amnezia-rs)
+                printf 'amnezia-rs %s\n\nUserspace AmneziaWG daemon for linux-%s.\n' "$BANNER_VERSION" "$BANNER_ARCH"
+                echo 'Information available at https://amnezia.org'
+                ;;
+            /entrypoint.sh) echo 'AWG_MODE WG_MTU' ;;
+            sh) ;;
+            *) exit 2 ;;
+        esac
+        ;;
+    *) exit 2 ;;
+esac
+EOF
+chmod +x bin/{cargo,docker}
+export PATH="$work/bin:$PATH" DOCKER=docker TMPDIR="$work" work
+unset AWG_DOCKERFILE_ONLY
+
+smoke() {
+    local want="$1" arch="$2" ver="$3" cpu="$4" got out
+    if out="$(BANNER_VERSION="$ver" BANNER_ARCH="$cpu" bash "$release/smoke-archive.sh" "$arch.tar" "$arch" 2>&1)"; then
+        got=pass
+    else
+        got=fail
+    fi
+    if [ "$got" != "$want" ]; then
+        echo "FAIL smoke $arch with $ver linux-$cpu: expected $want, got $got ($out)"
+        failed=1
+    else
+        echo "ok   smoke $arch with $ver linux-$cpu ($got)"
+    fi
+}
+smoke pass amd64 "$version" amd64
+smoke pass arm64 "$version" arm64
+smoke pass armv7 "$version" arm
+smoke fail amd64 1.2.2 amd64
+smoke fail amd64 "${version}0" amd64
+smoke fail armv7 "$version" arm64
+smoke fail arm64 "$version" arm64extra
+smoke fail amd64 "$version" amd64.extra
+
+declare -A targets=(
+    [amd64]=x86_64-unknown-linux-musl
+    [arm64]=aarch64-unknown-linux-musl
+    [armv7]=armv7-unknown-linux-musleabihf
+)
+for arch in "${!targets[@]}"; do
+    target="${targets[$arch]}"
+    mkdir -p "$repo/target/$target/release"
+    echo stale > "$repo/target/$target/release/amnezia-rs"
+    chmod +x "$repo/target/$target/release/amnezia-rs"
+    printf 'built %s\n' "$target" > "expected-$arch"
+done
+archive expected-amd64 amd64 "" /entrypoint.sh "" expected-amd64
+archive expected-arm64 arm64 v8 /entrypoint.sh "" expected-arm64
+archive expected-armv7 arm v7 /entrypoint.sh "" expected-armv7
+
+check_build() {
+    local script="$1" suffix="$2" arch out
+    if ! out="$(bash "$release/$script" "v$version" 2>&1)"; then
+        echo "FAIL $script ($out)"
+        exit 1
+    fi
+    for arch in "${!targets[@]}"; do
+        cmp "expected-$arch" "$CARGO_TARGET_DIR/${targets[$arch]}/release/amnezia-rs"
+        cmp "expected-$arch$suffix" "$repo/dist/amnezia-rs-$version-$arch$suffix"
+        echo "ok   $script packages the configured Cargo output for $arch"
+    done
+}
+
+export CARGO_TARGET_DIR="binary outputs"
+check_build build-binaries.sh ""
+
+# Run without dist/ binaries to exercise the standalone digest check.
+mv "$repo/dist" "$work/binaries"
+export CARGO_TARGET_DIR="$work/image outputs"
+check_build build-images.sh .tar
+
+expect_digest_failure() {
+    local label="$1" out
+    if out="$(bash "$release/build-images.sh" "$version" 2>&1)" || [[ "$out" != *"sha256 ("*") does not match "* ]]; then
+        echo "FAIL $label ($out)"
+        failed=1
+    else
+        echo "ok   $label"
+    fi
+}
+
+# An existing release binary must still take precedence for the digest check.
+echo mismatch > "$repo/dist/amnezia-rs-$version-amd64"
+expect_digest_failure "images must match dist/ binaries"
+rm "$repo/dist/amnezia-rs-$version-amd64"
+cp amd64.tar expected-amd64.tar
+expect_digest_failure "standalone images must match Cargo binaries"
 exit "$failed"

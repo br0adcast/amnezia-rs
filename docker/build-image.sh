@@ -22,7 +22,7 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-repo="$(cd "$here/.." && pwd)"
+. "$here/../tools/release/common.sh"
 
 arch="${AWG_ARCH:-amd64}"
 case "$arch" in
@@ -33,14 +33,14 @@ case "$arch" in
 esac
 base_image="${AWG_BASE_IMAGE:-alpine:3.24@sha256:28bd5fe8b56d1bd048e5babf5b10710ebe0bae67db86916198a6eec434943f8b}"
 
-bin="$repo/target/$target/release/amnezia-rs"
+bin="$(release_binary_path "$target")"
 tag="${AWG_IMAGE_TAG:-amnezia-rs:local}"
 tar="${AWG_IMAGE_TAR:-$here/amnezia-rs-image.tar}"
 meta="${AWG_IMAGE_META:-$here/amnezia-rs-image.meta}"
 ctx=""
 conf="${AWG_CONF:-}"
 addr_file="${AWG_ADDR_FILE:-}"
-version="$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["package"]["version"])' "$repo/Cargo.toml")"
+version="$(package_version)"
 revision="$(git -C "$repo" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 image_source="${AWG_IMAGE_SOURCE:-https://github.com/br0adcast/amnezia-rs}"
 
@@ -76,7 +76,7 @@ cleanup() {
 trap cleanup EXIT
 
 echo "==> building static musl daemon ($target)"
-cargo build --release --locked --target "$target" --manifest-path "$repo/Cargo.toml"
+build_release_binary "$target"
 [ -x "$bin" ] || { echo "ERROR: missing built daemon: $bin" >&2; exit 1; }
 for f in "$here/entrypoint.sh" "$here/config-README.txt" \
          "$repo/Dockerfile" "$repo/LICENSE" "$repo/THIRD-PARTY-NOTICES"; do
