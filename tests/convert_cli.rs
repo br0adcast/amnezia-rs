@@ -2,7 +2,7 @@
 //! writes, their mode, and the notes on standard error.
 
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -389,7 +389,7 @@ fn rejects_symlink_and_relative_path_collisions() {
     let out = dir.join("awg0.conf");
     std::fs::write(&out, "keep-out").unwrap();
     let link = dir.join("awg0.link");
-    std::os::unix::fs::symlink(&out, &link).unwrap();
+    symlink(&out, &link).unwrap();
     let dot_out = dir.join(".").join("awg0.conf");
     let input = fixture("amnezia_awg_client.json");
 
@@ -424,6 +424,130 @@ fn rejects_symlink_and_relative_path_collisions() {
     );
     assert_eq!(output.status.code(), Some(1));
     assert!(!new_a.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_address_out_aliases_of_file_input_before_writing() {
+    let dir = scratch("input-alias");
+    let original = std::fs::read(fixture("amnezia_awg_client.json")).unwrap();
+    let input = dir.join("input.json");
+    std::fs::write(&input, &original).unwrap();
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    std::fs::hard_link(&input, dir.join("hard")).unwrap();
+    symlink("input.json", dir.join("link")).unwrap();
+    let out = dir.join("profile");
+    std::fs::write(&out, "previous-profile").unwrap();
+
+    for (source, alias) in [
+        ("input.json", "input.json"),
+        ("input.json", "sub/../input.json"),
+        ("input.json", "hard"),
+        ("input.json", "link"),
+        ("link", "input.json"),
+    ] {
+        let path = dir.join(alias);
+        let before = std::fs::symlink_metadata(&path).unwrap();
+        for paired in [false, true] {
+            let mut cmd = Command::new(BIN);
+            cmd.current_dir(&dir)
+                .args(["convert", source, "--address-out", alias]);
+            if paired {
+                cmd.args(["--out", "profile"]);
+            }
+            let output = cmd.output().unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{source} -> {alias}, paired={paired}"
+            );
+            assert!(
+                stderr(&output).contains("--address-out"),
+                "{}",
+                stderr(&output)
+            );
+            assert!(output.stdout.is_empty());
+            assert!(std::fs::read(&input).unwrap() == original);
+            assert_eq!(
+                std::fs::symlink_metadata(&path).unwrap().ino(),
+                before.ino()
+            );
+            assert_eq!(std::fs::read_to_string(&out).unwrap(), "previous-profile");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_special_files_and_symlinks_for_both_outputs() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::UnixListener;
+
+    let dir = scratch("special");
+    let fifo = dir.join("fifo");
+    let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: name is a live NUL-terminated path in the test directory.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let socket = dir.join("socket");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let target = dir.join("target");
+    std::fs::write(&target, "keep-target").unwrap();
+    let link = dir.join("link");
+    symlink(&target, &link).unwrap();
+    let dangling = dir.join("dangling");
+    symlink("missing", &dangling).unwrap();
+    let other = dir.join("other");
+    std::fs::write(&other, "keep-other").unwrap();
+    let input = fixture("amnezia_awg_client.json");
+    for path in [&fifo, &socket, &link, &dangling] {
+        let before = std::fs::symlink_metadata(path).unwrap();
+        for (flag, second) in [("--out", "--address-out"), ("--address-out", "--out")] {
+            for paired in [false, true] {
+                let mut args = vec![input.to_str().unwrap(), flag, path.to_str().unwrap()];
+                if paired {
+                    args.extend([second, other.to_str().unwrap()]);
+                }
+                let output = run(&args, None);
+                assert_eq!(
+                    output.status.code(),
+                    Some(1),
+                    "{flag} {path:?}, paired={paired}"
+                );
+                assert!(output.stdout.is_empty());
+                let after = std::fs::symlink_metadata(path).unwrap();
+                assert_eq!(after.file_type(), before.file_type());
+                assert_eq!(after.ino(), before.ino());
+                assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep-target");
+                assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep-other");
+                assert!(!dir.join("missing").exists());
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn allows_in_place_profile_conversion_with_separate_address_output() {
+    let dir = scratch("in-place");
+    let input = dir.join("profile");
+    std::fs::copy(fixture("amnezia_awg_client.json"), &input).unwrap();
+    // Parent symlinks are traversed normally for both output paths.
+    let parent = dir.join("via-link");
+    symlink(".", &parent).unwrap();
+    let addr = parent.join("addr");
+    let profile = parent.join("profile");
+    let path = profile.to_str().unwrap();
+    let output = run(
+        &[path, "--out", path, "--address-out", addr.to_str().unwrap()],
+        None,
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        std::fs::read_to_string(&input).unwrap(),
+        expected_awg_client_uapi()
+    );
+    assert_eq!(std::fs::read_to_string(&addr).unwrap(), "10.8.1.2/32\n");
+    assert_eq!((mode(&input), mode(&addr)), (0o600, 0o600));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

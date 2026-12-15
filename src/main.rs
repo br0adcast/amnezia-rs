@@ -473,7 +473,9 @@ fn convert_usage(program: &OsStr) -> String {
          MTU, then a UAPI `set` body. INPUT - reads standard input. Without --out\n\
          the text goes to stdout; --address-out writes the tunnel addresses as one\n\
          line of CIDRs; --no-mtu leaves the MTU line out; --no-dns refuses\n\
-         endpoints that require DNS resolution. Files are written with mode 0600.",
+         endpoints that require DNS resolution. Files are written with mode 0600.\n\
+         Both outputs must be new or regular files. Symlinks at the final path\n\
+         component are rejected. Only --out may replace the input file.",
         program.to_string_lossy()
     )
 }
@@ -542,6 +544,21 @@ fn run_convert(cli: &ConvertCli) -> i32 {
             ));
         }
     }
+    if let Some(addr_out) = &cli.address_out {
+        if cli.input != Path::new("-") && same_destination(&cli.input, addr_out) {
+            return fail(format!(
+                "input ({}) and --address-out ({}) refer to the same file",
+                cli.input.display(),
+                addr_out.display()
+            ));
+        }
+    }
+    // Check both paths before staging either file or emitting the profile to stdout.
+    for path in cli.out.iter().chain(&cli.address_out) {
+        if let Err(message) = validate_output_path(path) {
+            return fail(message);
+        }
+    }
     let staged_out = match &cli.out {
         Some(path) => match stage_private(path, &conversion.config) {
             Ok(staged) => Some(staged),
@@ -597,7 +614,7 @@ fn run_convert(cli: &ConvertCli) -> i32 {
     EXIT_SETUP_SUCCESS
 }
 
-/// Returns whether two output paths resolve to the same file or directory entry
+/// Returns whether two paths resolve to the same file or directory entry
 /// (catching identical paths, relative aliases like `dir/./f`, symlinks, and
 /// hardlinks).
 fn same_destination(a: &Path, b: &Path) -> bool {
@@ -623,11 +640,7 @@ fn resolve_destination(path: &Path) -> Option<PathBuf> {
         return Some(canon);
     }
     let name = path.file_name()?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let canon_parent = std::fs::canonicalize(parent).ok()?;
+    let canon_parent = std::fs::canonicalize(output_parent(path)).ok()?;
     Some(canon_parent.join(name))
 }
 
@@ -715,11 +728,7 @@ where
     R: FnMut(&Path, &Path) -> io::Result<()>,
     U: FnMut(&Path) -> io::Result<()>,
 {
-    let first_parent = first
-        .dest_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    let first_parent = output_parent(&first.dest_path);
     let first_name = first.dest_path.file_name().ok_or_else(|| {
         format!(
             "failed to write {}: invalid destination path",
@@ -806,40 +815,36 @@ where
     }
 }
 
-/// Validates that `path` names a writable file destination (rejecting trailing
-/// slashes, `.`/`..`/root paths, and existing directories) before staging.
-fn validate_output_path(path: &Path) -> Result<(&Path, &std::ffi::OsStr), String> {
-    use std::path::Component;
-    let raw = path.as_os_str().as_encoded_bytes();
-    if raw.is_empty() || raw.ends_with(b"/") {
-        return Err(format!(
-            "failed to write {}: destination path must name a file, not a directory",
-            path.display()
-        ));
-    }
-    if !matches!(path.components().next_back(), Some(Component::Normal(_))) {
-        return Err(format!(
-            "failed to write {}: invalid destination path",
-            path.display()
-        ));
-    }
-    let file_name = path.file_name().ok_or_else(|| {
-        format!(
-            "failed to write {}: invalid destination path",
-            path.display()
-        )
-    })?;
-    if path.is_dir() || std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
-        return Err(format!(
-            "failed to write {}: Is a directory",
-            path.display()
-        ));
-    }
-    let parent = path
-        .parent()
+fn output_parent(path: &Path) -> &Path {
+    path.parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    Ok((parent, file_name))
+        .unwrap_or(Path::new("."))
+}
+
+/// Rename replaces the final directory entry itself. Reject symlinks there,
+/// including dangling ones, and all other non-regular files.
+fn validate_output_path(path: &Path) -> Result<(), String> {
+    let raw = path.as_os_str().as_bytes();
+    if path.file_name().is_none() || raw.ends_with(b"/") || raw.ends_with(b"/.") {
+        return Err(format!(
+            "failed to write {}: destination path must name a file",
+            path.display()
+        ));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => Err(format!(
+            "failed to write {}: destination must be a regular file",
+            path.display()
+        )),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            // ENOENT may also mean a missing parent directory.
+            std::fs::metadata(output_parent(path))
+                .map(|_| ())
+                .map_err(|err| format!("failed to write {}: {err}", path.display()))
+        }
+        Err(err) => Err(format!("failed to write {}: {err}", path.display())),
+    }
 }
 
 /// Stages `text` into a fresh `0600` sibling file without truncating an
@@ -848,7 +853,13 @@ fn stage_private(path: &Path, text: &str) -> Result<StagedPrivateFile, String> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-    let (parent, file_name) = validate_output_path(path)?;
+    let parent = output_parent(path);
+    let file_name = path.file_name().ok_or_else(|| {
+        format!(
+            "failed to write {}: invalid destination path",
+            path.display()
+        )
+    })?;
 
     for _ in 0..64 {
         let temp_path = next_sibling_path(parent, file_name, "tmp")?;

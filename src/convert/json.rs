@@ -110,10 +110,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_value(&mut self, depth: usize) -> Result<Json, JsonParseError> {
-        if depth > MAX_JSON_DEPTH {
-            return Err(self.error("maximum JSON nesting depth exceeded"));
-        }
+        // Count enclosing containers. A scalar at the limit is still valid.
         match self.peek() {
+            Some(b'{' | b'[') if depth >= MAX_JSON_DEPTH => {
+                Err(self.error("maximum JSON nesting depth exceeded"))
+            }
             Some(b'{') => self.parse_object(depth + 1),
             Some(b'[') => self.parse_array(depth + 1),
             Some(b'"') => Ok(Json::String(self.parse_string()?)),
