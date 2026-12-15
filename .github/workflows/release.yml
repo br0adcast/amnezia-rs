@@ -1,9 +1,7 @@
-# On tag vX.Y.Z (or prerelease vX.Y.Z-*): verify all gates, toolchain parity,
-# release flow, and CHANGELOG.md in a read-only build-and-validate job; stage
-# an idempotent attested draft GitHub Release; publish, inspect, and attest
-# versioned multi-arch images; finalize the draft GitHub Release; and promote
-# eligible floating :X.Y/:latest tags from verified immutable digests inside a
-# cross-ref serialized promotion job only after publish.
+# Release tags run every job in ci.yml at the tagged commit before the read-only
+# release build. Stage an attested draft only after both prerequisites succeed.
+# Publish and attest versioned images, finalize the draft, then promote eligible
+# floating tags from verified digests inside the serialized promotion job.
 name: release
 
 on:
@@ -18,69 +16,35 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   build-and-validate:
+    needs: ci
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        id: checkout
+
+      - name: Require every CI result for the tagged commit
+        env:
+          CI_RESULTS: ${{ needs.ci.outputs.results }}
+          RELEASE_COMMIT: ${{ steps.checkout.outputs.commit }}
+        run: python3 tools/release/check-release-flow.py --require-ci
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: "1.100.1"
           targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,armv7-unknown-linux-musleabihf
-          components: rustfmt,clippy
 
-      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
-        with:
-          tool: cargo-deny
-
-      # Full CI gate on the tagged commit before any build or publish step runs.
-      - name: Formatting
-        run: cargo fmt --all -- --check
-
-      - name: Unit, binary, CLI, and golden tests
-        run: cargo test --locked
-
-      - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-
-      - name: Dependency policy (cargo-deny and pure-Rust check)
+      - name: Validate release toolchain and publication logic
         run: |
-          cargo deny check
-          python3 tools/release/check-pure-rust.py --self-test
-          python3 tools/release/check-pure-rust.py
-
-      - name: Container entrypoint tests
-        env:
-          AWG_REQUIRE_NETNS: "1"
-          AWG_REQUIRE_NONROOT: "1"
-        run: |
-          for t in tests/container/*.sh; do
-            echo "==> $t"
-            out="$(sh "$t" 2>&1)" || { printf '%s\n' "$out"; exit 1; }
-            printf '%s\n' "$out"
-            case "$out" in
-              *skip:*) echo "ERROR: unexpected skip in $t" >&2; exit 1 ;;
-            esac
-          done
-
-      - name: Release archive, notices, and notes check tests
-        run: |
-          python3 tools/import-fixtures/gen.py --check
-          bash tools/release/test-check-archive.sh
-          python3 tools/release/notices.py --self-test
-          python3 tools/release/release-notes.py --self-test
-          python3 tools/release/check-toolchain.py --self-test
           python3 tools/release/check-toolchain.py
-          python3 tools/release/check-manifest.py --self-test
           python3 tools/release/select-floating-tags.py --self-test
           python3 tools/release/check-release-flow.py --self-test
-          python3 tools/release/check-release-flow.py
-
-      - name: Third-party notices are current
-        run: bash tools/release/notices.sh --check
 
       # Validate CHANGELOG.md and build release notes BEFORE building/pushing any images.
       - name: Generate and validate release notes
@@ -180,7 +144,7 @@ jobs:
           retention-days: 1
 
   stage-release:
-    needs: build-and-validate
+    needs: [ci, build-and-validate]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

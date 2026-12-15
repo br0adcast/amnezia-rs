@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Validates the 5-job staged draft-first release workflow (.github/workflows/release.yml).
+"""Validates the staged draft-first release workflow and its local CI prerequisite.
 
 Checks:
-  1. Required 5 jobs exist:
-     build-and-validate, stage-release, publish-versioned-images,
-     finalize-release, promote-floating-tags.
+  1. Every job in ci.yml must report success and the tagged checkout commit
+     before build-and-validate can prepare the bundle for stage-release.
   2. Exact DAG dependency edges (`needs`) and prerelease guard (`if:`) on
      `promote-floating-tags`.
   3. Floating-tag isolation: no job other than `promote-floating-tags`
@@ -25,6 +24,7 @@ Checks:
 Usage:
     python3 tools/release/check-release-flow.py
     python3 tools/release/check-release-flow.py --workflow PATH
+    python3 tools/release/check-release-flow.py --require-ci
     python3 tools/release/check-release-flow.py --self-test
 """
 from __future__ import annotations
@@ -42,6 +42,7 @@ import sys
 import tempfile
 
 EXPECTED_JOBS = (
+    "ci",
     "build-and-validate",
     "stage-release",
     "publish-versioned-images",
@@ -50,8 +51,9 @@ EXPECTED_JOBS = (
 )
 
 EXPECTED_NEEDS: dict[str, tuple[str, ...]] = {
-    "build-and-validate": (),
-    "stage-release": ("build-and-validate",),
+    "ci": (),
+    "build-and-validate": ("ci",),
+    "stage-release": ("ci", "build-and-validate"),
     "publish-versioned-images": ("build-and-validate", "stage-release"),
     "finalize-release": ("stage-release", "publish-versioned-images"),
     "promote-floating-tags": ("publish-versioned-images", "finalize-release"),
@@ -91,6 +93,7 @@ class JobSpec:
     name: str
     needs: list[str] = field(default_factory=list)
     if_expr: str | None = None
+    permissions: dict[str, str] | None = None
     concurrency: dict[str, str] = field(default_factory=dict)
     outputs: dict[str, str] = field(default_factory=dict)
     steps: list[StepSpec] = field(default_factory=list)
@@ -412,6 +415,12 @@ def parse_workflow_jobs(text: str) -> dict[str, JobSpec]:
                 spec.if_expr = _unquote(val)
                 spec.code_lines.append(clean)
                 i += 1
+            elif key == "permissions":
+                if val:
+                    spec.permissions = {"all": _unquote(val)}
+                    i += 1
+                else:
+                    spec.permissions, i = _parse_kv_mapping(body, i + 1, indent)
             elif key == "concurrency":
                 if val:
                     spec.concurrency = {"group": _unquote(val)}
@@ -530,10 +539,106 @@ def _check_promote_registry_step(
         )
 
 
-def check_workflow(text: str) -> dict[str, JobSpec]:
+def _workflow_fields(text: str, *path: str) -> dict[str, str]:
+    """Read direct keys under a block mapping such as on.workflow_call.outputs."""
+    lines = [_strip_yaml_comment(line) for line in text.splitlines()]
+    lines = [line for line in lines if line.strip()]
+    for key in path:
+        if f"{key}:" not in lines:
+            return {}
+        lines, _ = _parse_block_scalar(lines, lines.index(f"{key}:") + 1, 0)
+    return {
+        m.group(1): _unquote(m.group(2))
+        for line in lines
+        if (m := KEY_VALUE_RE.match(line))
+    }
+
+
+def _check_ci_gate(
+    text: str, ci_text: str, jobs: dict[str, JobSpec], errors: list[str]
+) -> None:
+    read_only = {"contents": "read"}
+    for name, workflow in (("ci", ci_text), ("release", text)):
+        if _workflow_fields(workflow, "permissions") != read_only:
+            errors.append(f"{name}.yml: default permissions must be contents: read")
+        group = _workflow_fields(workflow, "concurrency").get("group")
+        if group != name + "-${{ github.ref }}":
+            errors.append(f"{name}.yml: use a distinct per-ref concurrency group")
+
+    tags = _workflow_fields(text, "on", "push").get("tags")
+    ci_push = _workflow_fields(ci_text, "on", "push")
+    if (
+        tags != '["v*.*.*"]'
+        or ci_push != {"branches": '["**"]', "tags-ignore": tags}
+        or "pull_request" not in _workflow_fields(ci_text, "on")
+    ):
+        errors.append("ci.yml: run on PRs, all branches and all non-release tags")
+    output = _workflow_fields(ci_text, "on", "workflow_call", "outputs", "results")
+    if output.get("value") != "${{ toJSON(jobs) }}":
+        errors.append("ci.yml: workflow_call must return all job results and checkout commits")
+    if _workflow_fields(text, "jobs", "ci") != {"uses": "./.github/workflows/ci.yml"}:
+        errors.append("ci: call the local ci.yml at the same commit without extra secrets or inputs")
+
+    ci_jobs = parse_workflow_jobs(ci_text)
+    for name, job in ci_jobs.items():
+        if job.outputs != {"commit": "${{ steps.checkout.outputs.commit }}"}:
+            errors.append(f"ci.yml: {name} must export only the checkout commit")
+        if job.if_expr or any(step.if_expr for step in job.steps):
+            errors.append(f"ci.yml: {name} and all its steps must be unconditional")
+    required = list(ci_jobs.values())
+    if "build-and-validate" in jobs:
+        build = jobs["build-and-validate"]
+        required.append(build)
+        gate = build.steps[1] if len(build.steps) > 1 else None
+        if (
+            not gate
+            or gate.if_expr
+            or gate.env.get("CI_RESULTS") != "${{ needs.ci.outputs.results }}"
+            or gate.env.get("RELEASE_COMMIT") != "${{ steps.checkout.outputs.commit }}"
+            or gate.run_lines != ["python3 tools/release/check-release-flow.py --require-ci"]
+        ):
+            errors.append("build-and-validate: require CI results immediately after checkout")
+    for job in required:
+        if job.permissions is not None and job.permissions != read_only:
+            errors.append(f"{job.name}: only contents: read is required")
+        checkout = job.steps[0] if job.steps else None
+        if (
+            not checkout
+            or checkout.step_id != "checkout"
+            or not (checkout.uses or "").startswith("actions/checkout@")
+            or checkout.if_expr
+            or "ref" in checkout.with_args
+            or "repository" in checkout.with_args
+        ):
+            errors.append(f"{job.name}: must check out the triggering commit")
+        if any(line.startswith("continue-on-error:") for line in job.code_lines):
+            errors.append(f"{job.name}: must propagate failures")
+
+
+def check_ci_results(ci_text: str, raw: str, sha: str, release_commit: str) -> None:
+    """Require one success per actual CI job, all on the same release checkout."""
+    if not re.fullmatch(r"[a-f0-9]{40}", sha) or release_commit != sha:
+        raise ValueError("release checkout does not match the tagged commit")
+    if not raw:
+        raise ValueError("the CI workflow returned no results")
+    results = json.loads(raw)
+    required = parse_workflow_jobs(ci_text)
+    if not isinstance(results, dict) or set(results) != set(required):
+        raise ValueError("CI results must cover exactly the jobs defined in ci.yml")
+    for name in required:
+        job = results[name]
+        if not isinstance(job, dict) or job.get("result") != "success":
+            raise ValueError(f"CI job {name} did not report success")
+        outputs = job.get("outputs")
+        if not isinstance(outputs, dict) or outputs.get("commit") != sha:
+            raise ValueError(f"CI job {name} did not report the tagged commit")
+
+
+def check_workflow(text: str, ci_text: str) -> dict[str, JobSpec]:
     """Validate release workflow structure and invariants. Returns parsed jobs."""
     jobs = parse_workflow_jobs(text)
     errors: list[str] = []
+    _check_ci_gate(text, ci_text, jobs, errors)
 
     actual_names = set(jobs.keys())
     expected_names = set(EXPECTED_JOBS)
@@ -547,6 +652,8 @@ def check_workflow(text: str) -> dict[str, JobSpec]:
     for name, expected_deps in EXPECTED_NEEDS.items():
         if name not in jobs:
             continue
+        if name != "promote-floating-tags" and jobs[name].if_expr is not None:
+            errors.append(f"job `{name}` must require successful dependencies unconditionally")
         actual_deps = jobs[name].needs
         if len(actual_deps) != len(set(actual_deps)):
             errors.append(f"job `{name}` has duplicate entries in `needs`")
@@ -650,7 +757,7 @@ def check_workflow(text: str) -> dict[str, JobSpec]:
 
     if "promote-floating-tags" in jobs:
         promo = jobs["promote-floating-tags"]
-        if not promo.if_expr or PRERELEASE_GUARD not in promo.if_expr:
+        if promo.if_expr != PRERELEASE_GUARD:
             errors.append(
                 "promote-floating-tags: must guard against prereleases with "
                 f"`if: \"{PRERELEASE_GUARD}\"`"
@@ -837,11 +944,8 @@ def _simulate_dag(
                 state.job_status[name] = "skipped"
                 continue
 
-            if name == "build-and-validate":
-                if fail_at == "build-and-validate":
-                    state.job_status[name] = "failed"
-                else:
-                    state.job_status[name] = "success"
+            if name in ("ci", "build-and-validate"):
+                state.job_status[name] = "failed" if fail_at == name else "success"
 
             elif name == "stage-release":
                 stage_script = "\n".join(line for step in job.steps for line in step.run_lines)
@@ -1056,22 +1160,72 @@ def _run_promote_shell_case(
         return (calls, updated_ghcr, updated_dh)
 
 
-def _expect_reject(workflow_text: str, desc: str) -> None:
-    try:
-        check_workflow(workflow_text)
-    except ValueError:
-        return
-    raise AssertionError(f"expected check_workflow to reject: {desc}")
+def _test_ci_gate(
+    repo_root: pathlib.Path, jobs: dict[str, JobSpec], ci_jobs: dict[str, JobSpec]
+) -> None:
+    """Run the read-only verification step with synthetic workflow_call results."""
+    sha = "1" * 40
+    other_sha = "2" * 40
+    passed = {"result": "success", "outputs": {"commit": sha}}
+    complete = {name: passed for name in ci_jobs}
+    gate = jobs["build-and-validate"].steps[1]
+
+    def verify(raw: str, *, checkout: str = sha, allowed: bool = False) -> None:
+        check = subprocess.run(
+            ["bash", "-eu", "-c", "\n".join(gate.run_lines)],
+            cwd=repo_root,
+            env={**os.environ, "GITHUB_SHA": sha, "RELEASE_COMMIT": checkout, "CI_RESULTS": raw},
+            capture_output=True,
+            text=True,
+        )
+        assert check.returncode == (0 if allowed else 1), (check.stderr, raw)
+        state = _simulate_dag(
+            jobs, "v0.2.0", fail_at="build-and-validate" if check.returncode else None
+        )
+        assert state.job_status["stage-release"] == ("success" if allowed else "skipped")
+        assert state.release_exists == allowed
+
+    verify(json.dumps(complete), allowed=True)
+    with_metadata = {name: {**passed, "metadata": {}} for name in ci_jobs}
+    verify(json.dumps(with_metadata), allowed=True)
+    verify(json.dumps({**complete, "unexpected-job": passed}))
+    verify(json.dumps(complete), checkout=other_sha)
+    for raw in ("", "{}", "null", "malformed"):
+        verify(raw)
+    for name in ci_jobs:
+        missing = dict(complete)
+        del missing[name]
+        verify(json.dumps(missing))
+        for bad in (
+            None,
+            {**passed, "result": "failure"},
+            {**passed, "result": "skipped"},
+            {**passed, "result": "cancelled"},
+            {"outputs": {"commit": sha}},
+            {"result": "success", "outputs": None},
+            {"result": "success", "outputs": {}},
+            {"result": "success", "outputs": {"commit": other_sha}},
+        ):
+            verify(json.dumps({**complete, name: bad}))
 
 
 def run_self_test(repo_workflow_path: pathlib.Path) -> None:
     repo_root = repo_workflow_path.resolve().parents[2]
     real_text = repo_workflow_path.read_text(encoding="utf-8")
-    jobs = check_workflow(real_text)
+    ci_text = repo_workflow_path.with_name("ci.yml").read_text(encoding="utf-8")
+    jobs = check_workflow(real_text, ci_text)
+    _test_ci_gate(repo_root, jobs, parse_workflow_jobs(ci_text))
 
     prev_digest = "sha256:" + "a" * 64
     new_ghcr_digest = "sha256:" + "b" * 64
     new_dh_digest = "sha256:" + "c" * 64
+
+    # A failed prerequisite must leave both the release and registries untouched.
+    for prerequisite in ("ci", "build-and-validate"):
+        blocked = _simulate_dag(jobs, "v0.2.0", fail_at=prerequisite)
+        assert blocked.job_status["stage-release"] == "skipped", prerequisite
+        assert not blocked.release_exists
+        assert "0.2.0" not in blocked.ghcr_tags and "0.2.0" not in blocked.dockerhub_tags
 
     # 1. Failure in stage-release -> release not published; floating tags untouched.
     s1 = _simulate_dag(jobs, "v0.2.0", fail_at="stage-release")
@@ -1226,6 +1380,54 @@ def run_self_test(repo_workflow_path: pathlib.Path) -> None:
     assert calls_draft == []
 
     # Negative parser tests on mutations of the real workflow.
+    def _expect_reject(workflow_text: str, desc: str, ci: str = ci_text) -> None:
+        try:
+            check_workflow(workflow_text, ci)
+        except ValueError:
+            return
+        raise AssertionError(f"expected check_workflow to reject: {desc}")
+
+    for old, new in (
+        ("uses: ./.github/workflows/ci.yml", "uses: example/other/.github/workflows/ci.yml@main"),
+        ("release-${{ github.ref }}", "ci-${{ github.ref }}"),
+        ("      contents: read", "      contents: write"),
+        ("needs: [ci, build-and-validate]", "needs: build-and-validate"),
+        ("needs: [ci, build-and-validate]", "needs: ci"),
+        ("needs: ci", "needs: []"),
+        ("  stage-release:\n", "  stage-release:\n    if: always()\n"),
+        ("  ci:\n", "  ci:\n    secrets: inherit\n"),
+        ("needs.ci.outputs.results", "github.sha"),
+        ("steps.checkout.outputs.commit", "github.sha"),
+        ("check-release-flow.py --require-ci", "check-release-flow.py"),
+        (
+            "        env:\n          CI_RESULTS:",
+            "        continue-on-error: true\n        env:\n          CI_RESULTS:",
+        ),
+    ):
+        changed = real_text.replace(old, new, 1)
+        assert changed != real_text, old
+        _expect_reject(changed, f"release mutation: {old} -> {new}")
+
+    for old, new in (
+        ("  workflow_call:", "  workflow_dispatch:"),
+        ("toJSON(jobs)", "toJSON(github)"),
+        ("      contents: read", "      contents: write"),
+        ('tags-ignore: ["v*.*.*"]', 'tags-ignore: ["*"]'),
+        ('    branches: ["**"]', '    branches: ["main"]'),
+        ("  pull_request:\n", ""),
+        ("ci-${{ github.ref }}", "${{ github.workflow }}-${{ github.ref }}"),
+        ("steps.checkout.outputs.commit", "github.sha"),
+        ("          fetch-depth: 0", "          ref: main"),
+        ("  secret-scan:\n", "  secret-scan:\n    if: false\n"),
+        ("  docker-source-build:\n", "  docker-source-build:\n    continue-on-error: true\n"),
+        ("- name: Privileged network namespace tests", "- if: false"),
+        ("- name: Unprivileged subprocess tests", "- if: false"),
+        ("- name: Execute aarch64 and armv7 unit and golden tests (QEMU)", "- if: false"),
+    ):
+        changed = ci_text.replace(old, new, 1)
+        assert changed != ci_text, old
+        _expect_reject(real_text, f"CI mutation: {old} -> {new}", changed)
+
     bad_floating_in_publish = real_text.replace(
         '          echo "digest=$digest" >> "$GITHUB_OUTPUT"\n',
         '          echo "digest=$digest" >> "$GITHUB_OUTPUT"\n'
@@ -1347,9 +1549,14 @@ def main() -> None:
         "--workflow",
         type=pathlib.Path,
         default=default_workflow,
-        help="Path to release workflow YAML (default: .github/workflows/release.yml)",
+        help="Path to release workflow YAML beside ci.yml (default: .github/workflows/release.yml)",
     )
-    parser.add_argument("--self-test", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--self-test", action="store_true")
+    mode.add_argument(
+        "--require-ci", action="store_true",
+        help="Verify CI_RESULTS and RELEASE_COMMIT against GITHUB_SHA before building",
+    )
     args = parser.parse_args()
 
     if args.self_test:
@@ -1358,13 +1565,19 @@ def main() -> None:
 
     try:
         text = args.workflow.read_text(encoding="utf-8")
-        check_workflow(text)
+        ci_text = args.workflow.with_name("ci.yml").read_text(encoding="utf-8")
+        check_workflow(text, ci_text)
+        if args.require_ci:
+            check_ci_results(
+                ci_text, os.environ.get("CI_RESULTS", ""),
+                os.environ.get("GITHUB_SHA", ""), os.environ.get("RELEASE_COMMIT", ""),
+            )
     except (OSError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(1)
 
     print(
-        f"ok: {args.workflow} enforces 5-job staged draft-first flow and serialized, "
+        f"ok: {args.workflow} requires tagged CI before staged draft-first release and serialized, "
         "eligibility-gated floating-tag promotion"
     )
 
