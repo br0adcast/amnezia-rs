@@ -408,9 +408,13 @@ impl Device {
         let mut device_config = true;
         let mut current: Option<StagedPeer> = None;
 
-        for (line_idx, raw_line) in text.split('\n').enumerate() {
-            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        // lines() strips CR only when paired with LF. Reject any remaining
+        // CR before a field parser can accept it as part of a text value.
+        for (line_idx, line) in text.lines().enumerate() {
             let line_no = line_idx + 1;
+            if line.contains('\r') {
+                return Err(IpcError::invalid(format!("bare CR at line {line_no}")));
+            }
             if line.is_empty() {
                 // Blank line terminates the operation (`uapi.go:252-260`).
                 if let Some(peer) = current.take() {
@@ -5936,14 +5940,31 @@ mod tests {
                 .public_key()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
 
-        // 3. Bare mid-line `\r` inside a `set=1` body is rejected cleanly.
-        let mut dev_bad = device();
-        let err = dev_bad
-            .ipc_set(&format!("private_key={PRIVATE_HEX}\ns1=1\r2\n\n"))
-            .unwrap_err();
-        assert_eq!(err.code(), IpcError::INVALID);
-        assert_eq!(dev_bad.params().s1, 0);
+    #[test]
+    fn ipc_set_rejects_bare_cr_atomically() {
+        for eol in ["\n", "\r\n"] {
+            let mut dev = device();
+            dev.ipc_set(&format!("s1=16{eol}i1=<r 4>{eol}{eol}"))
+                .unwrap();
+            let before = dev.ipc_get().unwrap();
+            assert!(before.contains("s1=16\n"));
+            assert!(before.contains("i1=<r 4>\n"));
+
+            for bad_line in [
+                "i1=<r 8>\rtext\n\n",
+                "s2=1\r2\n\n",
+                "i1=<r 8>\r\r\n\r\n",
+                "i1=<r 8>\r",
+                "s2=12\r",
+            ] {
+                let err = dev.ipc_set(&format!("s1=24{eol}{bad_line}")).unwrap_err();
+                assert_eq!(err.code(), IpcError::INVALID);
+                assert!(err.message().contains("bare CR at line 2"));
+                assert_eq!(dev.ipc_get().unwrap(), before);
+            }
+        }
     }
 
     #[test]

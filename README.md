@@ -183,7 +183,8 @@ The following AWG parameter constraints are enforced on UAPI `set`, `--config`, 
 
 **Runtime & parser limits:**
 - `convert` input, JSON exports, and unpacked `vpn://` payloads are capped at `1 MiB` (`1,048,576` bytes), with JSON nesting depth capped at `64`.
-- UAPI listener (`/var/run/amneziawg/<iface>.sock`): `4,096` max concurrent clients, `64 MiB` max request size, `128 MiB` total queued bytes across clients, `30s` idle timeout; CRLF line endings are accepted while bare mid-line CR is rejected.
+- UAPI listener (`/var/run/amneziawg/<iface>.sock`): `4,096` max concurrent clients, `64 MiB` max request size, `128 MiB` total queued bytes across clients, `30s` idle timeout.
+- UAPI operation headers require LF (`set=1\n` or `get=1\n`). A `get` request ends with one more LF. UAPI `set` bodies, `--config` files and raw container profiles accept LF or CRLF. A bare CR anywhere in a field or at EOF rejects the whole update *(stricter than `amneziawg-go`, which can retain bare CR in text fields)*.
 - Device caps: `65,536` max peers, `8,192` rate-limiter buckets, `1..=64` crypto workers, `68..=65535` TUN MTU, and bounded dataplane buffer pools.
 
 ## Documentation

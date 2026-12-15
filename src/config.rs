@@ -182,24 +182,22 @@ impl ConfigFile {
     pub fn parse(text: &str) -> Result<ConfigFile, ConfigError> {
         let (mtu, body) = match text.strip_prefix(MTU_PREFIX) {
             Some(rest) => {
-                let (raw_value, body) = rest.split_once('\n').unwrap_or((rest, ""));
-                let value = raw_value.strip_suffix('\r').unwrap_or(raw_value);
+                let (value, body) = match rest.split_once('\n') {
+                    Some((raw, body)) => (raw.strip_suffix('\r').unwrap_or(raw), body),
+                    None => (rest, ""),
+                };
                 (Some(parse_mtu(value).map_err(ConfigError::Mtu)?), body)
             }
             None => (None, text),
         };
-        if body.split('\n').any(|raw_line| {
-            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-            line.starts_with(MTU_PREFIX)
-        }) {
+        if body.lines().any(|line| line.starts_with(MTU_PREFIX)) {
             return Err(ConfigError::Mtu(
                 "it must be the first line of the file".to_string(),
             ));
         }
         let body_line_offset = usize::from(mtu.is_some());
         let mut seen_blank = false;
-        for (idx, raw_line) in body.split('\n').enumerate() {
-            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        for (idx, line) in body.lines().enumerate() {
             if line.is_empty() {
                 seen_blank = true;
             } else if seen_blank {
@@ -588,7 +586,7 @@ mod tests {
         );
         assert_eq!(device.params().s1, 16);
 
-        // Bare mid-line `\r` in mtu= or body continues to fail.
+        // A bare CR is invalid even at EOF.
         assert!(matches!(
             ConfigFile::parse(&format!("mtu=14\r00\nprivate_key={PRIVATE_HEX}\n")),
             Err(ConfigError::Mtu(_))
@@ -597,8 +595,19 @@ mod tests {
             ConfigFile::parse(&format!("mtu=1400\r\r\nprivate_key={PRIVATE_HEX}\n")),
             Err(ConfigError::Mtu(_))
         ));
-        let bad_body = ConfigFile::parse(&format!("private_key={PRIVATE_HEX}\ns1=1\r2\n")).unwrap();
-        assert!(matches!(bad_body.validate(), Err(ConfigError::Ipc(_))));
+        assert!(matches!(
+            ConfigFile::parse("mtu=1400\r"),
+            Err(ConfigError::Mtu(_))
+        ));
+        for bad_line in ["s2=1\r2\n", "i1=<r 4>\rtext\n", "i1=<r 4>\r", "s2=12\r"] {
+            let bad_body = ConfigFile::parse(&format!("s1=24\n{bad_line}")).unwrap();
+            assert!(matches!(bad_body.validate(), Err(ConfigError::Ipc(_))));
+            assert!(matches!(
+                bad_body.apply(&mut device),
+                Err(ConfigError::Ipc(_))
+            ));
+            assert_eq!(device.params().s1, 16);
+        }
 
         // Non-empty line after a CRLF blank line (`\r\n\r\nfoo=bar\r\n`) is rejected.
         let trailing = format!("mtu=1400\r\nprivate_key={PRIVATE_HEX}\r\n\r\nfoo=bar\r\n");
