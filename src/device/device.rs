@@ -1563,6 +1563,7 @@ impl Device {
                         .verbosef(format_args!("{} - Stopping", PeerName(public_key)));
                 }
                 let removed = peer.stop();
+                self.data.cancel_action(public_key);
                 for index in removed {
                     self.index_table.delete(index);
                 }
@@ -1812,6 +1813,7 @@ impl Device {
         self.rx_retry.clear_all();
         self.route_sweep_pending.clear();
         self.data.clear_staged_drains();
+        self.data.clear_actions();
         let mut result = Ok(());
         if self.has_bind {
             if let Some(bind) = self.bind.take() {

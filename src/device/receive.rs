@@ -992,9 +992,9 @@ fn finish_transport_validated<S: Sink>(
     // rotation happens on the peer itself; the index-table cleanup and the
     // handshake-complete timers belong to the control plane.
     let mut confirmed = false;
-    if let Some(removed) = peer.received_with_keypair(*receiver) {
+    if peer.confirm_incoming(*receiver) {
         peer.set_endpoint_ref(endpoint);
-        sink.keypair_confirmed(peer_key, removed, unix_now_nanos());
+        sink.keypair_confirmed(peer, unix_now_nanos());
         confirmed = true;
     }
 
@@ -1443,10 +1443,10 @@ fn finish_opened<S: Sink>(
             let mut confirmed = false;
             if !checked_incoming {
                 checked_incoming = true;
-                if let Some(removed) = peer.received_with_keypair(session.receiver) {
+                if peer.confirm_incoming(session.receiver) {
                     peer.set_endpoint_ref(&endpoints[item.endpoint as usize]);
                     last_ep_idx = Some(item.endpoint);
-                    sink.keypair_confirmed(peer_key, removed, unix_now_nanos());
+                    sink.keypair_confirmed(peer, unix_now_nanos());
                     confirmed = true;
                 }
             }

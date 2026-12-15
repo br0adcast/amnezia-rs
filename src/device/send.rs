@@ -535,7 +535,9 @@ pub(super) fn send_staged<S: Sink, T: Transmit>(
         let Some(peer) = snapshot.peer(peer_key) else {
             return;
         };
-        if !peer.is_running() {
+        // An update can request a drain even when nothing is staged. Only
+        // actual packets (including an explicitly staged keepalive) need a key.
+        if !peer.is_running() || peer.staged_is_empty_fast() {
             return;
         }
         let expire = snapshot.params().keychain_expire_time();
@@ -545,7 +547,7 @@ pub(super) fn send_staged<S: Sink, T: Transmit>(
             .current()
             .is_some_and(|kp| !kp.is_expired_for_sending(expire, now));
         if !current_ok {
-            sink.handshake_needed(peer_key);
+            sink.handshake_needed(peer);
             return;
         }
         let Some(container) = peer.pop_staged() else {
@@ -590,7 +592,7 @@ fn encrypt_and_send_with_headroom<S: Sink>(
         let mut ungranted = container.split_off(plan.granted);
         strip_headroom(&mut ungranted, headroom);
         peer.restage_front(ungranted);
-        sink.handshake_needed(peer_key);
+        sink.handshake_needed(peer);
     }
     if container.is_empty() {
         return false;
@@ -1679,7 +1681,7 @@ impl Transmit for Pipeline {
             let mut ungranted = container.split_off(plan.granted);
             strip_headroom(&mut ungranted, headroom);
             peer.restage_front(ungranted);
-            sink.handshake_needed(peer_key);
+            sink.handshake_needed(peer);
         }
         if container.is_empty() {
             return false;
