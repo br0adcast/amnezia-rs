@@ -6,12 +6,11 @@ use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::ConfigFile;
 use crate::container::analyze::{analyze_profile, AnalyzedProfile, EffectiveConfig};
@@ -36,7 +35,8 @@ pub const DEFAULT_UAPI_DIR: &str = "/var/run/amneziawg";
 pub const RUNTIME_DIR_DEFAULT: &str = "/dev/shm/amnezia-rs";
 
 const UAPI_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
-const UAPI_PROBE_MAX_BYTES: usize = 1024 * 1024;
+// The longest setting emitted by ipc_get is an I1–I5 spec plus its framing.
+const UAPI_PROBE_LINE_BYTES: usize = crate::awg::obfchain::MAX_SPEC_LEN + b"i1=\n".len();
 const READINESS_TICK_SLEEP: Duration = Duration::from_millis(100);
 
 static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
@@ -132,7 +132,7 @@ impl Default for RuntimeOptions {
 }
 
 /// Probes `socket_path` with a UAPI `get=1\n\n` request and returns `true` iff
-/// the daemon replies with a complete UAPI response containing `errno=0`.
+/// the daemon replies with a complete UAPI response ending in `errno=0`.
 ///
 /// In `amnezia-rs`, `open_tun` -> `open_uapi` -> `device.up()` -> `config.apply()`
 /// (binding `listen_port`) all run before `device.run()` begins accepting UAPI
@@ -140,53 +140,71 @@ impl Default for RuntimeOptions {
 /// TUN device, UAPI socket, startup config, `listen_port` bind, and live event
 /// loop are all active.
 pub fn probe_uapi_ready(socket_path: &Path) -> bool {
-    let Ok(mut stream) = UnixStream::connect(socket_path) else {
+    let deadline = Instant::now() + UAPI_PROBE_TIMEOUT;
+    let Ok(mut stream) = crate::ipc::connect_unix_nonblocking(socket_path) else {
         return false;
     };
-    if stream
-        .set_read_timeout(Some(UAPI_PROBE_TIMEOUT))
-        .and_then(|()| stream.set_write_timeout(Some(UAPI_PROBE_TIMEOUT)))
-        .is_err()
-    {
-        return false;
-    }
-    if stream.write_all(b"get=1\n\n").is_err() {
+    // A fresh socket has space for this small request. Retry the probe on
+    // the next supervised tick if the connection or write cannot progress.
+    if stream.write_all(b"get=1\n\n").is_err() || stream.set_nonblocking(false).is_err() {
         return false;
     }
 
-    let mut buf = Vec::with_capacity(512);
-    let mut chunk = [0u8; 1024];
-    let mut eof = false;
+    read_ready_reply(|buf| {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        stream.read(buf)
+    }) && Instant::now() <= deadline
+}
+
+/// Retain at most one incomplete field. Scan only newly read bytes for LF,
+/// including when a long field is split across many short reads.
+fn read_ready_reply(mut read: impl FnMut(&mut [u8]) -> io::Result<usize>) -> bool {
+    let mut storage = crate::util::ZeroizeGuard::new(vec![0u8; UAPI_PROBE_LINE_BYTES]);
+    let buf = storage.as_mut_slice();
+    let mut pending = 0;
+    let mut success = false;
     loop {
-        match stream.read(&mut chunk) {
-            Ok(0) => {
-                eof = true;
-                break;
-            }
-            Ok(n) => {
-                if buf.len().saturating_add(n) > UAPI_PROBE_MAX_BYTES {
-                    return false;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-                if buf.windows(2).any(|w| w == b"\n\n") {
-                    break;
-                }
-            }
+        let n = match read(&mut buf[pending..]) {
+            // Preserve the EOF form only after a complete status line.
+            Ok(0) => return success && pending == 0,
+            Ok(n) => n,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return false,
+        };
+        let end = pending + n;
+        let mut start = 0;
+        for (offset, &byte) in buf[pending..end].iter().enumerate() {
+            if byte != b'\n' {
+                continue;
+            }
+            let i = pending + offset;
+            let line = &buf[start..i];
+            if line.is_empty() {
+                return success;
+            }
+            if success || std::str::from_utf8(line).is_err() {
+                return false;
+            }
+            if line.starts_with(b"errno=") {
+                if line != b"errno=0" {
+                    return false;
+                }
+                success = true;
+            }
+            start = i + 1;
+        }
+        pending = end - start;
+        if pending == buf.len() {
+            return false;
+        }
+        if start != 0 && pending != 0 {
+            buf.copy_within(start..end, 0);
         }
     }
-
-    let Ok(text) = std::str::from_utf8(&buf) else {
-        return false;
-    };
-    let terminated_blank = buf.windows(2).any(|w| w == b"\n\n");
-    let eof_after_errno0 = eof && text.ends_with("errno=0\n");
-    if !(terminated_blank || eof_after_errno0) {
-        return false;
-    }
-    let body = text.split_once("\n\n").map_or(text, |(before, _)| before);
-    body.lines().any(|line| line == "errno=0")
 }
 
 /// Writes an already-validated [`ConfigFile`] into an anonymous in-memory file
@@ -611,6 +629,30 @@ impl<'a> SetupCtx<'a> {
         self.applied
             .teardown(self.runner, self.sysfs, preserve, self.log);
         Some(128 + sig)
+    }
+
+    /// Reaping a child also disarms signal forwarding and removes its handle.
+    fn poll_daemon(
+        &mut self,
+        daemon: &mut Option<Box<dyn DaemonHandle>>,
+    ) -> Result<Option<DaemonExit>, i32> {
+        let Some(handle) = daemon.as_mut() else {
+            // A successful external launcher may already have exited.
+            return Ok(None);
+        };
+        match handle.try_wait() {
+            Ok(Some(exit)) => {
+                self.stop.clear_daemon_pid();
+                *daemon = None;
+                Ok(Some(exit))
+            }
+            Ok(None) => Ok(None),
+            Err(err) => Err(self.fail_setup(
+                &format!("failed to poll daemon status: {err}"),
+                1,
+                daemon.take(),
+            )),
+        }
     }
 
     fn abort_with_daemon(&mut self, sig: i32, daemon: Option<Box<dyn DaemonHandle>>) -> i32 {
@@ -1048,21 +1090,14 @@ pub fn run_container_with(
             return ctx.abort_with_daemon(sig, live_daemon.take());
         }
 
-        match live_daemon
-            .as_mut()
-            .expect("daemon alive in poll loop")
-            .try_wait()
-        {
+        match ctx.poll_daemon(&mut live_daemon) {
             Ok(Some(exit)) => {
-                live_daemon = None;
-                ctx.stop.clear_daemon_pid();
                 let raw_rc = exit.exit_code();
                 let link_present = matches!(
                     ctx.runner.run("ip", &["link", "show", &ctx.env.iface]),
                     Ok(o) if o.success()
                 );
-                let uapi_ok = !supervising_self || probe.uapi_ready(&socket_path);
-                if raw_rc != 0 || !link_present || !uapi_ok {
+                if supervising_self || raw_rc != 0 || !link_present {
                     let early_rc = if raw_rc != 0 { raw_rc } else { 1 };
                     let reason = if !link_present {
                         format!(
@@ -1077,17 +1112,12 @@ pub fn run_container_with(
                     };
                     return ctx.fail_setup(&reason, early_rc, None);
                 }
+                // An external launcher may exit successfully after creating the link.
                 early_exit = Some(exit);
                 break;
             }
             Ok(None) => {}
-            Err(err) => {
-                return ctx.fail_setup(
-                    &format!("failed to poll daemon status: {err}"),
-                    1,
-                    live_daemon.take(),
-                );
-            }
+            Err(rc) => return rc,
         }
 
         let link_present = matches!(
@@ -1328,6 +1358,27 @@ pub fn run_container_with(
         log_cmd_stdout(ctx.runner, &["-6", "route", "show"], ctx.log);
     }
 
+    // Forwarding and diagnostics can outlive the daemon. Check for a stop
+    // after polling as well, since the signal can arrive during try_wait.
+    match ctx.poll_daemon(&mut live_daemon) {
+        Ok(Some(exit)) => early_exit = Some(exit),
+        Ok(None) => {}
+        Err(rc) => return rc,
+    }
+    if let Some(sig) = ctx.stop.received() {
+        return ctx.abort_with_daemon(sig, live_daemon.take());
+    }
+    if let Some(exit) = early_exit {
+        let rc = exit.exit_code();
+        if supervising_self || rc != 0 {
+            return ctx.fail_setup(
+                &format!("daemon exited with status {rc} before setup completed"),
+                rc.max(1),
+                None,
+            );
+        }
+    }
+
     ctx.log.log(&format!(
         "ready: {} up and policy installed (pid={daemon_pid})",
         ctx.env.iface
@@ -1444,6 +1495,7 @@ mod tests {
         signals_sent: Vec<i32>,
         try_waits: VecDeque<io::Result<Option<DaemonExit>>>,
         wait_result: Option<io::Result<DaemonExit>>,
+        on_try_wait: Option<Box<dyn FnOnce()>>,
         on_wait: Option<Box<dyn FnMut()>>,
         waited: bool,
     }
@@ -1460,6 +1512,9 @@ mod tests {
 
         fn try_wait(&mut self) -> io::Result<Option<DaemonExit>> {
             let mut st = self.state.borrow_mut();
+            if let Some(cb) = st.on_try_wait.take() {
+                cb();
+            }
             st.try_waits.pop_front().unwrap_or(Ok(None))
         }
 
@@ -1715,46 +1770,95 @@ mod tests {
         runner
     }
 
+    fn probe_reply(reply: &[u8]) -> bool {
+        let dir = tempdir("uapi-response");
+        let sock = dir.join("test.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let ready = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut request = [0; 7];
+                conn.read_exact(&mut request).unwrap();
+                assert_eq!(&request, b"get=1\n\n");
+                // The probe can close as soon as it sees an invalid response.
+                let _ = conn.write_all(reply);
+            });
+            probe_uapi_ready(&sock)
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+        ready
+    }
+
     #[test]
     fn probe_uapi_ready_accepts_valid_and_rejects_errors() {
+        assert!(probe_reply(b"private_key=00\nerrno=0\n\n"));
+        assert!(!probe_reply(b"errno=-22\n\n"));
+        assert!(!probe_reply(b"private_key=00\n"));
         let dir = tempdir("uapi-probe");
-
-        let ok_sock = dir.join("ok.sock");
-        let listener = UnixListener::bind(&ok_sock).unwrap();
-        let t = std::thread::spawn(move || {
-            let (mut conn, _) = listener.accept().unwrap();
-            let mut req = [0u8; 64];
-            let n = conn.read(&mut req).unwrap();
-            assert_eq!(&req[..n], b"get=1\n\n");
-            conn.write_all(b"private_key=00\nerrno=0\n\n").unwrap();
-        });
-        assert!(probe_uapi_ready(&ok_sock));
-        t.join().unwrap();
-
-        let err_sock = dir.join("err.sock");
-        let listener = UnixListener::bind(&err_sock).unwrap();
-        let t = std::thread::spawn(move || {
-            let (mut conn, _) = listener.accept().unwrap();
-            let mut req = [0u8; 64];
-            let _ = conn.read(&mut req).unwrap();
-            conn.write_all(b"errno=-22\n\n").unwrap();
-        });
-        assert!(!probe_uapi_ready(&err_sock));
-        t.join().unwrap();
-
-        let eof_sock = dir.join("eof.sock");
-        let listener = UnixListener::bind(&eof_sock).unwrap();
-        let t = std::thread::spawn(move || {
-            let (mut conn, _) = listener.accept().unwrap();
-            let mut req = [0u8; 64];
-            let _ = conn.read(&mut req).unwrap();
-            conn.write_all(b"private_key=00\n").unwrap();
-        });
-        assert!(!probe_uapi_ready(&eof_sock));
-        t.join().unwrap();
-
         assert!(!probe_uapi_ready(&dir.join("missing.sock")));
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn readiness_accepts_large_peer_dumps() {
+        let mut reply = b"protocol_version=1\nrx_bytes=0\ntx_bytes=0\n".repeat(30_000);
+        reply.extend_from_slice(b"errno=0\n\n");
+        // Exercise the parser without imposing a wall-clock limit under emulation.
+        let mut input = reply.as_slice();
+        assert!(read_ready_reply(|buf| input.read(buf)));
+    }
+
+    #[test]
+    fn readiness_checks_maximum_field_length() {
+        let max = crate::awg::obfchain::MAX_SPEC_LEN;
+        for len in [max, max + 1] {
+            // The first field puts the large one across a buffer boundary.
+            let reply = format!("jc=1\ni1={}\nerrno=0\n\n", "x".repeat(len));
+            let mut input = reply.as_bytes();
+            assert_eq!(read_ready_reply(|buf| input.read(buf)), len == max);
+        }
+    }
+
+    #[test]
+    fn readiness_handles_split_status_and_multibyte_values() {
+        let reply = b"i1=\xc3\xa9\nerrno=0\n\n";
+        for split in 1..reply.len() {
+            let mut chunks = [&reply[..split], &reply[split..]].into_iter();
+            assert!(read_ready_reply(|buf| {
+                let chunk = chunks.next().unwrap_or_default();
+                buf[..chunk.len()].copy_from_slice(chunk);
+                Ok(chunk.len())
+            }));
+        }
+    }
+
+    #[test]
+    fn readiness_rejects_stalled_replies() {
+        let dir = tempdir("uapi-stall");
+        let sock = dir.join("test.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut request = [0; 7];
+            conn.read_exact(&mut request).unwrap();
+            conn.write_all(b"errno=0\n").unwrap();
+            // Keep the response open. A stalled probe must close its side first.
+            conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            assert_eq!(conn.read(&mut [0]).unwrap(), 0);
+        });
+        assert!(!probe_uapi_ready(&sock));
+        server.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn readiness_requires_a_terminal_success_line() {
+        assert!(probe_reply(b"errno=0\n"));
+        assert!(!probe_reply(b"errno=0"));
+        assert!(!probe_reply(b"errno=0\nerrno=-22\n\n"));
+        assert!(!probe_reply(b"errno=-22\nerrno=0\n\n"));
+        assert!(!probe_reply(b"errno=0\nrx_bytes=0\n\n"));
+        assert!(!probe_reply(b"i1=\xff\nerrno=0\n\n"));
     }
 
     #[test]
@@ -2223,6 +2327,99 @@ mod tests {
         }));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn readiness_is_not_announced_after_final_setup_is_cancelled_or_child_exits() {
+        enum Interrupt {
+            Stop,
+            StopDuringPoll,
+            Exit(i32),
+        }
+        struct SetupLog {
+            log: VecLog,
+            stop: Rc<MockStopSignal>,
+            child: Rc<RefCell<MockDaemonState>>,
+            interrupt: Interrupt,
+        }
+        impl LogSink for SetupLog {
+            fn log(&mut self, msg: &str) {
+                if msg == "state after setup:" {
+                    match self.interrupt {
+                        Interrupt::Stop => *self.stop.sig.borrow_mut() = Some(libc::SIGTERM),
+                        Interrupt::StopDuringPoll => {
+                            let stop = Rc::clone(&self.stop);
+                            self.child.borrow_mut().on_try_wait = Some(Box::new(move || {
+                                *stop.sig.borrow_mut() = Some(libc::SIGTERM);
+                            }));
+                        }
+                        Interrupt::Exit(code) => self
+                            .child
+                            .borrow_mut()
+                            .try_waits
+                            .push_back(Ok(Some(DaemonExit::Code(code)))),
+                    }
+                }
+                self.log.log(msg);
+            }
+        }
+
+        let root = tempdir("late-stop");
+        let cfg_dir = root.join("config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(cfg_dir.join("client.conf"), client_split_conf()).unwrap();
+        let lookup = env_map(vec![("AWG_CONFIG_DIR", cfg_dir.display().to_string())]);
+
+        for interrupt in [
+            Interrupt::Stop,
+            Interrupt::StopDuringPoll,
+            Interrupt::Exit(0),
+            Interrupt::Exit(42),
+        ] {
+            let stop = Rc::new(MockStopSignal::none());
+            let mut spawner = MockDaemonSpawner::new();
+            let link = Rc::new(RefCell::new(false));
+            let mut runner = standard_runner("awg0", Rc::clone(&link), false);
+            spawner.on_spawn = Some(Box::new(move || *link.borrow_mut() = true));
+            let mut log = SetupLog {
+                log: VecLog::new(),
+                stop: Rc::clone(&stop),
+                child: Rc::clone(&spawner.handle_state),
+                interrupt,
+            };
+            let rc = run_container_with(
+                None,
+                &lookup,
+                &mut runner,
+                &mut base_sysfs("awg0"),
+                &mut spawner,
+                stop.as_ref(),
+                &mut MockReadinessProbe::always(true),
+                &RuntimeOptions::default(),
+                &mut log,
+            );
+            assert!(log.log.contains("state after setup:"));
+            assert!(!log.log.contains("ready: awg0"));
+            assert!(!log
+                .log
+                .lines
+                .iter()
+                .any(|line| line.starts_with("setup complete;")));
+            assert_eq!(*stop.pid_history.borrow(), [Some(4242), None]);
+            if let Interrupt::Exit(code) = log.interrupt {
+                assert_eq!(rc, code.max(1));
+                assert!(!spawner.handle_state.borrow().waited);
+                assert!(spawner.handle_state.borrow().signals_sent.is_empty());
+            } else {
+                assert!(log.log.contains("aborting setup"));
+                assert!(spawner.handle_state.borrow().waited);
+                assert_eq!(spawner.handle_state.borrow().signals_sent, [libc::SIGTERM]);
+            }
+            assert!(runner.calls.iter().any(|(p, args)| {
+                p == "ip" && args == &["route", "del", "10.20.0.0/16", "dev", "awg0"]
+            }));
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

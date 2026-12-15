@@ -2493,6 +2493,18 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
 
 /// Whether an existing socket at `path` accepts connections (i.e. is live).
 fn probe_unix(path: &Path) -> io::Result<()> {
+    match connect_unix_nonblocking(path) {
+        Ok(_) => Ok(()),
+        // A full backlog still means the listener is live.
+        Err(err) if matches!(err.raw_os_error(), Some(libc::EINPROGRESS | libc::EAGAIN)) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Connect without waiting for space in a full UAPI listen queue.
+pub(crate) fn connect_unix_nonblocking(path: &Path) -> io::Result<std::os::unix::net::UnixStream> {
+    use std::os::fd::FromRawFd;
+
     let path_bytes = path.as_os_str().as_bytes();
     if path_bytes.contains(&0) {
         return Err(io::Error::new(
@@ -2514,8 +2526,10 @@ fn probe_unix(path: &Path) -> io::Result<()> {
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: socket returned a new descriptor and ownership passes to the stream.
+    let stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
     let addr = sockaddr_un(path);
-    let result = loop {
+    loop {
         // SAFETY: `fd` is an open Unix socket; `addr` is a valid `sockaddr_un`.
         let rc = unsafe {
             libc::connect(
@@ -2525,18 +2539,13 @@ fn probe_unix(path: &Path) -> io::Result<()> {
             )
         };
         if rc == 0 {
-            break Ok(());
+            return Ok(stream);
         }
         let err = io::Error::last_os_error();
-        match err.raw_os_error() {
-            Some(libc::EINTR) => continue,
-            Some(libc::EINPROGRESS | libc::EAGAIN) => break Ok(()),
-            _ => break Err(err),
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
         }
-    };
-    // SAFETY: `fd` is owned by `probe_unix` and is closed before returning.
-    unsafe { libc::close(fd) };
-    result
+    }
 }
 
 impl Device {
@@ -4651,6 +4660,23 @@ mod tests {
         });
         assert_eq!(count, TOTAL);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_unix_backlog_is_live_but_cannot_serve_a_readiness_request() {
+        use std::os::fd::AsRawFd;
+        let dir = temp_dir("full-backlog");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("live.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        // SAFETY: the listener owns an open Unix socket. A zero backlog on
+        // Linux admits a single pending connection before returning EAGAIN.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let _pending = connect_unix_nonblocking(&path).unwrap();
+        let err = connect_unix_nonblocking(&path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert!(probe_unix(&path).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
