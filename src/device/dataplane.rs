@@ -3,11 +3,9 @@
 //! The per-packet path (`send.rs`, `receive.rs`) reaches the control plane only
 //! through [`Sink`]. On the device's own thread the device itself is the sink.
 //! On a worker thread it is a [`WorkerSink`]: it reads what the control thread
-//! publishes in [`DataShared`] and turns every call back into a [`DataEvent`],
-//! folding the timer bookkeeping of up to a millisecond of batches into a
-//! single event per peer and direction. The control thread applies those events with
-//! [`Device::apply_data_event`], through the same functions the inline path
-//! calls.
+//! publishes in [`DataShared`]. Required peer actions live there until the
+//! control thread takes them. The bounded event channel carries handshake
+//! datagrams and optional activity reports, folded per peer and direction.
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -27,7 +25,7 @@ use super::device::{Device, DeviceState, Logger, QUEUE_HANDSHAKE_SIZE};
 use super::noise::{MESSAGE_COOKIE_REPLY_TYPE, MESSAGE_INITIATION_TYPE, MESSAGE_RESPONSE_TYPE};
 use super::peer::Peer;
 use super::pool::Pool;
-use super::queue::{DataEvent, Event, EventSender};
+use super::queue::{DataEvent, Event, EventSender, QUEUE_BATCH_SIZE};
 use super::receive::{recv_pipelined, RxIo, RxLine, RxReader, RxWriter, RX_PARK_LIMIT};
 use super::run::{
     close_raw, drain_eventfd, epoll_add, epoll_add_ignore, epoll_create1, epoll_del_ignore,
@@ -36,6 +34,22 @@ use super::run::{
 use super::send::{read_tun_batch, send_staged, Pipeline, Transmit, TxIo, MAX_MESSAGE_SIZE};
 use super::sink::{RecvFailure, RxBackoffState, Sink};
 use super::snapshot::Snapshot;
+
+/// One outstanding request per peer. A confirmation also makes the peer's
+/// staged packets eligible for sending, even if its activity report is lost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PeerAction {
+    HandshakeNeeded,
+    KeypairConfirmed(i64),
+}
+
+/// Keep FIFO order across control-loop iterations, including under continuous
+/// traffic from a small subset of peers.
+#[derive(Default)]
+struct PeerActions {
+    pending: HashMap<PublicKey, PeerAction>,
+    order: VecDeque<PublicKey>,
+}
 
 /// What the control thread shares with the data threads.
 pub(super) struct DataShared {
@@ -64,6 +78,9 @@ pub(super) struct DataShared {
     /// Handshake messages the data threads handed to the control thread and it
     /// has not taken yet: Go's handshake queue, bounded the same way.
     handshakes_waiting: AtomicUsize,
+    /// Independent of both the bounded event channel and worker lifetimes.
+    /// Each live peer can contribute one fixed-size entry, even across rebind.
+    actions: Mutex<PeerActions>,
     /// Peers whose `staged` queues the control thread asked `awg-tun` to drain
     /// through its single ordered `Pipeline` (at most one entry per peer,
     /// coalesced via `Peer::staged_drain_queued`).
@@ -100,6 +117,7 @@ impl DataShared {
             split_errors: AtomicU64::new(0),
             split_noticed: AtomicBool::new(false),
             handshakes_waiting: AtomicUsize::new(0),
+            actions: Mutex::default(),
             staged_drains: Mutex::new(VecDeque::new()),
         }
     }
@@ -214,6 +232,54 @@ impl DataShared {
     #[cfg(test)]
     pub(super) fn handshakes_waiting(&self) -> usize {
         self.handshakes_waiting.load(Ordering::Acquire)
+    }
+
+    /// Workers never wait for channel capacity. Test liveness while holding
+    /// the queue lock so removal either cancels this request or prevents it
+    /// from being inserted by a worker still using an old snapshot.
+    fn request_action(&self, peer: &Peer, action: PeerAction) -> bool {
+        let mut actions = self.actions.lock().unwrap_or_else(PoisonError::into_inner);
+        if !peer.is_running() || self.state() != DeviceState::Up {
+            if action == PeerAction::HandshakeNeeded {
+                peer.clear_handshake_needed();
+            }
+            return false;
+        }
+        let key = peer.public_key();
+        let PeerActions { order, pending } = &mut *actions;
+        let wake = order.is_empty();
+        let slot = pending.entry(key).or_insert_with(|| {
+            order.push_back(key);
+            action
+        });
+        // Both actions recheck the staged queue. A confirmation also owns
+        // timer and index cleanup, so a later TX request cannot overwrite it.
+        if matches!(action, PeerAction::KeypairConfirmed(_)) {
+            *slot = action;
+        }
+        wake
+    }
+
+    pub(super) fn cancel_action(&self, key: &PublicKey) {
+        let mut actions = self.actions.lock().unwrap_or_else(PoisonError::into_inner);
+        if actions.pending.remove(key).is_some() {
+            actions.order.retain(|other| other != key);
+        }
+    }
+
+    pub(super) fn clear_actions(&self) {
+        *self.actions.lock().unwrap_or_else(PoisonError::into_inner) = PeerActions::default();
+    }
+
+    /// Take a bounded batch, releasing the lock before running any action.
+    fn take_actions(&self) -> (Vec<(PublicKey, PeerAction)>, bool) {
+        let mut actions = self.actions.lock().unwrap_or_else(PoisonError::into_inner);
+        let PeerActions { order, pending } = &mut *actions;
+        let batch = order
+            .drain(..order.len().min(QUEUE_BATCH_SIZE))
+            .map(|key| (key, pending.remove(&key).expect("queued peer action")))
+            .collect();
+        (batch, !order.is_empty())
     }
 
     /// Enqueues `peer` for `awg-tun` to drain its staged queue, coalescing
@@ -353,9 +419,6 @@ impl Fold {
 /// linear scan to a `HashMap` index.
 const FOLD_MAP_PROMOTE_AT: usize = 16;
 
-/// Maximum `KeypairConfirmed` events retained across a congested flush retry.
-const MAX_RETRY_CONFIRMED: usize = 64;
-
 /// Per-peer folded activity map: linear scan for small batches (<= 16 peers),
 /// automatically promoted to a `HashMap` index for larger peer counts.
 struct FoldMap {
@@ -434,9 +497,6 @@ pub(super) struct WorkerSink {
     logger: Logger,
     /// Events that go out as they are, in the order they happened.
     pending: Vec<DataEvent>,
-    /// Peers whose `handshake_needed_queued` flag this sink claimed for
-    /// entries currently sitting in `pending` (released on failed flush or drop).
-    claimed_handshakes: Vec<Arc<Peer>>,
     received: FoldMap,
     sent: FoldMap,
     /// When the oldest folded activity not handed over yet came in.
@@ -472,7 +532,6 @@ impl WorkerSink {
             waker,
             logger,
             pending: Vec::new(),
-            claimed_handshakes: Vec::new(),
             received: FoldMap::new(),
             sent: FoldMap::new(),
             held_since: None,
@@ -547,11 +606,8 @@ impl WorkerSink {
     /// never deadlocks or stalls worker threads. Returns whether anything was
     /// queued.
     pub(super) fn flush(&mut self) -> bool {
-        let mut claimed = std::mem::take(&mut self.claimed_handshakes);
-        let pending = std::mem::take(&mut self.pending);
         let mut queued = false;
-        let mut retry_pending = Vec::new();
-        for event in pending {
+        for event in std::mem::take(&mut self.pending) {
             match self.events.try_send(Event::Data(event)) {
                 Ok(()) => {
                     queued = true;
@@ -559,16 +615,6 @@ impl WorkerSink {
                 Err(TrySendError::Full(Event::Data(event))) => match event {
                     DataEvent::HandshakeMessage { .. } => {
                         self.shared.handshake_taken();
-                    }
-                    DataEvent::HandshakeNeeded { peer } => {
-                        if let Some(pos) = claimed.iter().position(|p| p.public_key() == peer) {
-                            claimed.swap_remove(pos).clear_handshake_needed();
-                        }
-                    }
-                    DataEvent::KeypairConfirmed { .. } => {
-                        if retry_pending.len() < MAX_RETRY_CONFIRMED {
-                            retry_pending.push(event);
-                        }
                     }
                     DataEvent::Fatal => {
                         // Wake the control loop and retry delivering Fatal
@@ -590,23 +636,16 @@ impl WorkerSink {
                             }
                         }
                     }
-                    DataEvent::Received { .. } | DataEvent::Sent { .. } => {}
+                    _ => unreachable!("only handshake messages and fatal errors are batched"),
                 },
-                Err(TrySendError::Disconnected(Event::Data(event))) => match event {
-                    DataEvent::HandshakeMessage { .. } => {
+                Err(TrySendError::Disconnected(Event::Data(event))) => {
+                    if matches!(event, DataEvent::HandshakeMessage { .. }) {
                         self.shared.handshake_taken();
                     }
-                    DataEvent::HandshakeNeeded { peer } => {
-                        if let Some(pos) = claimed.iter().position(|p| p.public_key() == peer) {
-                            claimed.swap_remove(pos).clear_handshake_needed();
-                        }
-                    }
-                    _ => {}
-                },
+                }
                 Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => unreachable!(),
             }
         }
-        self.pending = retry_pending;
         for (peer, fold) in self.received.drain() {
             let event = DataEvent::Received {
                 peer,
@@ -630,12 +669,8 @@ impl WorkerSink {
                 queued = true;
             }
         }
-        self.held_since = if self.pending.is_empty() {
-            None
-        } else {
-            Some(Instant::now())
-        };
-        if queued || !self.pending.is_empty() {
+        self.held_since = None;
+        if queued {
             self.waker.wake();
         }
         queued
@@ -694,16 +729,12 @@ impl WorkerSink {
 }
 
 impl Drop for WorkerSink {
-    /// Handshake messages counted (and per-peer handshake-needed slots claimed)
-    /// but never handed over leave their counts, or they would stay wedged.
+    /// Release counts for handshake messages never handed over.
     fn drop(&mut self) {
         for event in &self.pending {
             if matches!(event, DataEvent::HandshakeMessage { .. }) {
                 self.shared.handshake_taken();
             }
-        }
-        for peer in self.claimed_handshakes.drain(..) {
-            peer.clear_handshake_needed();
         }
     }
 }
@@ -746,16 +777,18 @@ impl Sink for WorkerSink {
         });
     }
 
-    fn keypair_confirmed(&mut self, peer: &PublicKey, removed: Vec<u32>, unix_nanos: i64) {
-        self.pending.push(DataEvent::KeypairConfirmed {
-            peer: *peer,
-            removed,
-            unix_nanos,
-        });
+    fn keypair_confirmed(&mut self, peer: &Peer, unix_nanos: i64) {
+        if self
+            .shared
+            .request_action(peer, PeerAction::KeypairConfirmed(unix_nanos))
+        {
+            self.waker.wake();
+        }
     }
 
-    fn transport_received(&mut self, peer: &PublicKey, now: Instant, data: bool, confirmed: bool) {
-        self.received.insert(peer, now, data, confirmed);
+    fn transport_received(&mut self, peer: &PublicKey, now: Instant, data: bool, _confirmed: bool) {
+        // Confirmation already requested a drain independently of this report.
+        self.received.insert(peer, now, data, false);
         self.held_since.get_or_insert(now);
     }
 
@@ -810,25 +843,15 @@ impl Sink for WorkerSink {
         self.shared.state() == DeviceState::Up
     }
 
-    fn handshake_needed(&mut self, peer: &PublicKey) {
-        let queued = self
-            .pending
-            .iter()
-            .any(|event| matches!(event, DataEvent::HandshakeNeeded { peer: key } if key == peer));
-        if queued {
-            return;
+    fn handshake_needed(&mut self, peer: &Peer) {
+        // Avoid contending on the shared queue for every packet of a burst.
+        if peer.claim_handshake_needed()
+            && self
+                .shared
+                .request_action(peer, PeerAction::HandshakeNeeded)
+        {
+            self.waker.wake();
         }
-        // Coalesce across batches per peer so sustained TUN traffic to an
-        // unestablished peer queues at most one HandshakeNeeded event until
-        // the control thread handles it.
-        if let Some(peer_handle) = self.current_snapshot().peer(peer).cloned() {
-            if !peer_handle.claim_handshake_needed() {
-                return;
-            }
-            self.claimed_handshakes.push(peer_handle);
-        }
-        self.pending
-            .push(DataEvent::HandshakeNeeded { peer: *peer });
     }
 
     fn transport_sent(&mut self, peer: &PublicKey, now: Instant, data: bool, sent: bool) {
@@ -855,6 +878,38 @@ impl Sink for WorkerSink {
 }
 
 impl Device {
+    /// Run required work even when no ordinary event was admitted. Recheck
+    /// the staged queue and key because either can change before this turn.
+    pub(super) fn process_peer_actions(&mut self) -> bool {
+        let (actions, more) = self.data.take_actions();
+        for (key, action) in actions {
+            let Some(peer) = self.peer_handle(&key) else {
+                continue;
+            };
+            peer.clear_handshake_needed();
+            if !self.is_up() || !peer.is_running() {
+                continue;
+            }
+            if let PeerAction::KeypairConfirmed(at) = action {
+                self.keypair_confirmed(&peer, at);
+            }
+            if peer.staged_is_empty_fast() {
+                continue;
+            }
+            let expire = self.params().keychain_expire_time();
+            if peer
+                .keypairs()
+                .current()
+                .is_some_and(|kp| !kp.is_expired_for_sending(expire, Instant::now()))
+            {
+                self.send_staged_packets(&key);
+            } else {
+                self.send_handshake_initiation(&key, false);
+            }
+        }
+        more
+    }
+
     /// Applies what a data thread reported: the worker-thread half of the
     /// device's own [`Sink`], through the same functions.
     pub(super) fn apply_data_event(&mut self, event: DataEvent) {
@@ -888,7 +943,12 @@ impl Device {
                 peer,
                 removed,
                 unix_nanos,
-            } => Sink::keypair_confirmed(self, &peer, removed, unix_nanos),
+            } => {
+                for index in removed {
+                    self.index_table.delete(index);
+                }
+                self.timers_handshake_complete(&peer, unix_nanos);
+            }
             DataEvent::Received {
                 peer,
                 last,
@@ -1558,7 +1618,7 @@ mod tests {
                     "the data timer from the first data"
                 );
                 assert!(*more_data, "a second data packet was seen");
-                assert!(*confirmed);
+                assert!(!*confirmed, "confirmation travels separately");
             }
             _ => panic!("expected the folded receive for the first peer"),
         }
@@ -1599,13 +1659,10 @@ mod tests {
     #[test]
     fn events_keep_their_order_ahead_of_the_folded_activity() {
         let (mut sink, mut queue) = sink_with_queue();
-        let (a, b) = (key(1), key(2));
+        let a = key(1);
         let now = Instant::now();
 
         sink.transport_received(&a, now, true, true);
-        sink.handshake_needed(&b);
-        sink.keypair_confirmed(&a, vec![7, 9], 42);
-        sink.handshake_needed(&b);
         sink.handshake_message(
             1,
             &[1, 2, 3],
@@ -1617,21 +1674,15 @@ mod tests {
         assert!(sink.flush());
 
         let events = drained(&mut queue);
-        assert_eq!(events.len(), 5, "the repeated handshake request is dropped");
-        assert!(matches!(&events[0], DataEvent::HandshakeNeeded { peer } if *peer == b));
+        assert_eq!(events.len(), 3);
         assert!(matches!(
-            &events[1],
-            DataEvent::KeypairConfirmed { peer, removed, unix_nanos: 42 }
-                if *peer == a && removed.as_slice() == [7, 9]
-        ));
-        assert!(matches!(
-            &events[2],
+            &events[0],
             DataEvent::HandshakeMessage { msg_type: 1, packet, .. } if packet.as_slice() == [1, 2, 3]
         ));
-        assert!(matches!(&events[3], DataEvent::Fatal));
+        assert!(matches!(&events[1], DataEvent::Fatal));
         assert!(matches!(
-            &events[4],
-            DataEvent::Received { peer, confirmed: true, .. } if *peer == a
+            &events[2],
+            DataEvent::Received { peer, confirmed: false, .. } if *peer == a
         ));
     }
 
@@ -1641,7 +1692,7 @@ mod tests {
     #[test]
     fn activity_waits_until_due_and_anything_else_goes_at_once() {
         let (mut sink, mut queue) = sink_with_queue();
-        let (a, b) = (key(1), key(2));
+        let a = key(1);
         let t0 = Instant::now();
 
         assert_eq!(
@@ -1660,11 +1711,17 @@ mod tests {
         assert_eq!(sink.wait_timeout_ms(t0), -1, "a flush ends the hold");
 
         sink.transport_received(&a, t0, true, false);
-        sink.handshake_needed(&b);
-        assert!(sink.flush_due(t0), "a handshake request cannot wait");
+        sink.handshake_message(
+            1,
+            &[1, 2, 3],
+            3,
+            Endpoint::parse("127.0.0.1:1").unwrap(),
+            t0,
+        );
+        assert!(sink.flush_due(t0), "a handshake message cannot wait");
         let events = drained(&mut queue);
         assert_eq!(events.len(), 2);
-        assert!(matches!(&events[0], DataEvent::HandshakeNeeded { peer } if *peer == b));
+        assert!(matches!(&events[0], DataEvent::HandshakeMessage { .. }));
         assert!(matches!(&events[1], DataEvent::Received { peer, .. } if *peer == a));
     }
 
@@ -3262,74 +3319,202 @@ mod tests {
         assert!(recv_one(Duration::from_millis(50)).is_none());
     }
 
+    fn unestablished_pair() -> (Device, Device, PublicKey, PublicKey) {
+        let a_private = PrivateKey::from_bytes([61; 32]);
+        let b_private = PrivateKey::from_bytes([62; 32]);
+        let mut a = loopback(a_private);
+        let mut b = loopback(b_private);
+        configure(&mut a, &b_private, port(&b), "10.0.0.2");
+        configure(&mut b, &a_private, port(&a), "10.0.0.1");
+        a.up().unwrap();
+        b.up().unwrap();
+        (a, b, a_private.public_key(), b_private.public_key())
+    }
+
     #[test]
-    fn handshake_needed_events_coalesce_per_peer_across_flushes() {
-        let mut device = Device::new(None, None, Logger::new());
-        let peer_a = key(0x31);
-        let peer_b = key(0x32);
-        device.new_peer(peer_a).unwrap();
-        device.new_peer(peer_b).unwrap();
-        device.workers = 2;
-        device.up().unwrap();
+    fn idle_update_is_quiet_and_explicit_keepalive_still_starts_a_handshake() {
+        for workers in [1, 2] {
+            let (mut a, _b, _, b_key) = unestablished_pair();
+            a.set_workers(workers);
+            if workers > 1 {
+                // Drive the TX worker by hand so the idle case needs no timing assumption.
+                a.threads = Some(DataThreads {
+                    stop_fd: eventfd_create().unwrap(),
+                    tx_wake_fd: eventfd_create().unwrap(),
+                    handles: Vec::new(),
+                    pool: None,
+                    shared: Arc::clone(&a.data),
+                });
+            }
+            let mut sink = a.worker_sink().unwrap();
+            let mut pipeline = Pipeline::new(Arc::new(Pool::new(1).unwrap()));
+            let drain = |a: &mut Device, sink: &mut WorkerSink, pipeline: &mut Pipeline| {
+                let io = TxIo {
+                    tun: None,
+                    bind: a.bind.as_deref(),
+                    logger: a.logger,
+                };
+                drain_staged_peers(sink, pipeline, io);
+                sink.flush();
+                a.process_events();
+            };
+            let update = format!("public_key={}\nupdate_only=true\n", b_key.to_hex());
+            a.ipc_set(&format!("{update}\n")).unwrap();
+            drain(&mut a, &mut sink, &mut pipeline);
+            let peer = a.peer_handle(&b_key).unwrap();
+            assert!(peer.staged_is_empty());
+            assert_eq!(peer.tx_bytes(), 0, "workers={workers}");
+            assert_eq!(peer.handshake().local_index, 0);
+            assert!(!a.timers.is_pending(&b_key, TimerKind::RetransmitHandshake));
+
+            a.ipc_set(&format!("{update}persistent_keepalive_interval=25\n\n"))
+                .unwrap();
+            drain(&mut a, &mut sink, &mut pipeline);
+            assert_eq!(peer.staged_len(), 1);
+            assert!(peer.tx_bytes() > 0, "workers={workers}");
+            assert!(a.timers.is_pending(&b_key, TimerKind::RetransmitHandshake));
+        }
+    }
+
+    fn capacity_one_sink(device: &mut Device, full: bool) -> WorkerSink {
+        device.set_workers(2);
         device.publish_snapshot();
+        let (tx, rx) = crate::device::queue::event_channel_with_capacity(1);
+        device.queue = EventQueue::new(rx);
+        if full {
+            tx.try_send(Event::IpcSet { data: vec![] }).unwrap();
+        }
+        WorkerSink::new(Arc::clone(&device.data), tx, Waker::none(), device.logger)
+    }
 
-        let (tx, rx) = event_channel();
-        let mut queue = EventQueue::new(rx);
-        let mut sink = WorkerSink::new(Arc::clone(&device.data), tx, Waker::none(), Logger::new());
+    #[test]
+    fn single_packet_starts_handshake_despite_full_channel_and_rebind() {
+        let (mut a, mut b, _, b_key) = unestablished_pair();
+        let mut sink = capacity_one_sink(&mut a, true);
+        let packet = patterned_packet(80, 3);
+        a.stage_packets(&b_key, vec![packet.clone()]);
+        let mut pipeline = Pipeline::new(Arc::new(Pool::new(1).unwrap()));
+        let snapshot = a.snapshot();
+        let io = TxIo {
+            tun: None,
+            bind: a.bind.as_deref(),
+            logger: a.logger,
+        };
+        send_staged(&mut sink, &mut pipeline, &snapshot, io, &b_key);
+        sink.flush();
+        drop(sink);
+        a.ipc_set_listen_port(0).unwrap();
+        // Only the control loop runs now. No second TUN read or worker retry.
+        a.process_events();
+        assert!(a.timers.is_pending(&b_key, TimerKind::RetransmitHandshake));
+        b.recv_from_bind(IpFamily::V4);
+        a.recv_from_bind(IpFamily::V4);
+        b.recv_from_bind(IpFamily::V4);
+        assert_eq!(b.tun_writes, [packet]);
+    }
 
-        // Sustained bursts across many flushes must queue at most 1 event per peer.
+    #[test]
+    fn single_packet_drains_on_confirmation_with_zero_or_one_channel_slots() {
+        for full in [false, true] {
+            let (mut a, mut b, a_key, b_key) = unestablished_pair();
+            a.send_handshake_initiation(&b_key, false);
+            b.recv_from_bind(IpFamily::V4);
+            a.recv_from_bind(IpFamily::V4);
+
+            let packet = data_packet([10, 0, 0, 2], [10, 0, 0, 1], 48);
+            b.stage_packets(&a_key, vec![packet.clone()]);
+            let mut rx = WorkerRx {
+                sink: capacity_one_sink(&mut b, full),
+                bind: b.bind.clone().unwrap(),
+                batch: RecvBatch::default(),
+                scratch: RxScratch::default(),
+            };
+            // A's first keepalive promotes the incoming key. A full activity
+            // queue must not strand B's only staged packet.
+            rx.pass(&mut b);
+            let peer = b.lookup_peer(&a_key).unwrap();
+            assert!(peer.keypairs().current().is_some());
+            assert!(peer.last_handshake_nanos() > 0);
+            assert!(peer.staged_is_empty(), "full={full}");
+            a.recv_from_bind(IpFamily::V4);
+            assert_eq!(a.tun_writes, [packet]);
+        }
+    }
+
+    #[test]
+    fn required_actions_coalesce_and_only_the_live_peer_can_request_work() {
+        let (mut device, _b, _, key) = unestablished_pair();
+        let mut sink = capacity_one_sink(&mut device, true);
+        let peer = device.peer_handle(&key).unwrap();
         for _ in 0..200 {
-            sink.handshake_needed(&peer_a);
-            sink.handshake_needed(&peer_b);
+            sink.handshake_needed(&peer);
+            sink.keypair_confirmed(&peer, 42);
             sink.flush();
         }
-        let events = drained(&mut queue);
-        assert_eq!(
-            events.len(),
-            2,
-            "at most one queued HandshakeNeeded per peer"
-        );
-        assert!(matches!(&events[0], DataEvent::HandshakeNeeded { peer } if *peer == peer_a));
-        assert!(matches!(&events[1], DataEvent::HandshakeNeeded { peer } if *peer == peer_b));
-
-        // While unhandled, further emissions remain coalesced.
-        sink.handshake_needed(&peer_a);
-        assert!(!sink.flush(), "already queued for peer_a");
-
-        // Handling peer_a on the control thread releases only peer_a's slot.
-        device.apply_data_event(DataEvent::HandshakeNeeded { peer: peer_a });
-        sink.handshake_needed(&peer_a);
-        sink.handshake_needed(&peer_b);
-        assert!(sink.flush());
-        let events = drained(&mut queue);
-        assert_eq!(events.len(), 1);
-        assert!(matches!(&events[0], DataEvent::HandshakeNeeded { peer } if *peer == peer_a));
-
-        // Even while Down, apply_data_event must clear the coalesced slot.
+        {
+            let actions = device.data.actions.lock().unwrap();
+            assert_eq!(actions.pending.len(), 1);
+            assert_eq!(actions.order.len(), 1);
+            assert_eq!(actions.pending[&key], PeerAction::KeypairConfirmed(42));
+        }
+        // A stale request for a now-empty queue cannot send a handshake.
+        device.process_events();
+        assert_eq!(peer.tx_bytes(), 0);
+        assert_eq!(peer.last_handshake_nanos(), 42);
+        sink.handshake_needed(&peer);
+        sink.keypair_confirmed(&peer, 43);
+        assert!(device.remove_peer(&key));
+        device.new_peer(key).unwrap();
+        device.start_peer(&key);
+        let replacement = device.peer_handle(&key).unwrap();
+        replacement.stage_packets(vec![vec![1]]);
+        sink.handshake_needed(&peer);
+        sink.keypair_confirmed(&peer, 44);
+        device.process_events();
+        assert_eq!(replacement.last_handshake_nanos(), 0);
+        assert_eq!(replacement.handshake().local_index, 0);
+        sink.handshake_needed(&replacement);
+        assert_eq!(device.data.actions.lock().unwrap().order.len(), 1);
         device.down().unwrap();
-        device.apply_data_event(DataEvent::HandshakeNeeded { peer: peer_a });
-        device.apply_data_event(DataEvent::HandshakeNeeded { peer: peer_b });
+        device.up().unwrap();
+        assert!(device.data.actions.lock().unwrap().order.is_empty());
+        sink.handshake_needed(&replacement);
+        assert_eq!(device.data.actions.lock().unwrap().order.len(), 1);
+        device.close();
+        assert!(device.data.actions.lock().unwrap().order.is_empty());
+    }
 
-        // Dropping WorkerSink before flush releases any claimed slot.
-        sink.handshake_needed(&peer_a);
-        drop(sink);
-
-        // Disconnected channel on flush also releases the claimed slot.
-        let (tx2, rx2) = event_channel();
-        drop(rx2);
-        let mut disconnected_sink =
-            WorkerSink::new(Arc::clone(&device.data), tx2, Waker::none(), Logger::new());
-        disconnected_sink.handshake_needed(&peer_a);
-        assert!(!disconnected_sink.flush());
-
-        // Slot is free again for a fresh sink.
-        let (tx3, rx3) = event_channel();
-        let mut queue3 = EventQueue::new(rx3);
-        let mut sink3 =
-            WorkerSink::new(Arc::clone(&device.data), tx3, Waker::none(), Logger::new());
-        sink3.handshake_needed(&peer_a);
-        assert!(sink3.flush());
-        assert_eq!(drained(&mut queue3).len(), 1);
+    #[test]
+    fn required_actions_wake_control_and_exceed_one_batch_without_loss() {
+        let mut device = Device::new(None, None, Logger::new());
+        device.up().unwrap();
+        let mut sink = capacity_one_sink(&mut device, true);
+        let fd = eventfd_create().unwrap();
+        sink.waker = Waker { fd };
+        let poller = Poller::new(&[fd]).unwrap();
+        for n in 0..=QUEUE_BATCH_SIZE {
+            let k = key(n as u8);
+            device.new_peer(k).unwrap();
+            device.start_peer(&k);
+            let peer = device.lookup_peer(&k).unwrap();
+            sink.keypair_confirmed(peer, 42);
+        }
+        let mut ready = [libc::epoll_event { events: 0, u64: 0 }];
+        assert_eq!(poller.wait(&mut ready, 0).unwrap(), 1);
+        drain_eventfd(fd);
+        assert!(device.process_events());
+        assert_eq!(
+            device
+                .lookup_peer(&key(QUEUE_BATCH_SIZE as u8))
+                .unwrap()
+                .last_handshake_nanos(),
+            0
+        );
+        assert!(!device.process_events());
+        assert!(device
+            .peers
+            .values()
+            .all(|peer| peer.last_handshake_nanos() == 42));
     }
 
     #[test]
@@ -3780,7 +3965,8 @@ mod tests {
         sink.events.try_send(Event::Close).unwrap();
 
         let now = Instant::now();
-        // Queue HandshakeMessage, HandshakeNeeded, KeypairConfirmed, and folded activity.
+        // A dropped datagram must release its backlog count. Activity may
+        // also be dropped, while required actions bypass this channel.
         assert!(device.data.admit_handshake());
         sink.pending.push(DataEvent::HandshakeMessage {
             msg_type: 1,
@@ -3789,39 +3975,24 @@ mod tests {
             endpoint: Endpoint::parse("127.0.0.1:51820").unwrap(),
             now,
         });
-        sink.handshake_needed(&peer_a);
-        sink.keypair_confirmed(&peer_b, vec![11], 99);
+        sink.handshake_needed(device.lookup_peer(&peer_a).unwrap());
+        sink.keypair_confirmed(device.lookup_peer(&peer_b).unwrap(), 99);
         sink.transport_received(&peer_a, now, true, false);
         sink.transport_sent(&peer_b, now, true, true);
-
-        // Flushing onto a full channel must not block.
         assert!(!sink.flush());
-        assert_eq!(
-            device.data.handshakes_waiting(),
-            0,
-            "dropped HandshakeMessage must release handshakes_waiting"
-        );
-        // KeypairConfirmed is retained for retry on next flush (without unbounded growth).
-        assert_eq!(sink.pending.len(), 1);
-        assert!(matches!(
-            sink.pending[0],
-            DataEvent::KeypairConfirmed { peer, .. } if peer == peer_b
-        ));
-
-        // HandshakeNeeded flag was released so the next packet can re-claim it.
-        sink.handshake_needed(&peer_a);
-        assert_eq!(sink.pending.len(), 2);
-
-        // Once the control thread drains the 2 pre-filled events, the retained
-        // KeypairConfirmed + newly claimed HandshakeNeeded flush cleanly.
+        assert_eq!(device.data.handshakes_waiting(), 0);
+        assert!(sink.pending.is_empty());
+        assert!(sink.received.is_empty());
+        assert!(sink.sent.is_empty());
         assert_eq!(queue.drain_batch(), 2);
         assert!(matches!(queue.pop(), Some(Event::Close)));
         assert!(matches!(queue.pop(), Some(Event::Close)));
-        assert!(sink.flush());
-        let events = drained(&mut queue);
-        assert_eq!(events.len(), 2);
-        assert!(matches!(events[0], DataEvent::KeypairConfirmed { peer, .. } if peer == peer_b));
-        assert!(matches!(events[1], DataEvent::HandshakeNeeded { peer } if peer == peer_a));
+        let (actions, more) = device.data.take_actions();
+        assert!(!more);
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0].0, peer_a);
+        assert_eq!(actions[1].0, peer_b);
+        assert_eq!(actions[1].1, PeerAction::KeypairConfirmed(99));
     }
 
     #[test]

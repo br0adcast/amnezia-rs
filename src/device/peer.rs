@@ -258,6 +258,10 @@ pub struct Keypairs {
     current: Option<Arc<Keypair>>,
     previous: Option<Arc<Keypair>>,
     incoming: Option<Arc<Keypair>>,
+    /// A promotion can displace only the old previous slot. Keep its index
+    /// under the same lock until the control thread acts. A second promotion
+    /// requires a rotation, which also takes this index, as does teardown.
+    displaced: Option<u32>,
 }
 
 impl Keypairs {
@@ -303,6 +307,7 @@ impl Keypairs {
     pub fn rotate(&mut self, keypair: Keypair, is_initiator: bool) -> Vec<u32> {
         let keypair = Arc::new(keypair);
         let mut removed = Vec::new();
+        removed.extend(self.displaced.take());
         let old_previous = self.previous.take();
 
         if is_initiator {
@@ -353,24 +358,30 @@ impl Keypairs {
     /// `None` when no incoming keypair matches (a no-op, like Go's pointer
     /// comparison guard).
     pub fn received_with_keypair(&mut self, local_index: u32) -> Option<Vec<u32>> {
-        if self.incoming.as_ref().map(|keypair| keypair.local_index) != Some(local_index) {
-            return None;
-        }
+        self.confirm_incoming(local_index)
+            .then(|| self.take_displaced().into_iter().collect())
+    }
 
-        let mut removed = Vec::new();
-        let old_previous = self.previous.take();
+    fn confirm_incoming(&mut self, local_index: u32) -> bool {
+        if self.incoming.as_ref().map(|keypair| keypair.local_index) != Some(local_index) {
+            return false;
+        }
+        debug_assert!(self.displaced.is_none());
+        self.displaced = self.previous.take().map(|previous| previous.local_index);
         self.previous = self.current.take();
         self.current = self.incoming.take();
-        if let Some(old_previous) = old_previous {
-            removed.push(old_previous.local_index);
-        }
-        Some(removed)
+        true
+    }
+
+    pub(super) fn take_displaced(&mut self) -> Option<u32> {
+        self.displaced.take()
     }
 
     /// Drops all three slots and returns their local indices for deletion
     /// (`ZeroAndFlushAll`).
     pub fn clear(&mut self) -> Vec<u32> {
         let mut removed = Vec::new();
+        removed.extend(self.displaced.take());
         for keypair in [
             self.previous.take(),
             self.current.take(),
@@ -478,8 +489,8 @@ pub struct Peer {
     max_handshake_attempts: AtomicU32,
     need_another_keepalive: AtomicBool,
     sent_last_minute_handshake: AtomicBool,
-    /// Coalesces `DataEvent::HandshakeNeeded` emissions on `awg-tun` to at
-    /// most one queued event per peer until the control thread handles it.
+    /// Coalesces handshake requests on `awg-tun` until the control thread
+    /// takes the pending action for this peer.
     handshake_needed_queued: AtomicBool,
     /// Coalesces control-thread staged-drain wakeups to `awg-tun` to at most
     /// one pending entry per peer.
@@ -794,9 +805,20 @@ impl Peer {
     /// Ports `ReceivedWithKeypair` via [`Keypairs::received_with_keypair`].
     ///
     /// Returns `Some(old-previous indices)` when the incoming keypair was
-    /// promoted, `None` when no incoming keypair matches. T1.12's receive path
-    /// calls this after successfully decrypting with the incoming keypair.
+    /// promoted, `None` when no incoming keypair matches.
     pub fn received_with_keypair(&self, local_index: u32) -> Option<Vec<u32>> {
+        self.incoming_for_promotion(local_index)?
+            .received_with_keypair(local_index)
+    }
+
+    /// Promote after authenticated transport, retaining cleanup responsibility
+    /// on the peer even if it stops before the worker reports confirmation.
+    pub(super) fn confirm_incoming(&self, local_index: u32) -> bool {
+        self.incoming_for_promotion(local_index)
+            .is_some_and(|mut pairs| pairs.confirm_incoming(local_index))
+    }
+
+    fn incoming_for_promotion(&self, local_index: u32) -> Option<RwLockWriteGuard<'_, Keypairs>> {
         // Common steady-state packets arrive on `current`, not `incoming`.
         // Checking under a read lock keeps inbound packets from contending
         // with outbound `current_keypair()` readers via exclusive write locks.
@@ -808,7 +830,7 @@ impl Peer {
         {
             return None;
         }
-        self.keypairs_mut().received_with_keypair(local_index)
+        Some(self.keypairs_mut())
     }
 
     /// Marks the cached endpoint source for clearing on the next transmit
@@ -1089,8 +1111,7 @@ impl Peer {
     }
 
     /// Claims the per-peer `HandshakeNeeded` queue slot. Returns `true` if the
-    /// caller should enqueue a `DataEvent::HandshakeNeeded`, or `false` if one
-    /// is already queued for this peer.
+    /// caller should request a handshake, or `false` if one is already queued.
     pub(crate) fn claim_handshake_needed(&self) -> bool {
         !self.handshake_needed_queued.swap(true, Ordering::AcqRel)
     }
@@ -1542,12 +1563,55 @@ mod tests {
             current: Some(Arc::new(kp(20, true))),
             previous: Some(Arc::new(kp(10, true))),
             incoming: Some(Arc::new(kp(30, false))),
+            displaced: None,
         };
 
         assert_eq!(kps.received_with_keypair(30), Some(vec![10]));
         assert_eq!(kps.current().unwrap().local_index(), 30);
         assert_eq!(kps.previous().unwrap().local_index(), 20);
         assert!(kps.incoming().is_none());
+    }
+
+    #[test]
+    fn displaced_index_survives_until_confirmation_rotation_or_teardown() {
+        use crate::device::device::{Device, Logger};
+        use crate::device::sink::Sink;
+
+        for outcome in ["confirm", "rotate", "remove", "down", "close"] {
+            let mut device = Device::new(None, None, Logger::new());
+            let key = PublicKey::from_bytes([7; 32]);
+            device.new_peer(key).unwrap();
+            device.up().unwrap();
+            let peer = device.peer_handle(&key).unwrap();
+            let index = device.new_keypair_index(key).unwrap();
+            let incoming = device.new_keypair_index(key).unwrap();
+            // Exercise the same transient slot layout as the promotion test.
+            {
+                let mut pairs = peer.keypairs_mut();
+                pairs.previous = Some(Arc::new(kp(index, true)));
+                pairs.incoming = Some(Arc::new(kp(incoming, false)));
+            }
+            assert!(peer.confirm_incoming(incoming));
+            assert!(!peer.confirm_incoming(incoming));
+            // Stop/rotation can win the race with a worker still holding an
+            // old snapshot between promotion and notification.
+            match outcome {
+                "confirm" => device.keypair_confirmed(&peer, 42),
+                "rotate" => {
+                    let removed = peer.keypairs_mut().rotate(kp(30, false), false);
+                    assert_eq!(removed, [index]);
+                    for retired in removed {
+                        device.index_table.delete(retired);
+                    }
+                }
+                "remove" => assert!(device.remove_peer(&key)),
+                "down" => device.down().unwrap(),
+                "close" => device.close(),
+                _ => unreachable!(),
+            }
+            assert!(device.index_table.lookup(index).is_none(), "{outcome}");
+            assert!(peer.keypairs_mut().take_displaced().is_none());
+        }
     }
 
     #[test]

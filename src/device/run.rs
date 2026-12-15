@@ -352,6 +352,11 @@ impl Device {
     /// and dispatches them. Returns `true` if the cap was reached and more
     /// queued events may still remain.
     pub(super) fn process_events(&mut self) -> bool {
+        let more = self.process_channel_events();
+        self.process_peer_actions() || more
+    }
+
+    fn process_channel_events(&mut self) -> bool {
         for batch in 0..MAX_EVENT_BATCHES {
             let drained = self.drain_events();
             if drained == 0 {

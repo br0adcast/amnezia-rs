@@ -17,6 +17,7 @@ use crate::crypto::PublicKey;
 
 use super::device::Device;
 use super::noise::{MESSAGE_COOKIE_REPLY_TYPE, MESSAGE_INITIATION_TYPE, MESSAGE_RESPONSE_TYPE};
+use super::peer::Peer;
 use super::snapshot::Snapshot;
 use super::timers::Activity;
 
@@ -195,8 +196,8 @@ pub(super) trait Sink {
     );
 
     /// The peer's incoming keypair was just promoted by its first transport
-    /// message; `removed` are the index-table entries that promotion displaced.
-    fn keypair_confirmed(&mut self, peer: &PublicKey, removed: Vec<u32>, unix_nanos: i64);
+    /// message. Its displaced index stays with the peer until cleanup.
+    fn keypair_confirmed(&mut self, peer: &Peer, unix_nanos: i64);
 
     /// Bookkeeping after an authenticated transport message: the rekey check
     /// and the timers, then, if the message confirmed a keypair, the packets
@@ -223,7 +224,7 @@ pub(super) trait Sink {
     fn device_up(&self) -> bool;
 
     /// `peer` has packets waiting but no current keypair fit for sending.
-    fn handshake_needed(&mut self, peer: &PublicKey);
+    fn handshake_needed(&mut self, peer: &Peer);
 
     /// Bookkeeping after a batch of transport messages went out to `peer`: the
     /// timers, then, if the whole batch left, the rekey check. `data` when the
@@ -281,11 +282,11 @@ impl Sink for Device {
         self.handle_handshake_message(msg_type, message, wire_len, endpoint, now);
     }
 
-    fn keypair_confirmed(&mut self, peer: &PublicKey, removed: Vec<u32>, unix_nanos: i64) {
-        for index in removed {
+    fn keypair_confirmed(&mut self, peer: &Peer, unix_nanos: i64) {
+        if let Some(index) = peer.keypairs_mut().take_displaced() {
             self.index_table.delete(index);
         }
-        self.timers_handshake_complete(peer, unix_nanos);
+        self.timers_handshake_complete(&peer.public_key(), unix_nanos);
     }
 
     fn transport_received(&mut self, peer: &PublicKey, now: Instant, data: bool, confirmed: bool) {
@@ -325,8 +326,8 @@ impl Sink for Device {
         self.is_up()
     }
 
-    fn handshake_needed(&mut self, peer: &PublicKey) {
-        self.send_handshake_initiation(peer, false);
+    fn handshake_needed(&mut self, peer: &Peer) {
+        self.send_handshake_initiation(&peer.public_key(), false);
     }
 
     fn transport_sent(&mut self, peer: &PublicKey, now: Instant, data: bool, sent: bool) {
