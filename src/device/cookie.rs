@@ -14,6 +14,7 @@
 //! the current time are injected by the caller.
 
 use std::fmt;
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use subtle::ConstantTimeEq;
@@ -194,13 +195,16 @@ impl CookieChecker {
     }
 }
 
-/// The initiating side (`CookieGenerator` in `cookie.go:30-42`).
+/// The sender of an initiation or response (`CookieGenerator` in `cookie.go:30-42`).
 pub struct CookieGenerator {
     mac1_key: [u8; KEY_SIZE],
     cookie: [u8; MAC_SIZE],
     cookie_set: Option<Instant>,
     has_last_mac1: bool,
     last_mac1: [u8; MAC_SIZE],
+    // Only the most recently sent response can be challenged after the
+    // handshake index has been transferred to a pending session.
+    pending_response: Option<(u32, SocketAddr)>,
     mac2_encryption_key: [u8; KEY_SIZE],
 }
 
@@ -222,6 +226,7 @@ impl CookieGenerator {
             cookie_set: None,
             has_last_mac1: false,
             last_mac1: [0u8; MAC_SIZE],
+            pending_response: None,
             mac2_encryption_key: derive_encryption_key(public_key),
         }
     }
@@ -229,6 +234,14 @@ impl CookieGenerator {
     /// Whether a decrypted cookie has been stored from a cookie reply.
     pub fn has_cookie(&self) -> bool {
         self.cookie_set.is_some()
+    }
+
+    pub(super) fn record_sent_response(&mut self, index: u32, destination: SocketAddr) {
+        self.pending_response = Some((index, destination));
+    }
+
+    pub(super) fn pending_response(&self) -> Option<(u32, SocketAddr)> {
+        self.pending_response
     }
 
     /// Decrypts a cookie reply (`ConsumeReply`), storing the cookie for
@@ -247,6 +260,7 @@ impl CookieGenerator {
         }
         self.cookie = *cookie;
         self.cookie_set = Some(now);
+        self.pending_response = None;
         true
     }
 
@@ -264,6 +278,7 @@ impl CookieGenerator {
         msg[smac1..smac2].copy_from_slice(&mac1);
         self.last_mac1 = mac1;
         self.has_last_mac1 = true;
+        self.pending_response = None;
 
         let fresh = match self.cookie_set {
             Some(set) => now.saturating_duration_since(set) <= COOKIE_REFRESH_TIME,

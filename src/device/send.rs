@@ -1984,18 +1984,24 @@ impl Device {
 
         let datagram =
             build_handshake_datagram(&self.params, udp_window, MessageKind::Response, &message);
-        // Publish the newly registered handshake index before the initiation
-        // leaves the socket so worker RX threads immediately recognize replies
-        // (cookies and responses) targeting `index`.
+        // The response index now belongs to the pending incoming keypair.
         self.publish_snapshot();
 
-        if let Some(endpoint) = self.peers.get(peer_key).and_then(|p| p.endpoint()) {
-            if let Err(err) = self.send_peer_buffers(peer_key, &[datagram], &endpoint) {
-                self.logger.errorf(format_args!(
-                    "{} - Failed to send handshake response: {err}",
-                    PeerName(peer_key)
-                ));
-            }
+        let Some(peer) = self.peers.get(peer_key) else {
+            return;
+        };
+        let Some(endpoint) = peer.endpoint() else {
+            return;
+        };
+        match self.send_peer_buffers(peer_key, &[datagram], &endpoint) {
+            Ok(true) => peer
+                .cookie_generator()
+                .record_sent_response(index, endpoint.to_socket_addr()),
+            Ok(false) => {}
+            Err(err) => self.logger.errorf(format_args!(
+                "{} - Failed to send handshake response: {err}",
+                PeerName(peer_key)
+            )),
         }
     }
 

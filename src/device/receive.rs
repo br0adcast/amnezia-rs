@@ -2709,26 +2709,42 @@ impl Device {
         let Some(entry) = self.index_table.lookup(msg.receiver).copied() else {
             return;
         };
-        if entry.kind != IndexKind::Handshake {
+        let Some(peer) = self.peers.get(&entry.peer).filter(|p| p.is_running()) else {
             return;
-        }
-        let peer_key = entry.peer;
-        if !self
-            .peers
-            .get(&peer_key)
-            .is_some_and(|peer| peer.is_running())
-        {
-            return;
+        };
+        // Keep the pending slot stable through verification. A worker can
+        // otherwise promote the incoming pair while the reply is processed.
+        let pairs = peer.keypairs();
+        let mut generator = peer.cookie_generator();
+        match (entry.kind, generator.pending_response()) {
+            (IndexKind::Handshake, None) => {}
+            (IndexKind::Keypair, Some((index, destination))) => {
+                // A responder has derived its session before sending the
+                // response. Only that unconfirmed response remains eligible.
+                let lifetime = self
+                    .params
+                    .keychain_expire_time()
+                    .min(super::cookie::COOKIE_REFRESH_TIME);
+                if index != msg.receiver
+                    || destination != endpoint.to_socket_addr()
+                    || !pairs.incoming().is_some_and(|pair| {
+                        pair.local_index() == index
+                            && !pair.is_initiator()
+                            && !pair.is_expired_for_sending(lifetime, now)
+                    })
+                {
+                    return;
+                }
+            }
+            _ => return,
         }
         self.logger.verbosef(format_args!(
             "Receiving cookie response from {}",
             endpoint.to_socket_addr()
         ));
-        if let Some(peer) = self.peers.get(&peer_key) {
-            if !peer.cookie_generator().consume_reply(&msg, now) {
-                self.logger
-                    .verbosef(format_args!("Could not decrypt invalid cookie response"));
-            }
+        if !generator.consume_reply(&msg, now) {
+            self.logger
+                .verbosef(format_args!("Could not decrypt invalid cookie response"));
         }
     }
 
