@@ -1,15 +1,23 @@
-# Tests, lint, supply-chain checks, and cross-arch static binary builds on every push and PR.
+# Release tags run this same suite once via release.yml.
 name: ci
 
 on:
   push:
+    branches: ["**"]
+    tags-ignore: ["v*.*.*"]
   pull_request:
+  workflow_call:
+    outputs:
+      results:
+        description: Each required job's result and checkout commit
+        value: ${{ toJSON(jobs) }}
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # github.workflow names the caller in a reusable workflow.
+  group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -18,8 +26,11 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+    outputs:
+      commit: ${{ steps.checkout.outputs.commit }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        id: checkout
         with:
           fetch-depth: 0
 
@@ -84,8 +95,11 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    outputs:
+      commit: ${{ steps.checkout.outputs.commit }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        id: checkout
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
@@ -211,8 +225,11 @@ jobs:
   docker-source-build:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    outputs:
+      commit: ${{ steps.checkout.outputs.commit }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        id: checkout
 
       - name: Build default source-build Docker stage
         run: |
