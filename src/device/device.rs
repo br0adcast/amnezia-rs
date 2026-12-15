@@ -865,6 +865,9 @@ pub struct Device {
     /// Shared handles: a data thread takes an `Arc` and lets go of the table,
     /// so the table's own lock never spans packet processing.
     pub(super) peers: HashMap<PublicKey, Arc<Peer>>,
+    /// Only the control thread builds initiations. Keep optional relay
+    /// material out of worker snapshots and allocate it only for opted-in peers.
+    pub(crate) relays: HashMap<PublicKey, Box<crate::awg::relay::Relay>>,
     /// Configured peer limit; always [`MAX_PEERS`] outside tests.
     max_peers: usize,
     pub(super) allowed_ips: AllowedIPs<PublicKey>,
@@ -975,6 +978,7 @@ impl Device {
             private_key,
             public_key,
             peers: HashMap::new(),
+            relays: HashMap::new(),
             max_peers: MAX_PEERS,
             allowed_ips: AllowedIPs::new(),
             index_table: IndexTable::new(),
@@ -1549,6 +1553,7 @@ impl Device {
     pub fn remove_peer(&mut self, public_key: &PublicKey) -> bool {
         match self.peers.remove(public_key) {
             Some(peer) => {
+                self.relays.remove(public_key);
                 self.peers_generation = self.peers_generation.wrapping_add(1);
                 self.snapshot_parts.peers = None;
                 self.allowed_ips.remove_by_peer(public_key);

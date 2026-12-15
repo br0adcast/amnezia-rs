@@ -9,6 +9,7 @@ pub mod hdrprot;
 pub mod header;
 pub mod junk;
 pub mod obfchain;
+pub(crate) mod relay;
 
 pub use hdrprot::{protect, unprotect, HeaderProtectionCipher};
 pub use header::{

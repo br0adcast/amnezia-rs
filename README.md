@@ -150,10 +150,23 @@ Container-specific variables (`AWG_MODE`, `AWG_KEY`, `AWG_NAT`, `AWG_BLOCK_UNROU
 - **Output format:** Optional first line `mtu=N` (omitted by `--no-mtu`) followed by a validated WireGuard/AmneziaWG UAPI `set` body (no `set=1` header). Hostnames in `Endpoint` are resolved to numeric `ip:port` at convert time because the UAPI parser accepts numeric socket addresses only; `--no-dns` refuses hostname endpoints that require DNS resolution. Output files are written with mode `0600`.
 - **`.conf` key handling:**
   - Recognized `[Interface]` keys: `PrivateKey`, `Address`, `ListenPort`, `FwMark`, `MTU`, plus AWG keys `Jc`, `Jmin`, `Jmax`, `S1`–`S4`, `H1`–`H4`, `I1`–`I5`, `HeaderProtectionKey`, `ContentPaddingAddition`, `RandomTrailers`, `RekeyAfterTime`, `RekeyTimeout`, `RejectAfterTime`, `KeepaliveTimeout`, `MaxHandshakeAttempts`, `DisableCookies`.
-  - Recognized `[Peer]` keys: `PublicKey`, `PresharedKey`, `AllowedIPs`, `Endpoint`, `PersistentKeepalive`.
+  - Recognized `[Peer]` keys include `PublicKey`, `PresharedKey`, `AllowedIPs`, `Endpoint`, `PersistentKeepalive`, `RelayKey` and `RelayPath`.
   - Documented `wg-quick`-only `[Interface]` keys (`DNS`, `Table`, `PreUp`, `PostUp`, `PreDown`, `PostDown`, `SaveConfig`) emit a warning on stderr and are ignored (never executed).
   - Unknown keys, unknown sections, and duplicate `[Interface]` sections fail closed without echoing secret values.
 - **Runtime UAPI control:** The daemon serves the standard UAPI UNIX socket at `/var/run/amneziawg/<iface>.sock` (socket mode `0700`; parent directory `/var/run/amneziawg` validated/created at mode `0755`, owned by the process UID and non-group/world-writable) for live inspection and reconfiguration via `awg`/`wg` (`get=1`, `set=1`). Deleting the socket file triggers graceful shutdown.
+
+### Optional per-peer relay paths
+
+When multiple servers share an external relay, the relay operator can assign a key and a path to each client. Set the peer's endpoint to the relay address. Enable `RandomTrailers` on the receiving server so it accepts the extra bytes. The client can leave its own random trailers disabled.
+
+| Native `[Peer]` field | UAPI or raw profile field | Value |
+| --- | --- | --- |
+| `RelayKey` | `relay_key` | 32 bytes. Use hex for UAPI. Native profiles also accept base64. |
+| `RelayPath` | `relay_path` | Up to 64 bytes in hex. Trailing zero bytes are significant. |
+
+Both settings take effect together for a peer. A UAPI update preserves omitted fields. A key of 32 zero bytes or an empty path disables the feature. UAPI reads return configured nonzero keys and nonempty paths. Protect the socket and its output, and use a dedicated relay key distinct from the header protection key.
+
+The client adds the encrypted path to handshake initiations and retries. Transport packets keep their usual size. The path lies outside the handshake MACs and supplies routing information only. Peer authentication still uses the configured peer keys. This implements the client behavior from [amneziawg-go #215](https://github.com/amnezia-vpn/amneziawg-go/pull/215) at [`1015ffbe`](https://github.com/amnezia-vpn/amneziawg-go/tree/1015ffbe5c7c17b1911521bdd9c8f63b8bfc5c11). The relay service runs separately.
 
 ### Enforced AWG parameter constraints & runtime limits
 
@@ -161,6 +174,7 @@ The following AWG parameter constraints are enforced on UAPI `set`, `--config`, 
 
 - `H1`–`H4` ranges must not overlap.
 - When `header_protection_key` is non-zero, every `S1`–`S4` must be `>= 12` (`HEADER_CIPHER_NONCE_SIZE`).
+- For each enabled relay path, `S1 + 148 + path length in bytes` must fit in the 65,507-byte UDP payload limit.
 - `jmin <= jmax` always; `jc <= 128` (`MAX_JUNK_COUNT`); when `jc > 0`, `jmax <= 65,507` (`MAX_JUNK_SIZE`) *(stricter than `amneziawg-go`)*.
 - `S1`–`S4` are bounded so every packet fits the `65,507`-byte IPv4 UDP payload limit (`s1 <= 65359`, `s2 <= 65415`, `s3 <= 65443`, `s4 <= 65475`) *(stricter than `amneziawg-go`)*.
 - Exact wire-size collisions across `S1 + 148`, `S2 + 92`, and `S3 + 64` are rejected so initiation, response, and cookie-reply classification is always unambiguous *(stricter than `amneziawg-go`)*.

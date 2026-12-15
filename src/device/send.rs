@@ -125,27 +125,30 @@ fn build_handshake_datagram(
     kind: MessageKind,
     message: &[u8],
 ) -> Vec<u8> {
-    build_handshake_datagram_bounded(params, udp_window, kind, message, None)
+    build_handshake_datagram_bounded(params, udp_window, kind, message, None, None)
 }
 
 /// [`build_handshake_datagram`] with an optional hard ceiling `max_wire_len` on
 /// the resulting wire length from random trailers (used for unauthenticated
 /// cookie replies so random trailers never amplify beyond the triggering
-/// datagram).
+/// datagram). Initiations reserve the relay tail before drawing a random
+/// trailer so the combined length respects both the UDP window and ceiling.
 fn build_handshake_datagram_bounded(
     params: &AwgParams,
     udp_window: u32,
     kind: MessageKind,
     message: &[u8],
     max_wire_len: Option<usize>,
+    relay: Option<&crate::awg::relay::Relay>,
 ) -> Vec<u8> {
     let cfg = HeaderConfig::with_udp_window(params, udp_window);
     let pad = cfg.padding_len(kind);
     let base_len = pad + message.len();
     let wire_cap = max_wire_len.map_or(MAX_UDP_PAYLOAD_V4, |cap| cap.min(MAX_UDP_PAYLOAD_V4));
-    let trailer_len = cfg.bounded_trailer_len_random(kind, message.len(), wire_cap);
+    let tail_len = relay.map_or(0, |r| r.tail_len());
+    let trailer_len = cfg.bounded_trailer_len_random(kind, message.len() + tail_len, wire_cap);
 
-    let mut buf = vec![0u8; base_len + trailer_len];
+    let mut buf = vec![0u8; base_len + trailer_len + tail_len];
     fill_crypto_random(&mut buf[..pad]);
     buf[pad..base_len].copy_from_slice(message);
 
@@ -157,7 +160,10 @@ fn build_handshake_datagram_bounded(
             &mut rest[..message.len()],
         );
     }
-    fill_crypto_random(&mut buf[base_len..]);
+    fill_crypto_random(&mut buf[base_len..base_len + trailer_len]);
+    if let Some(relay) = relay {
+        relay.write_tail(&mut buf);
+    }
     buf
 }
 
@@ -1865,11 +1871,13 @@ impl Device {
         self.timers_any_authenticated_packet_traversal(peer_key, now);
         self.timers_any_authenticated_packet_sent(peer_key);
 
-        send_buffer.push(build_handshake_datagram(
+        send_buffer.push(build_handshake_datagram_bounded(
             &self.params,
             udp_window,
             MessageKind::Initiation,
             &message,
+            None,
+            self.relays.get(peer_key).map(Box::as_ref),
         ));
 
         // Publish the newly registered handshake index before the initiation
@@ -2050,6 +2058,7 @@ impl Device {
             MessageKind::Cookie,
             &bytes,
             Some(triggering_len),
+            None,
         );
         if !self.cookie_byte_budget.allow_bytes(ip, datagram.len(), now) {
             return;
@@ -3547,6 +3556,79 @@ mod tests {
             "handshake initiation EMSGSIZE must reset udp_window"
         );
         next_sender(&b);
+    }
+
+    #[test]
+    fn relay_is_optional_and_reserves_space_before_random_trailers() {
+        let mut relay = crate::awg::relay::Relay::default();
+        let mut params = AwgParams::default();
+        let message = [7; MESSAGE_INITIATION_SIZE];
+        let packet = |params: &AwgParams, relay: &crate::awg::relay::Relay| {
+            build_handshake_datagram_bounded(
+                params,
+                u32::MAX,
+                MessageKind::Initiation,
+                &message,
+                None,
+                Some(relay),
+            )
+        };
+        relay.set_path("010200").unwrap();
+        assert_eq!(packet(&params, &relay), message);
+        relay.set_key(HeaderCipherKey::from_bytes([0; 32]));
+        assert_eq!(packet(&params, &relay), message);
+        relay.set_key(HeaderCipherKey::from_bytes([1; 32]));
+        relay.set_path("").unwrap();
+        assert_eq!(packet(&params, &relay), message);
+
+        relay.set_path("010200").unwrap();
+        params.s1 = (MAX_UDP_PAYLOAD_V4 - message.len() - 3) as u32;
+        params.random_trailers = true;
+        let wire = packet(&params, &relay);
+        assert_eq!(wire.len(), MAX_UDP_PAYLOAD_V4);
+        assert_eq!(&wire[params.s1 as usize..wire.len() - 3], &message);
+    }
+
+    #[test]
+    fn relay_initiations_cover_padding_trailers_and_retries() {
+        use crate::crypto::PrivateKey;
+        use chacha20::cipher::{KeyIvInit, StreamCipher};
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sink.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let remote = PrivateKey::from_bytes([7; 32]).public_key();
+        let relay_key = [9; 32];
+        let mut path = [3; 64];
+        path[63] = 0;
+        for (s1, random) in [(0, false), (15, false), (16, true)] {
+            let (bind, _) = UdpBind::open(0).unwrap();
+            let mut dev = Device::new(None, Some(bind), Logger::new());
+            dev.set_private_key(PrivateKey::from_bytes([6; 32]));
+            dev.ipc_set(&format!(
+                "s1={s1}\nrandom_trailers={random}\npublic_key={}\nendpoint={}\nrelay_key={}\nrelay_path={}\n",
+                remote.to_hex(), sink.local_addr().unwrap(), crate::util::hex_encode(&relay_key),
+                crate::util::hex_encode(&path)
+            )).unwrap();
+            dev.up().unwrap();
+            let mut packet = [0; 2048];
+            for retry in [false, true] {
+                dev.lookup_peer(&remote)
+                    .unwrap()
+                    .clear_last_sent_handshake();
+                dev.send_handshake_initiation(&remote, retry);
+                let n = sink.recv(&mut packet).unwrap();
+                let base = s1 + MESSAGE_INITIATION_SIZE + path.len();
+                if random {
+                    assert!(n >= base && n < DEFAULT_UDP_WINDOW as usize);
+                } else {
+                    assert_eq!(n, base);
+                }
+                let nonce: [u8; 12] = packet[..12].try_into().unwrap();
+                let tail = &mut packet[n - path.len()..n];
+                chacha20::ChaCha20::new(&relay_key.into(), &nonce.into()).apply_keystream(tail);
+                assert_eq!(tail, path);
+            }
+        }
     }
 
     #[test]
