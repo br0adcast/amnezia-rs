@@ -13,7 +13,7 @@
 //! handed to the Phase-1 WireGuard handlers below.
 
 use super::device::Logger;
-use super::sink::{classify_recv_error, Sink};
+use super::sink::Sink;
 use super::snapshot::Snapshot;
 use crate::conn::UdpBind;
 use crate::tun::Tun;
@@ -297,7 +297,7 @@ pub(super) fn recv_batched<S: Sink>(
                         "v6"
                     }
                 ));
-                sink.receive_failed(family, classify_recv_error(&err));
+                sink.receive_failed(family, err);
                 return;
             }
         }
@@ -2423,7 +2423,7 @@ pub(super) fn recv_pipelined<S: Sink>(
                             "v6"
                         }
                     ));
-                    sink.receive_failed(family, classify_recv_error(&err));
+                    sink.receive_failed(family, err);
                 }
                 break;
             }

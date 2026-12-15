@@ -414,10 +414,8 @@ mod tests {
             "the loop did not follow the MTU again"
         );
 
-        // The close waits in the queue; the next change wakes the loop, which
-        // then finds it.
         control.send(Event::Close).unwrap();
-        crate::tun::set_mtu("awgmtu0", 1380).unwrap();
+        assert!(wait_until(|| running.is_finished()));
         let (device, result) = running.join().unwrap();
         result.unwrap();
         assert!(device.is_closed());

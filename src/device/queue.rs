@@ -3,12 +3,14 @@
 //! Architecture ruling (T1.10): the v1 core is owned by the epoll loop thread
 //! (T1.12). External callers (UAPI/IPC, T1.13) never touch `Device` directly;
 //! they push [`Event`]s onto an [`std::sync::mpsc`] channel and the loop drains
-//! them in batches of at most [`QUEUE_BATCH_SIZE`]. No new dependencies: this
-//! module uses `std::sync::mpsc` and [`VecDeque`] only.
+//! them in batches of at most [`QUEUE_BATCH_SIZE`].
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
+
+use super::dataplane::Waker;
 
 use crate::conn::{Endpoint, IpFamily};
 use crate::crypto::PublicKey;
@@ -131,20 +133,62 @@ pub const EVENT_CHANNEL_CAPACITY: usize = 4096;
 /// Reply channel for [`Event::IpcGet`]: the UAPI server waits for this.
 pub type EventReply = Sender<Vec<u8>>;
 
-/// The sending half of the bounded device event channel.
-pub type EventSender = SyncSender<Event>;
+/// Sending an event wakes the device after it enters the bounded queue.
+/// Clones acquired before [`Device::run`](super::device::Device::run) share
+/// the same wake target. Detaching it waits for any in-flight wake to finish.
+#[derive(Clone, Debug)]
+pub struct EventSender {
+    tx: SyncSender<Event>,
+    waker: Arc<Mutex<Waker>>,
+}
+
+impl EventSender {
+    /// Queue an event, waiting for space if necessary.
+    pub fn send(&self, event: Event) -> Result<(), mpsc::SendError<Event>> {
+        self.tx.send(event)?;
+        self.wake();
+        Ok(())
+    }
+
+    /// Queue an event without waiting for space.
+    pub fn try_send(&self, event: Event) -> Result<(), mpsc::TrySendError<Event>> {
+        self.tx.try_send(event)?;
+        self.wake();
+        Ok(())
+    }
+
+    pub(super) fn set_waker(&self, waker: Waker) {
+        *self.waker.lock().unwrap_or_else(PoisonError::into_inner) = waker;
+    }
+
+    pub(super) fn wake(&self) {
+        self.waker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .wake();
+    }
+
+    /// Workers own a separate waker and signal once per complete batch.
+    pub(super) fn into_batch_sender(self) -> SyncSender<Event> {
+        self.tx
+    }
+}
 
 /// The receiving half of the device event channel.
 pub type EventReceiver = Receiver<Event>;
 
 /// Create a fresh bounded event channel with capacity [`EVENT_CHANNEL_CAPACITY`].
 pub fn event_channel() -> (EventSender, EventReceiver) {
-    mpsc::sync_channel(EVENT_CHANNEL_CAPACITY)
+    event_channel_with_capacity(EVENT_CHANNEL_CAPACITY)
 }
 
-#[cfg(test)]
 pub(crate) fn event_channel_with_capacity(cap: usize) -> (EventSender, EventReceiver) {
-    mpsc::sync_channel(cap)
+    let (tx, rx) = mpsc::sync_channel(cap);
+    let sender = EventSender {
+        tx,
+        waker: Arc::new(Mutex::new(Waker::none())),
+    };
+    (sender, rx)
 }
 
 /// Receiver-side batched drain of the event channel.

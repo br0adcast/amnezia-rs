@@ -814,7 +814,11 @@ impl Stage {
         }
         device.publish_snapshot();
         if rebound {
-            device.register_device_fds();
+            if let Err(error) = device.register_device_fds() {
+                let response = IpcError::io(format!("failed to register device sockets: {error}"));
+                device.fail_rebind(error);
+                return Err(response);
+            }
         }
         if peer_result.is_ok() {
             for key in flush_staged {
@@ -4119,28 +4123,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Closes the device when dropped, even when a client thread panics, so a
-    /// failing test ends instead of hanging in `run`: queues [`Event::Close`]
-    /// and wakes the loop through `conn`, a connection the loop services.
-    struct CloseGuard {
-        events: EventSender,
-        conn: UnixStream,
-        path: PathBuf,
-    }
+    /// Close the device even if a client thread panics.
+    struct CloseGuard(EventSender);
 
     impl Drop for CloseGuard {
         fn drop(&mut self) {
-            let _ = self.events.send(Event::Close);
-            // Wake via BOTH the pre-connected client (needed when a test
-            // unlinks `self.path`) AND a fresh connect to the listener fd
-            // (needed when `reap_idle_uapi_clients` closes `self.conn` right
-            // after `write_all` succeeds, which would otherwise discard the
-            // buffered bytes and leave `Event::Close` stranded in
-            // `epoll_wait(-1)`).
-            let _ = self.conn.write_all(b"get=1\n\n");
-            if let Ok(mut wake) = UnixStream::connect(&self.path) {
-                let _ = wake.write_all(b"get=1\n\n");
-            }
+            let _ = self.0.send(Event::Close);
         }
     }
 
@@ -4151,11 +4139,7 @@ mod tests {
         path: &Path,
         client: impl FnOnce(&Path) -> T + Send + 'static,
     ) -> T {
-        let guard = CloseGuard {
-            events: device.event_sender(),
-            conn: UnixStream::connect(path).unwrap(),
-            path: path.to_path_buf(),
-        };
+        let guard = CloseGuard(device.event_sender());
         let path = path.to_path_buf();
         let handle = thread::spawn(move || {
             let _guard = guard;

@@ -204,8 +204,8 @@ pub(super) trait Sink {
     /// that were staged waiting for it.
     fn transport_received(&mut self, peer: &PublicKey, now: Instant, data: bool, confirmed: bool);
 
-    /// The UDP socket for `family` failed with a classified receive error.
-    fn receive_failed(&mut self, family: IpFamily, failure: RecvFailure);
+    /// The UDP socket for `family` failed with a receive error.
+    fn receive_failed(&mut self, family: IpFamily, error: io::Error);
 
     /// A UDP receive on `family` succeeded; resets any transient backoff state.
     fn receive_ok(&mut self, family: IpFamily) {
@@ -238,8 +238,8 @@ pub(super) trait Sink {
     /// split; it was dropped.
     fn tun_split_failed(&mut self);
 
-    /// Reading the TUN failed for good; the device shuts down.
-    fn tun_read_failed(&mut self);
+    /// Preserve the first fatal I/O error and initiate shutdown.
+    fn report_fatal(&mut self, error: io::Error);
 
     /// Test-only capture of what reached the TUN, so tests without a TUN can
     /// observe the receive path.
@@ -293,20 +293,21 @@ impl Sink for Device {
         self.after_transport_received(peer, now, data.then_some(now), false, confirmed, false);
     }
 
-    fn receive_failed(&mut self, family: IpFamily, failure: RecvFailure) {
-        // A non-transient error on a level-triggered fd would be reported by
-        // epoll on every wait, hot-spinning the loop. A dead descriptor (or an
-        // already-closing device) shuts the loop down; a transient ENOBUFS or
-        // ENOMEM removes the fd temporarily with exponential backoff; any other
-        // error drops the fd permanently from the interest set.
-        if failure == RecvFailure::FatalFd || self.is_closed() {
-            self.close();
-        } else if failure == RecvFailure::Transient {
-            self.deregister_bind_family(family);
-            self.rx_retry.pause(family, Instant::now());
-        } else {
-            self.rx_retry.clear(family);
-            self.deregister_bind_family(family);
+    fn receive_failed(&mut self, family: IpFamily, error: io::Error) {
+        if self.is_closed() {
+            return;
+        }
+        // A level-triggered descriptor that keeps failing would hot-spin.
+        match classify_recv_error(&error) {
+            RecvFailure::FatalFd => self.report_fatal(error),
+            RecvFailure::Transient => {
+                self.deregister_bind_family(family);
+                self.rx_retry.pause(family, Instant::now());
+            }
+            RecvFailure::PermanentFamily => {
+                self.rx_retry.clear(family);
+                self.deregister_bind_family(family);
+            }
         }
     }
 
@@ -342,7 +343,8 @@ impl Sink for Device {
         self.data.note_split_failed();
     }
 
-    fn tun_read_failed(&mut self) {
+    fn report_fatal(&mut self, error: io::Error) {
+        self.data.record_fatal(error);
         self.close();
     }
 
