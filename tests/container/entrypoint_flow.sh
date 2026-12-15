@@ -353,7 +353,7 @@ start v6ep_v4full AWG_CONF="$FLOW_DIR/v6ep_v4full.conf" FLOW_ROUTES="$FLOW_DIR/r
 check_has "v6ep + v4 full: exit code" "rc=0" "$FLOW_DIR/v6ep_v4full"
 check_has "v6ep + v4 full: installs 0.0.0.0/0" "route replace 0.0.0.0/0 dev awgflow0" "$FLOW_DIR/routes.v6ep_v4full"
 check "v6ep + v4 full: no IPv4 endpoint pin" 0 "$(grep -c '/32 via ' "$FLOW_DIR/routes.v6ep_v4full" || true)"
-check_has "v6ep + v4 full: pins IPv6 endpoint before blocking IPv6" "-6 route replace 2001:db8::1/128 via fe80::1 dev awgflowveth" "$FLOW_DIR/routes.v6ep_v4full"
+check_has "v6ep + v4 full: pins IPv6 endpoint before blocking IPv6" "-6 route add 2001:db8::1/128 via fe80::1 dev awgflowveth" "$FLOW_DIR/routes.v6ep_v4full"
 check_has "v6ep + v4 full: flushes unrouted IPv6 default" "-6 route del default" "$FLOW_DIR/routes.v6ep_v4full"
 check_has "v6ep + v4 full: blocks unrouted IPv6" "-6 route replace unreachable ::/0" "$FLOW_DIR/routes.v6ep_v4full"
 
@@ -371,7 +371,7 @@ export FLOW_V4=1 FLOW_V6=1
 : > "$FLOW_DIR/routes.v6ep_dual"
 start v6ep_dual AWG_CONF="$FLOW_DIR/v6ep_dual.conf" AWG_ADDR="10.8.1.2/32 fd00::2/128" FLOW_ROUTES="$FLOW_DIR/routes.v6ep_dual"
 check_has "v6ep dual: exit code" "rc=0" "$FLOW_DIR/v6ep_dual"
-check_has "v6ep dual: pins IPv6 endpoint" "-6 route replace 2001:db8::1/128 via fe80::1 dev awgflowveth" "$FLOW_DIR/routes.v6ep_dual"
+check_has "v6ep dual: pins IPv6 endpoint" "-6 route add 2001:db8::1/128 via fe80::1 dev awgflowveth" "$FLOW_DIR/routes.v6ep_dual"
 check_has "v6ep dual: flushes IPv4 default" "route del default" "$FLOW_DIR/routes.v6ep_dual"
 check_has "v6ep dual: flushes IPv6 default" "-6 route del default" "$FLOW_DIR/routes.v6ep_dual"
 check_has "v6ep dual: installs 0.0.0.0/0" "route replace 0.0.0.0/0 dev awgflow0" "$FLOW_DIR/routes.v6ep_dual"
@@ -382,7 +382,7 @@ export FLOW_V4=1 FLOW_V6=1
 : > "$FLOW_DIR/routes.v4ep_dual"
 start v4ep_dual AWG_CONF="$FLOW_DIR/v4ep_dual.conf" AWG_ADDR="10.8.1.2/32 fd00::2/128" FLOW_ROUTES="$FLOW_DIR/routes.v4ep_dual"
 check_has "v4ep dual: exit code" "rc=0" "$FLOW_DIR/v4ep_dual"
-check_has "v4ep dual: pins IPv4 endpoint" "route replace 198.51.100.7/32 via 172.30.0.1 dev awgflowveth" "$FLOW_DIR/routes.v4ep_dual"
+check_has "v4ep dual: pins IPv4 endpoint" "route add 198.51.100.7/32 via 172.30.0.1 dev awgflowveth" "$FLOW_DIR/routes.v4ep_dual"
 check_has "v4ep dual: installs 0.0.0.0/0" "route replace 0.0.0.0/0 dev awgflow0" "$FLOW_DIR/routes.v4ep_dual"
 check_has "v4ep dual: installs ::/0" "-6 route replace ::/0 dev awgflow0" "$FLOW_DIR/routes.v4ep_dual"
 
@@ -602,7 +602,7 @@ export FLOW_V4=0 FLOW_V6=1
 : > "$FLOW_DIR/routes.v4ep_v6full"
 start v4ep_v6full AWG_CONF="$FLOW_DIR/v4ep_v6full.conf" AWG_ADDR="fd00::2/128" FLOW_ROUTES="$FLOW_DIR/routes.v4ep_v6full"
 check_has "v4ep + v6 full: exit code" "rc=0" "$FLOW_DIR/v4ep_v6full"
-check_has "v4ep + v6 full: pins IPv4 endpoint" "route replace 198.51.100.7/32 via 172.30.0.1 dev awgflowveth" "$FLOW_DIR/routes.v4ep_v6full"
+check_has "v4ep + v6 full: pins IPv4 endpoint" "route add 198.51.100.7/32 via 172.30.0.1 dev awgflowveth" "$FLOW_DIR/routes.v4ep_v6full"
 check_has "v4ep + v6 full: flushes unrouted IPv4" "route del default" "$FLOW_DIR/routes.v4ep_v6full"
 check_has "v4ep + v6 full: blocks unrouted IPv4" "route replace unreachable 0.0.0.0/0" "$FLOW_DIR/routes.v4ep_v6full"
 check_has "v4ep + v6 full: installs ::/0" "-6 route replace ::/0 dev awgflow0" "$FLOW_DIR/routes.v4ep_v6full"
@@ -627,7 +627,7 @@ printf 'private_key=%s\npublic_key=%s\nendpoint=198.51.100.7:51820\nallowed_ip=0
 : > "$FLOW_DIR/routes.split_v4"
 start split_v4 AWG_CONF="$FLOW_DIR/split_v4.conf" FLOW_ROUTES="$FLOW_DIR/routes.split_v4"
 check_has "split-default v4: exit code" "rc=0" "$FLOW_DIR/split_v4"
-check_has "split-default v4: pins endpoint" "route replace 198.51.100.7/32 via 172.30.0.1 dev awgflowveth" "$FLOW_DIR/routes.split_v4"
+check_has "split-default v4: pins endpoint" "route add 198.51.100.7/32 via 172.30.0.1 dev awgflowveth" "$FLOW_DIR/routes.split_v4"
 check_has "split-default v4: flushes v4 default" "route del default" "$FLOW_DIR/routes.split_v4"
 check_has "split-default v4: installs unreachable v4 guard" "route replace unreachable 0.0.0.0/0" "$FLOW_DIR/routes.split_v4"
 check_has "split-default v4: installs 0.0.0.0/1" "route add 0.0.0.0/1 dev awgflow0" "$FLOW_DIR/routes.split_v4"
@@ -640,7 +640,7 @@ printf 'private_key=%s\npublic_key=%s\nendpoint=[2001:db8::1]:51820\nallowed_ip=
 : > "$FLOW_DIR/routes.split_v6"
 start split_v6 AWG_CONF="$FLOW_DIR/split_v6.conf" AWG_ADDR="fd00::2/128" FLOW_ROUTES="$FLOW_DIR/routes.split_v6"
 check_has "split-default v6: exit code" "rc=0" "$FLOW_DIR/split_v6"
-check_has "split-default v6: pins v6 endpoint" "-6 route replace 2001:db8::1/128 via fe80::1 dev awgflowveth" "$FLOW_DIR/routes.split_v6"
+check_has "split-default v6: pins v6 endpoint" "-6 route add 2001:db8::1/128 via fe80::1 dev awgflowveth" "$FLOW_DIR/routes.split_v6"
 check_has "split-default v6: flushes v6 default" "-6 route del default" "$FLOW_DIR/routes.split_v6"
 check_has "split-default v6: installs unreachable v6 guard" "-6 route replace unreachable ::/0" "$FLOW_DIR/routes.split_v6"
 check_has "split-default v6: installs ::/1" "-6 route add ::/1 dev awgflow0" "$FLOW_DIR/routes.split_v6"
@@ -653,7 +653,7 @@ printf 'private_key=%s\npublic_key=%s\nendpoint=198.51.100.7:51820\nallowed_ip=1
 : > "$FLOW_DIR/routes.overlap_ep"
 start overlap_ep AWG_CONF="$FLOW_DIR/overlap_ep.conf" FLOW_ROUTES="$FLOW_DIR/routes.overlap_ep"
 check_has "endpoint-overlap split: exit code" "rc=0" "$FLOW_DIR/overlap_ep"
-check_has "endpoint-overlap split: pins endpoint" "route replace 198.51.100.7/32 via 172.30.0.1 dev awgflowveth" "$FLOW_DIR/routes.overlap_ep"
+check_has "endpoint-overlap split: pins endpoint" "route add 198.51.100.7/32 via 172.30.0.1 dev awgflowveth" "$FLOW_DIR/routes.overlap_ep"
 check_has "endpoint-overlap split: installs overlapping /24" "route add 198.51.100.0/24 dev awgflow0" "$FLOW_DIR/routes.overlap_ep"
 check_lacks "endpoint-overlap split: does not flush default" "route del default" "$FLOW_DIR/routes.overlap_ep"
 
@@ -671,14 +671,14 @@ export FLOW_GW4="default dev ppp0 scope link"
 : > "$FLOW_DIR/routes.p2p"
 start p2p_pin AWG_CONF="$FLOW_DIR/v4ep_dual.conf" FLOW_ROUTES="$FLOW_DIR/routes.p2p"
 check_has "P2P default pin: exit code" "rc=0" "$FLOW_DIR/p2p_pin"
-check_has "P2P default pin: uses dev ppp0" "route replace 198.51.100.7/32 dev ppp0" "$FLOW_DIR/routes.p2p"
+check_has "P2P default pin: uses dev ppp0" "route add 198.51.100.7/32 dev ppp0" "$FLOW_DIR/routes.p2p"
 check_lacks "P2P default pin: never uses via ppp0" "via ppp0" "$FLOW_DIR/routes.p2p"
 
 export FLOW_GW4="default via 198.18.0.1 dev dummy1 onlink"
 : > "$FLOW_DIR/routes.onlink"
 start onlink_pin AWG_CONF="$FLOW_DIR/v4ep_dual.conf" FLOW_ROUTES="$FLOW_DIR/routes.onlink"
 check_has "onlink default pin: exit code" "rc=0" "$FLOW_DIR/onlink_pin"
-check_has "onlink default pin: preserves onlink" "route replace 198.51.100.7/32 via 198.18.0.1 dev dummy1 onlink" "$FLOW_DIR/routes.onlink"
+check_has "onlink default pin: preserves onlink" "route add 198.51.100.7/32 via 198.18.0.1 dev dummy1 onlink" "$FLOW_DIR/routes.onlink"
 export FLOW_GW4="default via 172.30.0.1 dev awgflowveth"
 
 printf 'private_key=%s\npublic_key=%s\nendpoint=192.0.2.50:51820\nallowed_ip=0.0.0.0/1\npublic_key=%s\nendpoint=198.51.100.7:51820\npublic_key=%s\nendpoint=203.0.113.9:51820\nallowed_ip=128.0.0.0/1\npublic_key=%s\nendpoint=192.0.2.99:51820\npublic_key=%s\nremove=true\n' \
@@ -686,8 +686,8 @@ printf 'private_key=%s\npublic_key=%s\nendpoint=192.0.2.50:51820\nallowed_ip=0.0
 : > "$FLOW_DIR/routes.multi_peer"
 start multi_peer AWG_CONF="$FLOW_DIR/multi_peer.conf" FLOW_ROUTES="$FLOW_DIR/routes.multi_peer"
 check_has "multi-peer pin: exit code" "rc=0" "$FLOW_DIR/multi_peer"
-check_has "multi-peer pin: pins peer 1 last-wins endpoint" "route replace 198.51.100.7/32 via 172.30.0.1 dev awgflowveth" "$FLOW_DIR/routes.multi_peer"
-check_has "multi-peer pin: pins peer 2 endpoint" "route replace 203.0.113.9/32 via 172.30.0.1 dev awgflowveth" "$FLOW_DIR/routes.multi_peer"
+check_has "multi-peer pin: pins peer 1 last-wins endpoint" "route add 198.51.100.7/32 via 172.30.0.1 dev awgflowveth" "$FLOW_DIR/routes.multi_peer"
+check_has "multi-peer pin: pins peer 2 endpoint" "route add 203.0.113.9/32 via 172.30.0.1 dev awgflowveth" "$FLOW_DIR/routes.multi_peer"
 check_lacks "multi-peer pin: skips overwritten peer 1 endpoint" "192.0.2.50" "$FLOW_DIR/routes.multi_peer"
 check_lacks "multi-peer pin: skips removed peer 3 endpoint" "192.0.2.99" "$FLOW_DIR/routes.multi_peer"
 
@@ -824,9 +824,11 @@ check_has "addr non-EEXIST error: FATAL" "FATAL: could not add addr" "$FLOW_DIR/
 check_has "addr non-EEXIST error: exit code" "rc=1" "$FLOW_DIR/addr_bad"
 export FLOW_ADDR_MODE=""
 
+before_glob=$(grep -c '' "$FLOW_DIR/daemon")
 start addr_glob AWG_CONF="$FLOW_DIR/plain.conf" AWG_ADDR="*"
 check_has "addr glob '*': fails closed" "rc=1" "$FLOW_DIR/addr_glob"
-check_has "addr glob '*': literal star not expanded" "addr *" "$FLOW_DIR/addr_glob"
+check_has "addr glob '*': rejected as an address" "invalid tunnel address" "$FLOW_DIR/addr_glob"
+check "addr glob '*': rejected before daemon launch" "$before_glob" "$(grep -c '' "$FLOW_DIR/daemon")"
 
 # Independent -t mangle probe when -t nat fails, stale SNAT/MSS pruning via
 # pre-seeded rules, AWG_NAT=on fail-closed, client IPv6 SNAT fallback, and
@@ -904,7 +906,7 @@ start mapped_overlap AWG_CONF="$FLOW_DIR/mapped_overlap.conf" FLOW_ROUTES="$FLOW
 check_has "mapped v6 endpoint overlap: exit code" "rc=0" "$FLOW_DIR/mapped_overlap"
 check_has "mapped v6 endpoint overlap: outer=28" "outer headers 28" "$FLOW_DIR/mapped_overlap"
 check_has "mapped v6 endpoint overlap: pins v4 endpoint" \
-    "route replace 198.51.100.7/32 via 172.30.0.1 dev awgflowveth" \
+    "route add 198.51.100.7/32 via 172.30.0.1 dev awgflowveth" \
     "$FLOW_DIR/routes.mapped_overlap"
 
 # Scoped IPv6 endpoint ([fe80::1%lo]:51820 / [fe80::1%3]:51820): exact /128
@@ -944,7 +946,7 @@ printf 'private_key=%s\npublic_key=%s\nendpoint=[fe80::1%%lo]:51820\nallowed_ip=
 start scoped_overlap AWG_CONF="$FLOW_DIR/scoped_overlap.conf" AWG_ADDR="fd00::2/128" \
     AWG_SYS_CLASS_NET="$FLOW_DIR/sysnet_lo" FLOW_ROUTES="$FLOW_DIR/routes.scoped_overlap"
 check_has "scoped v6 overlap (%lo): exit code" "rc=0" "$FLOW_DIR/scoped_overlap"
-check_has "scoped v6 overlap (%lo): pins via resolved dev eth0" "-6 route replace fe80::1/128 dev eth0" "$FLOW_DIR/routes.scoped_overlap"
+check_has "scoped v6 overlap (%lo): pins via resolved dev eth0" "-6 route add fe80::1/128 dev eth0" "$FLOW_DIR/routes.scoped_overlap"
 
 start scoped_lo_disallowed AWG_CONF="$FLOW_DIR/scoped_overlap.conf" AWG_ADDR="fd00::2/128" \
     AWG_SYS_CLASS_NET="$FLOW_DIR/sysnet_real_lo"
@@ -959,7 +961,7 @@ start scoped_num AWG_CONF="$FLOW_DIR/scoped_num.conf" AWG_ADDR="fd00::2/128" \
     AWG_SYS_CLASS_NET="$FLOW_DIR/sysnet" FLOW_ROUTES="$FLOW_DIR/routes.scoped_num"
 check_has "scoped v6 numeric ifindex: exit code" "rc=0" "$FLOW_DIR/scoped_num"
 check_has "scoped v6 numeric ifindex: uses ethv6 MTU 1400" "underlay 1400, outer headers 48" "$FLOW_DIR/scoped_num"
-check_has "scoped v6 numeric ifindex: pins via dev ethv6" "-6 route replace fe80::1/128 dev ethv6" "$FLOW_DIR/routes.scoped_num"
+check_has "scoped v6 numeric ifindex: pins via dev ethv6" "-6 route add fe80::1/128 dev ethv6" "$FLOW_DIR/routes.scoped_num"
 
 printf 'private_key=%s\npublic_key=%s\nendpoint=[fe80::1%%999]:51820\nallowed_ip=::/0\n' \
     "$K_PRIV" "$K_P1" > "$FLOW_DIR/scoped_unknown.conf"
@@ -1058,7 +1060,7 @@ start early_crash_full AWG_CONF="$FLOW_DIR/v4ep_dual.conf" AWG_ADDR="10.8.1.2/32
     FLOW_DAEMON_MODE=crash42 FLOW_ROUTES="$FLOW_DIR/routes.early_crash_full"
 check_has "early crash full-tunnel: FATAL" "FATAL: daemon exited with status 42 before awgflow0 appeared" "$FLOW_DIR/early_crash_full"
 check_has "early crash full-tunnel: preserves rc=42" "rc=42" "$FLOW_DIR/early_crash_full"
-check_has "early crash full-tunnel: pins endpoint" "route replace 198.51.100.7/32 via 172.30.0.1 dev awgflowveth" "$FLOW_DIR/routes.early_crash_full"
+check_has "early crash full-tunnel: pins endpoint" "route add 198.51.100.7/32 via 172.30.0.1 dev awgflowveth" "$FLOW_DIR/routes.early_crash_full"
 check_has "early crash full-tunnel: flushes IPv4 default" "route del default" "$FLOW_DIR/routes.early_crash_full"
 check_has "early crash full-tunnel: blocks IPv4 default" "route replace unreachable 0.0.0.0/0" "$FLOW_DIR/routes.early_crash_full"
 check_has "early crash full-tunnel: flushes IPv6 default" "-6 route del default" "$FLOW_DIR/routes.early_crash_full"
@@ -1069,7 +1071,7 @@ start tun_timeout_full AWG_CONF="$FLOW_DIR/v4ep_dual.conf" AWG_ADDR="10.8.1.2/32
     FLOW_DAEMON_MODE=notun AWG_TUN_WAIT_TICKS=2 FLOW_ROUTES="$FLOW_DIR/routes.tun_timeout_full"
 check_has "TUN timeout full-tunnel: FATAL" "FATAL: awgflow0 did not appear" "$FLOW_DIR/tun_timeout_full"
 check_has "TUN timeout full-tunnel: exit code" "rc=1" "$FLOW_DIR/tun_timeout_full"
-check_has "TUN timeout full-tunnel: pins endpoint" "route replace 198.51.100.7/32 via 172.30.0.1 dev awgflowveth" "$FLOW_DIR/routes.tun_timeout_full"
+check_has "TUN timeout full-tunnel: pins endpoint" "route add 198.51.100.7/32 via 172.30.0.1 dev awgflowveth" "$FLOW_DIR/routes.tun_timeout_full"
 check_has "TUN timeout full-tunnel: flushes IPv4 default" "route del default" "$FLOW_DIR/routes.tun_timeout_full"
 check_has "TUN timeout full-tunnel: blocks IPv4 default" "route replace unreachable 0.0.0.0/0" "$FLOW_DIR/routes.tun_timeout_full"
 check_has "TUN timeout full-tunnel: flushes IPv6 default" "-6 route del default" "$FLOW_DIR/routes.tun_timeout_full"

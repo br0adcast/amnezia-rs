@@ -245,6 +245,53 @@ impl EffectiveConfig {
         }
     }
 
+    /// Assigning an address also installs a connected route, independently
+    /// of AllowedIPs. Protect its covered endpoints in both modes without
+    /// changing the peer routes or the default-cover analysis.
+    fn account_for_addresses(&mut self, addresses: &[String]) -> Result<(), ContainerError> {
+        let mut connected = Vec::new();
+        for address in addresses {
+            let (ip, len) = crate::convert::parse_tunnel_address(address).ok_or_else(|| {
+                ContainerError::InvalidConfig("invalid tunnel address or prefix length".into())
+            })?;
+            let local_endpoint = match ip {
+                std::net::IpAddr::V4(v4) => self.endpoints_v4.binary_search(&v4).is_ok(),
+                std::net::IpAddr::V6(v6) => self
+                    .endpoints_v6
+                    .binary_search_by_key(&v6, |ep| ep.addr)
+                    .is_ok(),
+            };
+            // A local-table entry wins even against a more specific main-table pin.
+            if local_endpoint {
+                return Err(ContainerError::Route(format!(
+                    "tunnel address {ip} matches active peer endpoint"
+                )));
+            }
+            connected.push(IpPrefix::from_addr(ip, len));
+        }
+        for &ep in &self.endpoints_v4 {
+            if connected.iter().any(|&p| prefix_contains_v4(p, ep)) {
+                self.pin_eps_v4.push(ep);
+                self.pin_eps_nondef_v4.push(ep);
+            }
+        }
+        for &ep in &self.endpoints_v6 {
+            if connected.iter().any(|&p| prefix_contains_v6(p, ep.addr)) {
+                self.pin_eps_v6.push(ep);
+                self.pin_eps_nondef_v6.push(ep);
+            }
+        }
+        for pins in [&mut self.pin_eps_v4, &mut self.pin_eps_nondef_v4] {
+            pins.sort_unstable();
+            pins.dedup();
+        }
+        for pins in [&mut self.pin_eps_v6, &mut self.pin_eps_nondef_v6] {
+            pins.sort_unstable();
+            pins.dedup();
+        }
+        Ok(())
+    }
+
     pub fn full_tunnel_intent(&self) -> FullTunnelIntent {
         FullTunnelIntent {
             full_v4: self.full_v4,
@@ -576,9 +623,12 @@ pub fn analyze_profile(
     mode: ContainerMode,
     iface: &str,
 ) -> Result<AnalyzedProfile, AnalyzedError> {
-    let (config, effective) =
+    let (config, mut effective) =
         analyze_config_text(&selected.raw_text, &selected.source_label, mode)?;
-    if let Err(error) = effective.validate_for_mode(mode, iface) {
+    if let Err(error) = effective
+        .validate_for_mode(mode, iface)
+        .and_then(|()| effective.account_for_addresses(&selected.addresses))
+    {
         return Err(AnalyzedError {
             error,
             full_tunnel_intent: effective.full_tunnel_intent(),

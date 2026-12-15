@@ -389,18 +389,26 @@ fn tunnel_addresses(client: &json::Json, server: &json::Json) -> Result<Vec<Stri
 /// `text` as `address/prefix`; an address without a prefix gets the full
 /// length, /32 or /128.
 fn cidr(text: &str) -> Result<String, ConvertError> {
-    let invalid = || ConvertError::Invalid(format!("tunnel address {text:?} is not an IP address"));
+    let (address, prefix) = parse_tunnel_address(text).ok_or_else(|| {
+        ConvertError::Invalid(format!("tunnel address {text:?} is not an IP address"))
+    })?;
+    Ok(format!("{address}/{prefix}"))
+}
+
+/// Use the same address and prefix rules for profile conversion and for
+/// planning connected routes from container address overrides.
+pub(crate) fn parse_tunnel_address(text: &str) -> Option<(IpAddr, u8)> {
     let (address, prefix) = match text.split_once('/') {
         Some((address, prefix)) => (address, Some(prefix)),
         None => (text, None),
     };
-    let address: IpAddr = address.parse().map_err(|_| invalid())?;
+    let address: IpAddr = address.parse().ok()?;
     let full = if address.is_ipv4() { 32 } else { 128 };
     let prefix = match prefix {
-        Some(prefix) => crate::ipc::parse_prefix_len(prefix, full).ok_or_else(invalid)?,
+        Some(prefix) => crate::ipc::parse_prefix_len(prefix, full)?,
         None => full,
     };
-    Ok(format!("{address}/{prefix}"))
+    Some((address, prefix))
 }
 
 /// Amnezia JSON AWG key -> UAPI device key, in emission order (the T1.13 `get`

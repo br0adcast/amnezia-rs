@@ -477,6 +477,36 @@ allowed_ip=198.51.100.0/24
     "10.8.1.2/32" \
     check_overlap_split
 
+# A tunnel address creates a connected route even with disjoint AllowedIPs.
+check_connected_overlap() {
+    if ! grep -q "setup complete; waiting on daemon" "$3"; then
+        fail "$1: setup" "entrypoint did not complete: $(cat "$3")"
+        return
+    fi
+    assert_route_dev "$1: IPv4 endpoint still uses eth0" "" 198.51.100.7 eth0
+    assert_route_dev "$1: IPv4 sibling uses tunnel" "" 198.51.100.8 awgsc0
+    assert_route_dev "$1: IPv6 endpoint still uses eth0" "-6" 2001:db8:2::7 eth0
+    assert_route_dev "$1: IPv6 sibling uses tunnel" "-6" 2001:db8:2::8 awgsc0
+}
+run_case connected_overlap \
+    "private_key=$K_PRIV
+public_key=$K_P1
+endpoint=198.51.100.7:51820
+allowed_ip=10.1.0.0/16
+public_key=$K_P2
+endpoint=[2001:db8:2::7]:51820
+allowed_ip=fd00::/64
+" \
+    "198.51.100.2/24 2001:db8:2::2/64" \
+    check_connected_overlap
+assert_route_dev "connected_overlap: IPv4 after teardown" "" 198.51.100.7 eth0
+assert_route_dev "connected_overlap: IPv6 after teardown" "-6" 2001:db8:2::7 eth0
+if ip route show | grep -q '198\.51\.100\.7' || ip -6 route show | grep -q '2001:db8:2::7'; then
+    fail "connected_overlap: teardown" "left an owned pin behind"
+else
+    ok "connected_overlap: removed owned pins"
+fi
+
 # 5. P1 #8: Multi-peer client pins ALL active endpoints and skips removed peer.
 check_multi_peer() {
     if ! grep -q "setup complete; waiting on daemon" "$3"; then
@@ -838,15 +868,52 @@ kill -TERM "$ep_pid" 2>/dev/null || true
 wait "$ep_pid" 2>/dev/null || true
 ip link del awgsc0 2>/dev/null || true
 
+# A matching scoped pin belongs to its original owner across shutdown and rollback.
+reset_netns
+ip link add eth0 type dummy
+ip link set eth0 up
+ip -6 addr add 2001:db8:1::2/64 dev eth0
+ip -6 route add fe80::1/128 dev eth0 metric 123
+original_pin=$(ip -6 route show | grep 'fe80::1 dev eth0')
+for phase in shutdown rollback; do
+    addr="fd00::2/128"
+    borrowed_log="$WORK/borrowed-$phase.log"
+    if [ "$phase" = rollback ]; then addr="ff00::1/128"; fi
+    printf 'private_key=%s\npublic_key=%s\nendpoint=[fe80::1%%eth0]:51820\nallowed_ip=fe80::/96\n' \
+        "$K_PRIV" "$K_P1" > "$WORK/borrowed.conf"
+    AWG_BIN="$WORK/fake-daemon" AWG_IFACE=awgsc0 AWG_CONF="$WORK/borrowed.conf" \
+        AWG_CONFIG_DIR="$WORK/empty_config" AWG_ADDR="$addr" AWG_NAT=off \
+        sh "$entry" > "$borrowed_log" 2>&1 &
+    ep_pid=$!
+    wait_entrypoint_ready "$ep_pid" "$borrowed_log"
+    if [ "$phase" = shutdown ]; then
+        if grep -q 'setup complete' "$borrowed_log"; then
+            assert_route_dev "borrowed pin: endpoint at readiness" "-6" fe80::1 eth0
+        else
+            fail "borrowed pin: setup" "did not reach readiness"
+        fi
+    elif ! grep -q 'FATAL: could not add addr' "$borrowed_log"; then
+        fail "borrowed pin: rollback" "expected an address assignment error, got $(grep FATAL "$borrowed_log")"
+    fi
+    kill -TERM "$ep_pid" 2>/dev/null || true
+    wait "$ep_pid" 2>/dev/null || true
+    if [ "$(ip -6 route show | grep 'fe80::1 dev eth0')" = "$original_pin" ]; then
+        ok "borrowed pin: original attributes preserved after $phase"
+    else
+        fail "borrowed pin: $phase" "operator route changed"
+    fi
+done
+
 # 15. High-priority coverage gap: mid-setup fail_setup in client full-tunnel mode
 #     flushes underlay defaults and leaves unreachable blocking routes (no underlay fallback).
+#     A multicast address has valid CIDR syntax but cannot be assigned by Linux.
 check_midsetup_fail_closed() {
     if wait "$2"; then
         fail "$1: exit status" "expected non-zero exit on mid-setup addr error, got 0"
     else
         ok "$1: entrypoint exited non-zero"
     fi
-    if grep -q "FATAL: could not add addr not-a-cidr on awgsc0" "$3"; then
+    if grep -q "FATAL: could not add addr ff00::1/128 on awgsc0" "$3"; then
         ok "$1: logged FATAL mid-setup error"
     else
         fail "$1: FATAL message" "unexpected log: $(cat "$3")"
@@ -866,7 +933,7 @@ endpoint=198.51.100.7:51820
 allowed_ip=0.0.0.0/0
 allowed_ip=::/0
 " \
-    "10.8.1.2/32 not-a-cidr" \
+    "10.8.1.2/32 ff00::1/128" \
     check_midsetup_fail_closed
 
 # 16. Issue #65: Early daemon exit before TUN creation in client full-tunnel mode
@@ -1141,7 +1208,7 @@ midfail_rc=0
     AWG_CONF="$WORK/real_midfail.conf" \
         AWG_CONFIG_DIR="$WORK/empty_config" \
         AWG_NAT=off \
-        AWG_ADDR="10.8.1.2/32 not-a-cidr" \
+        AWG_ADDR="10.8.1.2/32 ff00::1/128" \
         sh "$entry" awgmid0
 ) > "$WORK/real_midfail.log" 2>&1 || midfail_rc=$?
 if [ "$midfail_rc" -ne 0 ]; then
