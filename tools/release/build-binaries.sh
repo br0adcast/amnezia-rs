@@ -14,8 +14,8 @@ for pair in $release_targets; do
     arch="${pair%%:*}"
     target="${pair#*:}"
     echo "==> $arch ($target)"
-    cargo build --release --locked --target "$target" --manifest-path "$repo/Cargo.toml"
-    cp "$repo/target/$target/release/amnezia-rs" "$dist/amnezia-rs-$version-$arch"
+    build_release_binary "$target"
+    cp "$(release_binary_path "$target")" "$dist/amnezia-rs-$version-$arch"
     names="$names amnezia-rs-$version-$arch"
 done
 # shellcheck disable=SC2086 # the names hold no spaces

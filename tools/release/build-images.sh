@@ -57,7 +57,7 @@ for pair in $release_targets; do
         bash "$repo/docker/build-image.sh"
     binary_ref="$dist/amnezia-rs-$version-$arch"
     if [ ! -f "$binary_ref" ]; then
-        binary_ref="$repo/target/$target/release/amnezia-rs"
+        binary_ref="$(release_binary_path "$target")"
     fi
     python3 "$repo/tools/release/check-archive.py" "$tar" "$arch" --binary "$binary_ref"
     names="$names amnezia-rs-$version-$arch.tar"

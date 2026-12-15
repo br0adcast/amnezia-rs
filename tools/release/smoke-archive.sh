@@ -5,6 +5,7 @@
 # Usage:
 #   bash tools/release/smoke-archive.sh ARCHIVE ARCH
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 if [ "$#" -ne 2 ]; then
     echo "usage: smoke-archive.sh ARCHIVE ARCH" >&2
@@ -69,18 +70,13 @@ if [ -z "$loaded_ref" ]; then
     exit 1
 fi
 
+version="$(package_version)"
+expected="$(printf 'amnezia-rs %s\n\nUserspace AmneziaWG daemon for %s.' "$version" "$want_goarch")"
 ver="$("${docker_cmd[@]}" run --rm --platform "$platform" "$loaded_ref" amnezia-rs --version)"
 case "$ver" in
-    *"amnezia-rs"*) ;;
+    "$expected"|"$expected"$'\n'*) ;;
     *)
-        echo "ERROR: --version output missing 'amnezia-rs': $ver" >&2
-        exit 1
-        ;;
-esac
-case "$ver" in
-    *"$want_goarch"*) ;;
-    *)
-        echo "ERROR: --version output missing '$want_goarch': $ver" >&2
+        echo "ERROR: expected amnezia-rs $version for $want_goarch, got: $ver" >&2
         exit 1
         ;;
 esac
