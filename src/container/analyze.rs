@@ -368,16 +368,11 @@ pub fn format_prefix(prefix: IpPrefix) -> String {
     format!("{}/{}", prefix.addr(), prefix.cidr())
 }
 
-/// Returns the 1-based line number of the first line containing a bare `'\r'`
-/// anywhere other than immediately before `'\n'` (or trailing at EOF).
+/// Returns the 1-based line number of the first CR that is not paired with LF.
 pub fn find_bare_cr_line(text: &str) -> Option<usize> {
-    for (idx, raw) in text.split('\n').enumerate() {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        if line.contains('\r') {
-            return Some(idx + 1);
-        }
-    }
-    None
+    text.lines()
+        .position(|line| line.contains('\r'))
+        .map(|idx| idx + 1)
 }
 
 fn mask_msb_128(val: u128, len: u8) -> u128 {
@@ -516,8 +511,7 @@ pub fn prefix_contains_v6(prefix: IpPrefix, addr: Ipv6Addr) -> bool {
 /// same [`Device::ipc_set`] parser.
 fn detect_full_tunnel_intent_on_error(text: &str) -> FullTunnelIntent {
     let mut filtered = ZeroizeGuard::new(String::new());
-    for raw_line in text.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    for line in text.lines() {
         if line.is_empty() {
             break;
         }
@@ -584,7 +578,7 @@ pub fn analyze_config_text(
             }
         }
         Err(ConfigError::Mtu(reason)) => {
-            let mut lines = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
+            let mut lines = text.lines();
             let first_line = lines.next().unwrap_or("");
             let first_bad = first_line
                 .strip_prefix(MTU_PREFIX)
@@ -1072,14 +1066,22 @@ mod tests {
     }
 
     #[test]
+    fn raw_config_accepts_lf_and_crlf_and_rejects_bare_cr() {
+        for eol in ["\n", "\r\n"] {
+            let text = format!("mtu=1400{eol}s1=16{eol}i1=<r 4>{eol}");
+            analyze_config_text(&text, "ok.conf", ContainerMode::Client).unwrap();
+        }
+        for bad_line in ["s2=1\r2\n", "i1=<r 4>\rtext\n", "i1=<r 4>\r", "s2=12\r"] {
+            let text = format!("s1=24\n{bad_line}");
+            let err = analyze_config_text(&text, "cr.conf", ContainerMode::Client).unwrap_err();
+            assert!(err.error.to_string().contains("bare CR at line 2"));
+        }
+    }
+
+    #[test]
     fn rejections_and_fail_closed_full_tunnel_intent() {
         let (priv_hex, _) = key_hex(1);
         let (_, p1) = key_hex(2);
-
-        // Bare CR rejected
-        let bare_cr = format!("private_key={priv_hex}\ns1=1\r2\n");
-        let err = analyze_config_text(&bare_cr, "cr.conf", ContainerMode::Client).unwrap_err();
-        assert!(err.error.to_string().contains("bare CR at line 2"));
 
         // Trailing content after blank line rejected
         let trailing = format!("private_key={priv_hex}\n\npublic_key={p1}\n");
