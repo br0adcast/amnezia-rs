@@ -542,6 +542,56 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_pins_follow_effective_connected_prefixes() {
+        use crate::container::analyze::analyze_profile;
+        use crate::container::env::ContainerMode;
+
+        let root = tempdir();
+        let mut env = base_env(&root);
+        let text = format!(
+            "[Interface]\nPrivateKey = {}\nAddress = 198.51.100.2/24, 2001:db8:1::2/64\n\
+             [Peer]\nPublicKey = {}\nEndpoint = 198.51.100.7:51820\nAllowedIPs = 10.1.0.0/16\n\
+             [Peer]\nPublicKey = {}\nEndpoint = [2001:db8:1::7]:51820\nAllowedIPs = fd00::/64\n",
+            test_priv_hex(),
+            test_pub_hex(),
+            PrivateKey::from_bytes([3; 32]).public_key().to_hex()
+        );
+        std::fs::write(env.config_dir.join("client.conf"), text).unwrap();
+        for (addr, overlap) in [
+            (None, true),
+            (Some("198.51.100.2/32, 2001:db8:1::2/128"), false),
+            (Some("198.51.100.3/28, 2001:db8:1::3/120"), true),
+        ] {
+            env.awg_addr = addr.map(str::to_string);
+            for mode in [ContainerMode::Client, ContainerMode::Server] {
+                let selected =
+                    select_profile_with_options(&mut env, false, &mut VecLog::new()).unwrap();
+                let eff = analyze_profile(selected, mode, "awg0").unwrap().effective;
+                assert_eq!(eff.pin_eps_v4.len(), usize::from(overlap));
+                assert_eq!(eff.pin_eps_v6.len(), usize::from(overlap));
+                assert_eq!(eff.pin_eps_v4, eff.pin_eps_nondef_v4);
+                assert_eq!(eff.pin_eps_v6, eff.pin_eps_nondef_v6);
+                assert_eq!(eff.allowed_ips.len(), 2);
+                assert!(!eff.full_v4 && !eff.full_v6);
+            }
+        }
+        for addr in ["198.51.100.7/24", "2001:db8:1::7"] {
+            env.awg_addr = Some(addr.into());
+            let selected =
+                select_profile_with_options(&mut env, false, &mut VecLog::new()).unwrap();
+            let err = analyze_profile(selected, ContainerMode::Client, "awg0").unwrap_err();
+            assert!(err.to_string().contains("matches active peer endpoint"));
+        }
+        // Some ip implementations read /024 as octal 20. Require decimal
+        // CIDRs so the planner and the kernel always use the same prefix.
+        env.awg_addr = Some("198.51.100.2/024".into());
+        let selected = select_profile_with_options(&mut env, false, &mut VecLog::new()).unwrap();
+        let err = analyze_profile(selected, ContainerMode::Client, "awg0").unwrap_err();
+        assert!(matches!(err.error, ContainerError::InvalidConfig(_)));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn select_profile_json_export_in_config_dir() {
         let root = tempdir();
         let mut env = base_env(&root);

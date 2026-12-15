@@ -430,24 +430,20 @@ pub fn resolve_endpoint_nexthop(
         IpFamily::V6 => format!("{ep}/128"),
     };
 
-    if let Ok(out) = run_ip(fam, &["route", "show", "exact", &host], runner) {
-        if out.success() {
-            for line in out.stdout.lines() {
-                let mut toks = line.split_whitespace();
-                let Some(first) = toks.next() else {
-                    continue;
-                };
-                if first == ep || first == host {
-                    let nh = parse_nexthop_tokens(toks);
-                    if (nh.via.is_some() || nh.dev.is_some())
-                        && nh.dev.as_deref() != Some(iface)
-                        && nh.dev.as_deref() != Some("lo")
-                    {
-                        return Some(EndpointNexthop::AlreadyPinned(nh));
-                    }
-                }
-            }
+    let existing = inspect_exact_routes(fam, &host, runner).ok()?;
+    if let Some(line) = existing.first() {
+        let mut tokens = line.split_whitespace();
+        if is_special_route_type(tokens.next()?) {
+            return None;
         }
+        let nh = parse_nexthop_tokens(tokens);
+        if (nh.via.is_none() && nh.dev.is_none())
+            || nh.dev.as_deref() == Some(iface)
+            || nh.dev.as_deref() == Some("lo")
+        {
+            return None;
+        }
+        return Some(EndpointNexthop::AlreadyPinned(nh));
     }
 
     if let Ok(out) = run_ip(fam, &["route", "get", ep], runner) {
@@ -705,7 +701,15 @@ fn pin_unscoped_endpoint(
                 )));
             };
             log.log(&format!("{reason}: pinning endpoint {ep} {desc}"));
-            if !replace_route(fam, &args, runner) {
+            if !add_route(fam, &args, runner) {
+                if resolve_endpoint_nexthop(fam, ep, iface, runner)
+                    == Some(EndpointNexthop::AlreadyPinned(nh))
+                {
+                    log.log(&format!(
+                        "{reason}: endpoint {ep} already pinned via underlay ({desc})"
+                    ));
+                    return Ok(());
+                }
                 return Err(ContainerError::Route(format!(
                     "could not pin endpoint {ep}"
                 )));
@@ -742,20 +746,14 @@ fn pin_v6_endpoint(
                 "IPv6 endpoint {ep} scope zone resolves to disallowed device {dev}"
             )));
         }
-        log.log(&format!(
-            "{reason}: pinning scoped endpoint {} dev {dev} (zone {id})",
-            ep.addr
-        ));
-        let args = vec![format!("{}/128", ep.addr), "dev".to_string(), dev.clone()];
-        if !replace_route(IpFamily::V6, &args, runner) {
-            return Err(ContainerError::Route(format!(
-                "could not pin scoped endpoint {ep} dev {dev}"
-            )));
+        let host = format!("{}/128", ep.addr);
+        if let Some(pin) = install_direct_route(IpFamily::V6, &host, &dev, runner, log)? {
+            log.log(&format!(
+                "{reason}: pinned scoped endpoint {} dev {dev} (zone {id})",
+                ep.addr
+            ));
+            state.owned_pins.push(pin);
         }
-        state.owned_pins.push(OwnedRoute {
-            family: IpFamily::V6,
-            args,
-        });
         return Ok(());
     }
     pin_unscoped_endpoint(
@@ -1045,11 +1043,26 @@ fn install_tunnel_route(
     state: &mut AppliedRoutes,
     log: &mut dyn LogSink,
 ) -> Result<(), ContainerError> {
+    if let Some(route) = install_direct_route(fam, prefix, iface, runner, log)? {
+        state.owned_tunnel_routes.push(route);
+    }
+    Ok(())
+}
+
+/// Returns ownership only for routes installed here. Tunnel prefixes and
+/// scoped IPv6 pins both require a direct route through a specific device.
+fn install_direct_route(
+    fam: IpFamily,
+    prefix: &str,
+    iface: &str,
+    runner: &mut dyn CmdRunner,
+    log: &mut dyn LogSink,
+) -> Result<Option<OwnedRoute>, ContainerError> {
     let is_default = prefix == "0.0.0.0/0" || prefix == "::/0";
     if !is_default {
         let existing = inspect_exact_routes(fam, prefix, runner)?;
         if check_existing_non_default_routes(fam, prefix, iface, &existing, log)? {
-            return Ok(());
+            return Ok(None);
         }
     }
 
@@ -1068,7 +1081,7 @@ fn install_tunnel_route(
         if !add_route(fam, &args, runner) {
             let existing = inspect_exact_routes(fam, prefix, runner)?;
             if check_existing_non_default_routes(fam, prefix, iface, &existing, log)? {
-                return Ok(());
+                return Ok(None);
             }
             return Err(ContainerError::Route(format!(
                 "could not install route {prefix} dev {iface}"
@@ -1076,10 +1089,7 @@ fn install_tunnel_route(
         }
         log.log(&format!("route: {prefix} dev {iface}"));
     }
-    state
-        .owned_tunnel_routes
-        .push(OwnedRoute { family: fam, args });
-    Ok(())
+    Ok(Some(OwnedRoute { family: fam, args }))
 }
 
 fn install_unreachable_guard(
@@ -1966,6 +1976,99 @@ default via 172.18.0.1 dev eth2 metric 200
         )
         .unwrap_err();
         assert!(err.to_string().contains("unknown IPv6 endpoint scope zone"));
+    }
+
+    #[test]
+    fn endpoint_pin_borrows_only_a_matching_concurrent_route() {
+        for (route, accept) in [
+            ("198.51.100.7 dev eth0 metric 10", true),
+            ("198.51.100.7 dev eth1", false),
+            ("blackhole 198.51.100.7", false),
+        ] {
+            let mut runner = MockRunner::new();
+            runner.push_ok(""); // no exact route yet
+            runner.push_ok("198.51.100.7 dev eth0");
+            runner.push_fail(2, "File exists");
+            runner.push_ok(route);
+            let mut log = VecLog::new();
+            let mut state = AppliedRoutes::default();
+            let result = pin_unscoped_endpoint(
+                IpFamily::V4,
+                "198.51.100.7",
+                "overlap",
+                "awg0",
+                &mut runner,
+                &mut state,
+                &mut log,
+            );
+            assert_eq!(result.is_ok(), accept, "{route}");
+            assert!(state.owned_pins.is_empty());
+            assert_eq!(
+                runner.calls[2].1.join(" "),
+                "route add 198.51.100.7/32 dev eth0"
+            );
+            assert_eq!(
+                runner.calls[3].1.join(" "),
+                "route show exact 198.51.100.7/32"
+            );
+        }
+    }
+
+    #[test]
+    fn scoped_v6_endpoint_preserves_preexisting_and_concurrent_routes() {
+        for zone in ["lo", "2"] {
+            // Profile parsing resolves the name "lo" to its index. Model the
+            // underlay interface for the resulting index via the mock runner.
+            let text = base_uapi(&format!(
+                "public_key={}\nendpoint=[fe80::1%{zone}]:51820\nallowed_ip=fe80::/96\n",
+                peer_key(2)
+            ));
+            let (_, eff) =
+                analyze_config_text(&text, "scoped.conf", ContainerMode::Client).unwrap();
+            let idx = eff.endpoints_v6[0].scope_id.unwrap();
+            for (route, accept) in [
+                ("fe80::1 dev eth0 proto static metric 123 pref high", true),
+                ("fe80::1/128 dev eth1 metric 123", false),
+                ("fe80::1 via fe80::2 dev eth0", false),
+                ("unreachable fe80::1 metric 123", false),
+            ] {
+                for concurrent in [false, true] {
+                    let mut runner = MockRunner::new();
+                    runner.push_ok(&format!("{idx}: eth0: <UP>\n"));
+                    if concurrent {
+                        runner.push_ok("");
+                        runner.push_fail(2, "File exists");
+                    }
+                    runner.push_ok(route);
+                    let mut log = VecLog::new();
+                    let mut state = AppliedRoutes::default();
+                    let result = apply_phase1_routes(
+                        &eff,
+                        ContainerMode::Client,
+                        true,
+                        "awg0",
+                        Path::new("/proc/sys/net/ipv6"),
+                        Path::new("/sys/class/net"),
+                        &mut runner,
+                        &setup_sysfs_dual_stack(),
+                        &mut state,
+                        &mut log,
+                    );
+                    assert_eq!(result.is_ok(), accept, "{route} concurrent={concurrent}");
+                    assert!(state.owned_pins.is_empty());
+                    state.teardown(&mut runner, false, &mut log);
+                    let calls: Vec<_> = runner.calls.iter().map(|(_, a)| a.join(" ")).collect();
+                    let mut expected = vec!["-o link show", "-6 route show exact fe80::1/128"];
+                    if concurrent {
+                        expected.extend([
+                            "-6 route add fe80::1/128 dev eth0",
+                            "-6 route show exact fe80::1/128",
+                        ]);
+                    }
+                    assert_eq!(calls, expected);
+                }
+            }
+        }
     }
 
     #[test]
