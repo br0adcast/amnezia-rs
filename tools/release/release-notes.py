@@ -8,6 +8,7 @@ Usage:
 """
 import argparse
 import re
+import runpy
 import sys
 from pathlib import Path
 
@@ -43,15 +44,10 @@ def build_notes(
 ) -> str:
     clean_version = version.removeprefix("v")
     is_prerelease = "-" in clean_version
-    base_version = clean_version.split("-", 1)[0]
-    parts = base_version.split(".")
-    minor_tag = f"{parts[0]}.{parts[1]}" if len(parts) >= 2 else base_version
-
     section = extract_section(changelog_text, clean_version)
+    ghcr_line = f"- GHCR: `{ghcr_repo}:{clean_version}`"
     if is_prerelease:
-        ghcr_line = f"- GHCR: `{ghcr_repo}:{clean_version}` (prerelease tag only)"
-    else:
-        ghcr_line = f"- GHCR: `{ghcr_repo}:{clean_version}` (also `:{minor_tag}` and `:latest`)"
+        ghcr_line += " (prerelease tag only)"
     footer_lines = [
         "### Container images",
         "",
@@ -60,6 +56,18 @@ def build_notes(
     if dockerhub_repo:
         footer_lines.append(
             f"- Docker Hub mirror: `docker.io/{dockerhub_repo}:{clean_version}`"
+        )
+    if not is_prerelease:
+        # Promotion runs after publication and rechecks eligibility on every retry.
+        minor_tag = clean_version.rsplit(".", 1)[0]
+        footer_lines.extend(
+            [
+                "",
+                "Use the version tag above to pin this release. Floating tags may change. "
+                f"Only the highest published stable patch in `{minor_tag}.x` "
+                f"is eligible for `:{minor_tag}`. "
+                "Only the highest published stable version overall is eligible for `:latest`.",
+            ]
         )
     footer_lines.extend(
         [
@@ -73,6 +81,10 @@ def build_notes(
 def run_self_test() -> None:
     sample = (
         "# Changelog\n\n"
+        "## [0.1.3] - 2026-12-08\n\n"
+        "### Fixed\n- Backport\n\n"
+        "## [0.2.0] - 2026-12-07\n\n"
+        "### Added\n- Stable release\n\n"
         "## [0.2.0-rc.1] - 2026-12-06\n\n"
         "### Added\n- Release candidate\n\n"
         "## [0.1.2] - 2026-12-05\n\n"
@@ -87,14 +99,49 @@ def run_self_test() -> None:
     assert extract_section(sample, "v0.1.0") == "### Added\n- Initial release"
     assert extract_section(sample, "v0.2.0-rc.1") == "### Added\n- Release candidate"
 
-    notes = build_notes(sample, "v0.1.2", "ghcr.io/br0adcast/amnezia-rs", "example/amnezia-rs")
-    assert "### Fixed\n- Fix A" in notes
-    assert "`ghcr.io/br0adcast/amnezia-rs:0.1.2` (also `:0.1` and `:latest`)" in notes
-    assert "`docker.io/example/amnezia-rs:0.1.2`" in notes
+    # Check the same published releases against the actual promotion policy.
+    selector = runpy.run_path(str(Path(__file__).with_name("select-floating-tags.py")))
+    decide = selector["decide_floating_tags"]
+    prerelease = "v0.2.0-rc.1"
+    releases = [
+        {"tag_name": tag, "draft": False, "prerelease": tag == prerelease}
+        for tag in ("v0.1.2", "v0.1.3", "v0.2.0", prerelease)
+    ]
+    ghcr = "ghcr.io/br0adcast/amnezia-rs"
+    mirror = "example/amnezia-rs"
+    for tag, promote_minor, promote_latest in [
+        ("v0.1.3", True, False),  # Maintenance backport.
+        ("v0.1.2", False, False),  # Retry of a superseded patch.
+        ("v0.2.0", True, True),  # Highest stable version.
+    ]:
+        decision = decide(tag, releases)
+        assert decision.promote_minor is promote_minor
+        assert decision.promote_latest is promote_latest
+        notes = build_notes(sample, tag, ghcr, mirror)
+        assert notes.startswith(extract_section(sample, tag) + "\n\n### Container images\n")
+        version = tag.removeprefix("v")
+        minor = decision.minor_tag
+        assert f"- GHCR: `{ghcr}:{version}`\n" in notes
+        mirror_line = f"- Docker Hub mirror: `docker.io/{mirror}:{version}`\n"
+        assert mirror_line in notes
+        assert build_notes(sample, tag, ghcr) == notes.replace(mirror_line, "")
+        assert notes.count(f":{minor}`") == notes.count(":latest") == 1
+        assert (
+            f"Only the highest published stable patch in `{minor}.x` is eligible for `:{minor}`."
+            in notes
+        )
+        assert "Only the highest published stable version overall is eligible for `:latest`." in notes
 
-    pre_notes = build_notes(sample, "v0.2.0-rc.1", "ghcr.io/br0adcast/amnezia-rs", "example/amnezia-rs")
+    try:
+        decide(prerelease, releases)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("prerelease must be ineligible for promotion")
+    pre_notes = build_notes(sample, prerelease, ghcr, mirror)
     assert "### Added\n- Release candidate" in pre_notes
     assert "`ghcr.io/br0adcast/amnezia-rs:0.2.0-rc.1` (prerelease tag only)" in pre_notes
+    assert "`docker.io/example/amnezia-rs:0.2.0-rc.1`" in pre_notes
     assert ":latest" not in pre_notes
     assert ":0.2`" not in pre_notes
     assert ":0.2.0-rc`" not in pre_notes
