@@ -631,6 +631,12 @@ fn build_native_conf_uapi(
                 &key_to_hex(psk, "the preshared key")?,
             )?;
         }
+        if let Some(key) = &peer.relay_key {
+            push_line(&mut out, "relay_key", &key_to_hex(key, "the relay key")?)?;
+        }
+        if let Some(path) = &peer.relay_path {
+            push_line(&mut out, "relay_path", path)?;
+        }
         if let Some(endpoint) = &peer.endpoint {
             let resolved = resolve_endpoint(&native_conf::with_port(endpoint), allow_dns, notes)?;
             push_line(&mut out, "endpoint", &resolved)?;
@@ -2604,6 +2610,43 @@ allowed_ip=::/0\n"
         for bad_vpn in ["vpn://Zh==", "vpn://+-=="] {
             let err = convert(bad_vpn, true).unwrap_err();
             assert_eq!(err.to_string(), "the vpn:// key is not valid base64");
+        }
+    }
+
+    #[test]
+    fn relay_profile_fields_stay_with_their_peer_and_out_of_diagnostics() {
+        let relay = seq_b64(0x70);
+        let path = "fe01ab0000";
+        let text = format!(
+            "[Interface]\nPrivateKey = {PRIV}\n\
+             [Peer]\nPublicKey = {SERVER_PUB}\nRelayKey = {relay}\nRelayPath = {path}\n\
+             [Peer]\nPublicKey = {}\nAllowedIPs = 192.0.2.0/24\n",
+            seq_b64(0x40)
+        );
+        let parsed = native_conf::read(&text).unwrap();
+        let result = convert(&text, false).unwrap();
+        let key = key_to_hex(&relay, "test key").unwrap();
+        let mut blocks = result.config.split("public_key=").skip(1);
+        assert!(blocks
+            .next()
+            .unwrap()
+            .contains(&format!("relay_key={}\nrelay_path={path}\n", key.as_str())));
+        assert!(!blocks.next().unwrap().contains("relay_"));
+        let debug = format!("{parsed:?} {result:?}");
+        for value in [relay.as_str(), key.as_str(), path] {
+            assert!(!debug.contains(value));
+        }
+        for bad in ["invalid-relay-field", "001"] {
+            let err = convert(&text.replace(path, bad), false).unwrap_err();
+            assert!(!err.to_string().contains(bad));
+        }
+        let reset = text.replace(path, &format!("{path}\nRelayPath ="));
+        assert!(convert(&reset, false)
+            .unwrap()
+            .config
+            .contains("relay_path=\n"));
+        for bad in ["", "invalid-relay-key"] {
+            assert!(convert(&text.replace(&relay, bad), false).is_err());
         }
     }
 

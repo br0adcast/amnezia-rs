@@ -30,13 +30,14 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
+use crate::awg::relay::Relay;
 use crate::awg::ObfChain;
 use crate::conn::Endpoint;
 use crate::crypto::{HeaderCipherKey, PresharedKey, PrivateKey, PublicKey};
 use crate::device::allowedips::IpPrefix;
 use crate::device::device::{Device, Logger};
 use crate::device::peer::PeerName;
-use crate::util::UintRange;
+use crate::util::{UintRange, ZeroizeGuard};
 
 /// Maximum number of UAPI clients serviced at once. Go serves every connection
 /// in its own goroutine (`main.go:238-247`). Here an idle client costs one
@@ -363,6 +364,15 @@ impl Device {
                 );
             }
 
+            if let Some(relay) = self.relays.get(key) {
+                if let Some(key) = relay.key() {
+                    push_line(&mut out, "relay_key", &ZeroizeGuard::new(key.to_hex()));
+                }
+                if !relay.path().is_empty() {
+                    let path = ZeroizeGuard::new(crate::util::hex_encode(relay.path()));
+                    push_line(&mut out, "relay_path", &path);
+                }
+            }
             for prefix in self.ipc_allowed_ips_for(key) {
                 push_line(&mut out, "allowed_ip", &format_prefix(prefix));
             }
@@ -480,6 +490,7 @@ struct StagedPeer {
     dummy: bool,
     exists: bool,
     preshared_key: Option<PresharedKey>,
+    relay: Option<Box<Relay>>,
     endpoint: Option<Endpoint>,
     keepalive: Option<UintRange>,
     /// `allowed_ip`/`replace_allowed_ips` in encounter order (`uapi.go:676-710`).
@@ -514,6 +525,7 @@ impl Default for StagedPeer {
             dummy: false,
             exists: false,
             preshared_key: None,
+            relay: None,
             endpoint: None,
             keepalive: None,
             allowed_ops: Vec::new(),
@@ -734,7 +746,7 @@ impl Stage {
         params
             .validate()
             .map_err(|err| IpcError::invalid(format!("failed to merge with device: {err}")))?;
-        self.validate_peer_capacity(device)?;
+        self.validate_peers(device, params.s1)?;
 
         // 2. Bind-side effects first as one atomic operation: these are the
         //    only fallible commits, so a failure leaves the live bind, port,
@@ -812,22 +824,25 @@ impl Stage {
         peer_result
     }
 
-    /// Pre-validates device lifecycle state and peak peer count across all
-    /// staged peer blocks before mutating sockets, keys, params, or peers.
-    fn validate_peer_capacity(&self, device: &Device) -> Result<(), IpcError> {
+    /// Simulate peer blocks before touching live state. Resolve omitted
+    /// relay fields from the previous block for this peer or its live config.
+    fn validate_peers(&mut self, device: &Device, s1: u32) -> Result<(), IpcError> {
         if device.is_closed() {
             return Err(IpcError::invalid(format!(
                 "failed to apply UAPI config: {}",
                 crate::device::device::DeviceError::Closed
             )));
         }
-        if self.peers.is_empty() {
+        if self.peers.is_empty() && (self.s[0].is_none() || device.relays.is_empty()) {
             return Ok(());
         }
-        let mut sim: std::collections::HashSet<PublicKey> = if self.replace_peers {
-            std::collections::HashSet::new()
+        let mut sim: std::collections::HashMap<PublicKey, Option<&Relay>> = if self.replace_peers {
+            std::collections::HashMap::new()
         } else {
-            device.ipc_peers().map(|(key, _)| *key).collect()
+            device
+                .ipc_peers()
+                .map(|(key, _)| (*key, device.relays.get(key).map(Box::as_ref)))
+                .collect()
         };
         if let Some(private_key) = self.private_key {
             if private_key != device.ipc_private_key() {
@@ -837,7 +852,19 @@ impl Stage {
             }
         }
         let limit = device.max_peers();
-        for peer in &self.peers {
+        // The base S1 bound was already checked by AwgParams::validate.
+        let room = crate::device::device::MAX_UDP_PAYLOAD_V4
+            - crate::device::noise::MESSAGE_INITIATION_SIZE
+            - s1 as usize;
+        let validate_relay = |relay: &Relay| {
+            if relay.tail_len() > room {
+                return Err(IpcError::invalid(
+                    "S1 and relay path exceed the UDP payload limit",
+                ));
+            }
+            Ok(())
+        };
+        for peer in &mut self.peers {
             if peer.dummy || (peer.update_only && !peer.exists) {
                 continue;
             }
@@ -845,14 +872,28 @@ impl Stage {
                 sim.remove(&peer.public_key);
                 continue;
             }
-            if !sim.contains(&peer.public_key) {
-                if sim.len() >= limit {
-                    return Err(IpcError::invalid(format!(
-                        "failed to create new peer: {}",
-                        crate::device::device::DeviceError::TooManyPeers
-                    )));
+            if sim.len() >= limit && !sim.contains_key(&peer.public_key) {
+                return Err(IpcError::invalid(format!(
+                    "failed to create new peer: {}",
+                    crate::device::device::DeviceError::TooManyPeers
+                )));
+            }
+            let current = sim.entry(peer.public_key).or_default();
+            if let Some(relay) = peer.relay.as_deref_mut() {
+                if let Some(previous) = current {
+                    relay.inherit(previous);
                 }
-                sim.insert(peer.public_key);
+                *current = Some(relay);
+            }
+            // A keepalive may start an initiation at the end of each block.
+            if let Some(relay) = current {
+                validate_relay(relay)?;
+            }
+        }
+        // Changes to the device padding also affect untouched peers.
+        if self.s[0].is_some() && !device.relays.is_empty() {
+            for relay in sim.values().flatten() {
+                validate_relay(relay)?;
             }
         }
         Ok(())
@@ -925,6 +966,13 @@ fn apply_peer(device: &mut Device, mut peer: StagedPeer) -> Result<PeerPostActio
     }
     log_peer_notes(logger, &peer, &peer.notes);
 
+    if let Some(relay) = peer.relay.take() {
+        if relay.key().is_none() && relay.path().is_empty() {
+            device.relays.remove(&peer.public_key);
+        } else {
+            device.relays.insert(peer.public_key, relay);
+        }
+    }
     if let Some(preshared_key) = peer.preshared_key {
         if let Some(entry) = device.lookup_peer(&peer.public_key) {
             entry.set_preshared_key(preshared_key);
@@ -1147,6 +1195,19 @@ fn stage_peer_line(
                     IpcError::invalid(format!("failed to set preshared key: {err}"))
                 })?);
             peer.note("UAPI: Updating preshared key");
+        }
+        "relay_key" => {
+            let key = HeaderCipherKey::from_hex(value)
+                .map_err(|_| IpcError::invalid(format!("invalid relay key on line {line_no}")))?;
+            peer.relay.get_or_insert_default().set_key(key);
+            peer.note("UAPI: Updating relay_key");
+        }
+        "relay_path" => {
+            peer.relay
+                .get_or_insert_default()
+                .set_path(value)
+                .map_err(|_| IpcError::invalid(format!("invalid relay path on line {line_no}")))?;
+            peer.note("UAPI: Updating relay_path");
         }
         "endpoint" => {
             // Match `netip.ParseAddrPort`: numeric `ip:port` (including
@@ -2907,6 +2968,104 @@ mod tests {
     fn fresh_device_get_matches_go() {
         let expected = "h1=1\nh2=2\nh3=3\nh4=4\nrandom_trailers=0\ndisable_cookies=0\n";
         assert_eq!(device().ipc_get().unwrap(), expected);
+    }
+
+    #[test]
+    fn relay_get_and_partial_updates_follow_peer_blocks() {
+        let mut dev = device();
+        let peer = format!("public_key={PUBLIC_HEX}");
+        let other = format!("public_key={}", public_key(7).to_hex());
+        let key = format!("relay_key={HEADER_KEY_HEX}");
+        let conf = crate::config::ConfigFile::parse(&body(&[
+            &peer,
+            &key,
+            "relay_path=FF0000",
+            "allowed_ip=192.0.2.0/24",
+            &other,
+            "relay_path=01",
+        ]))
+        .unwrap();
+        conf.validate().unwrap();
+        conf.apply(&mut dev).unwrap();
+        let out = dev.ipc_get().unwrap();
+        assert!(out.contains(&format!(
+            "{key}\nrelay_path=ff0000\nallowed_ip=192.0.2.0/24\n"
+        )));
+        assert!(out.contains("relay_path=01\n"));
+        assert_eq!(out.matches("relay_key=").count(), 1);
+
+        dev.ipc_set(&body(&[&peer, "relay_path=77", &other, &key]))
+            .unwrap();
+        let out = dev.ipc_get().unwrap();
+        assert!(out.contains(&format!("{key}\nrelay_path=77\n")));
+        assert!(out.contains(&format!("{key}\nrelay_path=01\n")));
+        let zero = format!("relay_key={}", "00".repeat(32));
+        dev.ipc_set(&body(&[&peer, &zero, &other, "relay_path="]))
+            .unwrap();
+        let out = dev.ipc_get().unwrap();
+        assert!(out.contains("relay_path=77\n"));
+        assert_eq!(out.matches("relay_key=").count(), 1);
+        assert_eq!(out.matches("relay_path=").count(), 1);
+
+        dev.ipc_set(&body(&[
+            &peer,
+            "remove=true",
+            &peer,
+            &key,
+            &other,
+            "remove=true",
+        ]))
+        .unwrap();
+        assert!(!dev.ipc_get().unwrap().contains("relay_path="));
+        dev.ipc_set(&body(&["replace_peers=true", &peer, "relay_path=22"]))
+            .unwrap();
+        assert!(!dev.ipc_get().unwrap().contains("relay_key="));
+    }
+
+    #[test]
+    fn relay_rejects_bad_fields_without_a_partial_commit() {
+        let mut dev = device();
+        let peer = format!("public_key={PUBLIC_HEX}");
+        let key = format!("relay_key={HEADER_KEY_HEX}");
+        dev.ipc_set(&body(&[&peer, &key, "relay_path=aa"])).unwrap();
+        let before = dev.ipc_get().unwrap();
+        for bad in [
+            "relay_path=gg",
+            "relay_path=1",
+            "relay_key=",
+            "relay_key=01",
+            &format!("relay_path={}", "00".repeat(65)),
+            &format!("relay_key={}", "xx".repeat(32)),
+        ] {
+            let err = dev
+                .ipc_set(&body(&["s1=15", &peer, "relay_path=00", &peer, bad]))
+                .unwrap_err();
+            assert_eq!(err.code(), -i64::from(libc::EINVAL));
+            assert!(!err.to_string().contains(bad));
+            assert_eq!(dev.ipc_get().unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn relay_checks_live_and_staged_paths_against_udp_limit() {
+        let mut dev = device();
+        let peer = format!("public_key={PUBLIC_HEX}");
+        let key = format!("relay_key={HEADER_KEY_HEX}");
+        let path = format!("relay_path={}", "ff".repeat(64));
+        dev.ipc_set(&body(&["s1=65359", &peer, &path])).unwrap();
+        assert!(dev.ipc_set(&body(&[&peer, &key])).is_err());
+        dev.ipc_set(&body(&["s1=65295", &peer, &key])).unwrap();
+        let before = dev.ipc_get().unwrap();
+        assert!(dev.ipc_set("s1=65296\n").is_err());
+        assert_eq!(dev.ipc_get().unwrap(), before);
+        dev.ipc_set(&body(&["s1=65359", &peer, "relay_path="]))
+            .unwrap();
+        assert!(dev
+            .ipc_set(&body(&["replace_peers=true", &peer, &path, &peer, &key]))
+            .is_err());
+        dev.ipc_set(&body(&["s1=65295", &peer, &path])).unwrap();
+        dev.ipc_set(&body(&["s1=65359", &peer, "remove=true"]))
+            .unwrap();
     }
 
     #[test]

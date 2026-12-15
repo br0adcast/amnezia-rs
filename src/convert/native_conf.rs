@@ -33,6 +33,8 @@ const IGNORED_INTERFACE_KEYS: &[&str] = &[
 const PEER_KEYS: &[&str] = &[
     "PublicKey",
     "PresharedKey",
+    "RelayKey",
+    "RelayPath",
     "AllowedIPs",
     "Endpoint",
     "PersistentKeepalive",
@@ -117,12 +119,13 @@ impl NativeInterface {
 
 /// Parsed `[Peer]` section of a `.conf` file.
 ///
-/// Redacts `preshared_key` in [`fmt::Debug`] and volatile-zeros its backing
-/// bytes on [`Drop`].
+/// Redacts and wipes the preshared key and private relay settings.
 #[derive(Default, PartialEq, Eq)]
 pub(super) struct NativePeer {
     pub public_key: Option<String>,
     pub preshared_key: Option<String>,
+    pub relay_key: Option<String>,
+    pub relay_path: Option<String>,
     pub endpoint: Option<String>,
     pub persistent_keepalive: Option<String>,
     pub allowed_ips: Vec<String>,
@@ -136,6 +139,11 @@ impl fmt::Debug for NativePeer {
                 "preshared_key",
                 &self.preshared_key.as_ref().map(|_| "<redacted>"),
             )
+            .field("relay_key", &self.relay_key.as_ref().map(|_| "<redacted>"))
+            .field(
+                "relay_path",
+                &self.relay_path.as_ref().map(|_| "<redacted>"),
+            )
             .field("endpoint", &self.endpoint)
             .field("persistent_keepalive", &self.persistent_keepalive)
             .field("allowed_ips", &self.allowed_ips)
@@ -145,8 +153,15 @@ impl fmt::Debug for NativePeer {
 
 impl Drop for NativePeer {
     fn drop(&mut self) {
-        if let Some(psk) = &mut self.preshared_key {
-            crate::util::volatile_zero_string(psk);
+        for value in [
+            &mut self.preshared_key,
+            &mut self.relay_key,
+            &mut self.relay_path,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            crate::util::volatile_zero_string(value);
         }
     }
 }
@@ -320,12 +335,22 @@ fn apply_peer_key(
             "unknown [Peer] key on line {line_no} in .conf file"
         )));
     };
-    if value.is_empty() {
+    // An empty path explicitly clears the path. An empty key must reach
+    // key validation, as a disabled relay uses a full zero key.
+    if value.is_empty() && !matches!(name, "RelayPath" | "RelayKey") {
         return Ok(());
     }
+    let replace_secret = |field: &mut Option<String>| {
+        if let Some(previous) = field {
+            crate::util::volatile_zero_string(previous);
+        }
+        *field = Some(value.to_string());
+    };
     match name {
         "PublicKey" => peer.public_key = Some(value.to_string()),
-        "PresharedKey" => peer.preshared_key = Some(value.to_string()),
+        "PresharedKey" => replace_secret(&mut peer.preshared_key),
+        "RelayKey" => replace_secret(&mut peer.relay_key),
+        "RelayPath" => replace_secret(&mut peer.relay_path),
         "Endpoint" => peer.endpoint = Some(value.to_string()),
         "PersistentKeepalive" => peer.persistent_keepalive = Some(value.to_string()),
         "AllowedIPs" => peer.allowed_ips.extend(list(value)),
