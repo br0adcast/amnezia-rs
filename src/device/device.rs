@@ -2678,6 +2678,143 @@ mod tests {
     }
 
     #[test]
+    fn both_cookie_challenges_complete_on_retry_and_confirm_the_session() {
+        use crate::device::noise::HANDSHAKE_INITIATION_RATE;
+        use crate::device::timers::TimerKind::RetransmitHandshake;
+
+        let (mut a, mut b, a_key, b_key) = handshake_pair();
+        let under_load = Some(Instant::now() + Duration::from_secs(60));
+        a.under_load_until = under_load;
+        b.under_load_until = under_load;
+
+        let retry = |a: &mut Device| {
+            let when = a.timers().deadline(&b_key, RetransmitHandshake).unwrap();
+            // Advance the timer and its send-side minimum interval together.
+            a.lookup_peer(&b_key).unwrap().clear_last_sent_handshake();
+            assert_eq!(a.fire_due_timers(when), 1);
+            assert!(a.timers().is_pending(&b_key, RetransmitHandshake));
+        };
+
+        // B challenges A's initiation. No session exists yet.
+        a.send_handshake_initiation(&b_key, false);
+        assert!(receive_until(&mut b, |b| b.handshake_backlog > 0));
+        assert!(receive_until(&mut a, |a| a.handshake_backlog > 0));
+        assert!(a
+            .lookup_peer(&b_key)
+            .unwrap()
+            .cookie_generator()
+            .has_cookie());
+        assert!(b
+            .lookup_peer(&a_key)
+            .unwrap()
+            .keypairs()
+            .incoming()
+            .is_none());
+
+        // With a valid MAC2 on the retry, B responds and derives a pending
+        // keypair. A now challenges that response at the keypair's index.
+        retry(&mut a);
+        assert!(receive_until(&mut b, |b| b.handshake_backlog > 0));
+        assert!(b
+            .lookup_peer(&a_key)
+            .unwrap()
+            .keypairs()
+            .incoming()
+            .is_some());
+        assert!(receive_until(&mut a, |a| a.handshake_backlog > 0));
+        assert!(a
+            .lookup_peer(&b_key)
+            .unwrap()
+            .keypairs()
+            .current()
+            .is_none());
+        assert!(receive_until(&mut b, |b| b.handshake_backlog > 0));
+        assert!(b
+            .lookup_peer(&a_key)
+            .unwrap()
+            .cookie_generator()
+            .has_cookie());
+
+        // A real retry is seconds later. Respect the responder's minimum
+        // initiation interval and TAI64N timestamp granularity on loopback.
+        std::thread::sleep(HANDSHAKE_INITIATION_RATE + Duration::from_millis(1));
+        retry(&mut a);
+        assert!(receive_until(&mut b, |b| b.handshake_backlog > 0));
+        assert!(receive_until(&mut a, |a| a.handshake_backlog > 0));
+        assert!(receive_until(&mut b, |b| b
+            .lookup_peer(&a_key)
+            .unwrap()
+            .keypairs()
+            .current()
+            .is_some()));
+        for (device, key) in [(&a, b_key), (&b, a_key)] {
+            let peer = device.lookup_peer(&key).unwrap();
+            assert!(peer.keypairs().current().is_some());
+            assert!(peer.keypairs().incoming().is_none());
+            assert!(peer.last_handshake_nanos() > 0);
+            assert_eq!(peer.handshake_attempts(), 0);
+            assert!(!device.timers().is_pending(&key, RetransmitHandshake));
+        }
+    }
+
+    #[test]
+    fn response_cookie_requires_a_fresh_pending_session_and_matching_sender() {
+        use crate::device::cookie::COOKIE_REFRESH_TIME;
+        use crate::device::noise::MESSAGE_COOKIE_REPLY_SIZE;
+
+        let (mut a, mut b, a_key, b_key) = handshake_pair();
+        a.under_load_until = Some(Instant::now() + Duration::from_secs(60));
+        a.send_handshake_initiation(&b_key, false);
+        assert!(receive_until(&mut b, |b| b.handshake_backlog > 0));
+        assert!(receive_until(&mut a, |a| a.handshake_backlog > 0));
+        let mut reply = [0; MESSAGE_COOKIE_REPLY_SIZE];
+        let (len, source) = b
+            .bind
+            .as_ref()
+            .unwrap()
+            .recv(IpFamily::V4, &mut reply)
+            .unwrap();
+        assert_eq!(len, reply.len());
+        let pair = b
+            .lookup_peer(&a_key)
+            .unwrap()
+            .keypairs()
+            .incoming()
+            .unwrap()
+            .clone();
+        let now = Instant::now();
+        let mut damaged = reply;
+        damaged[len - 1] ^= 1;
+        let wrong_source = Endpoint::parse("127.0.0.2:51820").unwrap();
+        for (msg, from, when) in [
+            (&damaged, source.clone(), now),
+            (&reply, wrong_source, now),
+            (&reply, source.clone(), pair.created() + COOKIE_REFRESH_TIME),
+        ] {
+            b.handle_cookie_reply(msg, from, when);
+            let generator = b.lookup_peer(&a_key).unwrap().cookie_generator();
+            assert!(!generator.has_cookie());
+            assert_eq!(
+                generator.pending_response(),
+                Some((pair.local_index(), source.to_socket_addr()))
+            );
+        }
+
+        // Confirmation closes the response challenge window.
+        assert!(b
+            .lookup_peer(&a_key)
+            .unwrap()
+            .received_with_keypair(pair.local_index())
+            .is_some());
+        b.handle_cookie_reply(&reply, source, now);
+        assert!(!b
+            .lookup_peer(&a_key)
+            .unwrap()
+            .cookie_generator()
+            .has_cookie());
+    }
+
+    #[test]
     fn default_mtu_matches_amnezia_clients() {
         // Amnezia's clients default the TUN MTU to 1280, not Go's 1420; AWG 3.1
         // padding/trailers need the headroom (see DEFAULT_MTU docs).
