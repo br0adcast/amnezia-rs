@@ -5,25 +5,24 @@
 //! * the TUN fd and the two UDP fds (registered/deregistered on up/down),
 //!   a route socket that follows the TUN's MTU (`link.rs`) and one that
 //!   follows route changes for the peers' sticky sources (`route.rs`),
-//! * an **eventfd** that external control planes (T1.13 IPC) write after
-//!   pushing an [`Event`] onto the queue, and
+//! * an **eventfd** signaled by external event senders and data workers, and
 //! * a **signalfd** delivering `SIGINT`/`SIGTERM`.
 //!
 //! There is deliberately **no `timerfd`** (architecture ruling): the wait
 //! timeout is computed from [`Device::next_timer_deadline`], and due timers are
-//! fired at the top of every iteration. There are no worker threads.
-//!
-//! AmneziaWG obfuscation is off in Phase 1, so there is no per-packet timer
-//! beyond the five Go timers.
+//! fired at the top of every iteration. In worker mode the data threads own
+//! the TUN and UDP descriptors and the control loop keeps the remaining fds.
 
 use std::io;
 use std::os::fd::RawFd;
 use std::time::Instant;
 
-use crate::conn::IpFamily;
+use crate::conn::{IpFamily, UdpBind};
 
+use super::dataplane::Waker;
 use super::device::Device;
 use super::queue::{Event, QUEUE_BATCH_SIZE};
+use super::sink::{RxBackoffState, Sink};
 
 /// Maximum number of 64-slot event batches drained per loop wake.
 const MAX_EVENT_BATCHES: usize = 64;
@@ -38,6 +37,7 @@ impl Device {
     /// On return the bind/TUN fds are closed and the epoll/eventfd/signalfd
     /// resources are released. Call [`Device::up`] first; a device with no I/O
     /// configured will still service events and timers and exit on `Close`.
+    /// An unexpected I/O failure returns the first error after cleanup.
     pub fn run(&mut self) -> io::Result<()> {
         let epoll_fd = epoll_create1()?;
         let wake_fd = match eventfd_create() {
@@ -71,7 +71,12 @@ impl Device {
                 self.device.stop_link_watch();
                 self.device.stop_route_watch();
                 self.device.poll_fd = -1;
+                self.device.event_tx.set_waker(Waker::none());
                 self.device.wake_fd = -1;
+                // A close or I/O failure may have won the race with a
+                // shutdown signal. Consume pending signals before restoring
+                // the mask so they cannot override the run result.
+                drain_signalfd(self.signal_fd);
                 close_raw(self.signal_fd);
                 close_raw(self.wake_fd);
                 close_raw(self.epoll_fd);
@@ -87,22 +92,27 @@ impl Device {
             signal_fd,
             old_mask,
         };
-        guard.device.start_link_watch();
-        guard.device.start_route_watch();
-        guard.device.register_device_fds();
+        guard.device.event_tx.set_waker(Waker::duplicate(wake_fd)?);
         epoll_add(epoll_fd, wake_fd)?;
         epoll_add(epoll_fd, signal_fd)?;
-        guard.device.run_loop(epoll_fd, wake_fd, signal_fd)
+        guard.device.start_link_watch();
+        guard.device.start_route_watch();
+        match guard.device.register_device_fds() {
+            Ok(()) => guard.device.run_loop(epoll_fd, wake_fd, signal_fd),
+            Err(error) => guard.device.report_fatal(error),
+        }
+        drop(guard);
+        self.data.take_fatal().map_or(Ok(()), Err)
     }
 
     /// Registers the currently open TUN/UDP fds with the loop's epoll fd, if a
     /// loop is running. Called from [`Device::up`] and [`Device::run`]. With
     /// data threads the TUN and the sockets are theirs: the threads are started
     /// instead, and this loop keeps only the control descriptors.
-    pub(crate) fn register_device_fds(&mut self) {
+    pub(crate) fn register_device_fds(&mut self) -> io::Result<()> {
         self.rx_retry.clear_all();
         if self.poll_fd < 0 {
-            return;
+            return Ok(());
         }
         if self.workers > 1 {
             // Falls back to the inline path (`workers` = 1) if it cannot start.
@@ -110,15 +120,15 @@ impl Device {
         }
         if self.workers <= 1 {
             if let Some(tun) = self.tun.as_ref() {
-                epoll_add_ignore(self.poll_fd, tun.fd());
+                epoll_add_once(self.poll_fd, tun.fd())?;
             }
             if let Some(bind) = self.bind.as_ref() {
-                if bind.has_v4() {
-                    epoll_add_ignore(self.poll_fd, bind.fd4());
-                }
-                if bind.has_v6() {
-                    epoll_add_ignore(self.poll_fd, bind.fd6());
-                }
+                self.rx_retry.register_rx(
+                    self.poll_fd,
+                    bind,
+                    [IpFamily::V4, IpFamily::V6],
+                    Instant::now(),
+                )?;
             }
         }
         // UAPI listener/clients (T1.13) are bound for the device lifetime; they
@@ -135,6 +145,14 @@ impl Device {
         for conn in self.uapi_clients.values() {
             epoll_add_ignore(self.poll_fd, conn.fd());
         }
+        Ok(())
+    }
+
+    /// A failed live rebind has already replaced the old sockets. Exit as
+    /// soon as the current UAPI client has been serviced.
+    pub(crate) fn fail_rebind(&self, error: io::Error) {
+        self.data.record_fatal(error);
+        self.wake();
     }
 
     /// Deregisters the device fds (called from [`Device::down`]/close and at the
@@ -187,15 +205,8 @@ impl Device {
             return;
         }
         if let Some(bind) = self.bind.as_ref() {
-            for family in due {
-                let fd = match family {
-                    IpFamily::V4 if bind.has_v4() => bind.fd4(),
-                    IpFamily::V6 if bind.has_v6() => bind.fd6(),
-                    _ => -1,
-                };
-                if fd >= 0 {
-                    epoll_add_ignore(self.poll_fd, fd);
-                }
+            if let Err(error) = self.rx_retry.register_rx(self.poll_fd, bind, due, now) {
+                self.report_fatal(error);
             }
         }
     }
@@ -208,22 +219,12 @@ impl Device {
         self.rx_retry.next_deadline()
     }
 
-    /// Wakes the run loop (T1.13 writes the eventfd after queueing events).
+    /// Wakes the run loop explicitly. Event senders already do this on enqueue.
     pub fn wake(&self) {
-        if self.wake_fd >= 0 {
-            let one: u64 = 1;
-            // SAFETY: wake_fd is an eventfd owned by this device while running.
-            unsafe {
-                libc::write(
-                    self.wake_fd,
-                    &one as *const u64 as *const libc::c_void,
-                    std::mem::size_of::<u64>(),
-                );
-            }
-        }
+        self.event_tx.wake();
     }
 
-    fn run_loop(&mut self, epoll_fd: RawFd, wake_fd: RawFd, signal_fd: RawFd) -> io::Result<()> {
+    fn run_loop(&mut self, epoll_fd: RawFd, wake_fd: RawFd, signal_fd: RawFd) {
         let mut events = [libc::epoll_event { events: 0, u64: 0 }; EPOLL_MAX_EVENTS];
 
         loop {
@@ -269,6 +270,10 @@ impl Device {
                 || !self.route_sweep_pending.is_empty();
             let timeout = compute_wait_timeout_ms(Instant::now(), next_deadline, more_work);
 
+            #[cfg(test)]
+            if let Some(first_wait) = self.first_wait.take() {
+                let _ = first_wait.send((timeout, Waker::duplicate(wake_fd).unwrap()));
+            }
             // SAFETY: epoll_fd is open; events is a valid output array.
             let ready = unsafe {
                 libc::epoll_wait(
@@ -283,7 +288,8 @@ impl Device {
                 if err.kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
-                return Err(err);
+                self.report_fatal(err);
+                break;
             }
 
             for slot in &events[..ready as usize] {
@@ -291,15 +297,16 @@ impl Device {
                 if fd == signal_fd {
                     self.logger
                         .verbosef(format_args!("Received signal, closing device"));
-                    // Consume the pending signal from the signalfd before the
-                    // mask is restored; otherwise `restore_signal_mask` would
-                    // re-deliver it with the default disposition and kill the
-                    // process (exit 143) instead of returning 0.
-                    drain_signalfd(signal_fd);
                     self.close();
                     break;
                 } else if fd == wake_fd {
                     drain_eventfd(wake_fd);
+                    // A worker can report a fatal error even with the event
+                    // queue full, or while a rebind is stopping it.
+                    if self.data.has_fatal() {
+                        self.close();
+                        break;
+                    }
                 } else if Some(fd) == self.uapi_listener.as_ref().map(|listener| listener.fd()) {
                     self.accept_uapi_clients();
                     if self.is_closed() {
@@ -344,8 +351,6 @@ impl Device {
                 }
             }
         }
-
-        Ok(())
     }
 
     /// Drains up to [`MAX_EVENT_BATCHES`] × [`QUEUE_BATCH_SIZE`] queued events
@@ -496,7 +501,53 @@ pub(super) fn epoll_add(epoll_fd: RawFd, fd: RawFd) -> io::Result<()> {
     }
 }
 
-/// `epoll_ctl(ADD)` ignoring `EEXIST`/`ENOENT` (idempotent registration).
+/// Register a descriptor that might already be in this interest set.
+fn epoll_add_once(poll_fd: RawFd, fd: RawFd) -> io::Result<()> {
+    match epoll_add(poll_fd, fd) {
+        Err(err) if err.raw_os_error() == Some(libc::EEXIST) => Ok(()),
+        result => result,
+    }
+}
+
+fn epoll_add_rx(poll_fd: RawFd, bind: &UdpBind, family: IpFamily) -> io::Result<()> {
+    let fd = match family {
+        IpFamily::V4 => bind.fd4(),
+        IpFamily::V6 => bind.fd6(),
+    };
+    if fd < 0 {
+        return Ok(());
+    }
+    #[cfg(test)]
+    bind.check_rx_registration(family)?;
+    epoll_add_once(poll_fd, fd)
+}
+
+impl RxBackoffState {
+    /// Initial registration and re-arming use the same per-family policy in
+    /// both loops. A successful ADD leaves the delay elevated until recv
+    /// succeeds. A failed ADD must either restore a deadline or end the run.
+    pub(super) fn register_rx(
+        &mut self,
+        poll_fd: RawFd,
+        bind: &UdpBind,
+        families: impl IntoIterator<Item = IpFamily>,
+        now: Instant,
+    ) -> io::Result<()> {
+        for family in families {
+            if let Err(error) = epoll_add_rx(poll_fd, bind, family) {
+                match error.raw_os_error() {
+                    Some(libc::ENOMEM | libc::ENOBUFS | libc::EAGAIN | libc::EINTR) => {
+                        self.pause(family, now);
+                    }
+                    _ => return Err(error),
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Best-effort registration of a UAPI listener, watch or client.
 pub(crate) fn epoll_add_ignore(epoll_fd: RawFd, fd: RawFd) {
     if fd < 0 {
         return;
@@ -568,7 +619,7 @@ fn drain_signalfd(fd: RawFd) {
                 std::mem::size_of::<libc::signalfd_siginfo>(),
             )
         };
-        if n > 0 {
+        if n > 0 || (n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted) {
             continue;
         }
         break;
@@ -700,6 +751,115 @@ mod tests {
 
         device.run().unwrap();
         assert!(device.is_closed());
+    }
+
+    #[test]
+    fn pre_run_sender_wakes_idle_device_on_send_and_try_send() {
+        for blocking in [true, false] {
+            let mut device = Device::new(None, None, Logger::new());
+            let control = device.event_sender().clone();
+            let (waiting, ready) = std::sync::mpsc::channel();
+            device.first_wait = Some(waiting);
+            let running = std::thread::spawn(move || {
+                device.run().unwrap();
+                device
+            });
+            // The queue was drained and epoll has no deadline. The enqueue
+            // must wake the device even if it races the start of the wait.
+            assert_eq!(ready.recv_timeout(Duration::from_secs(2)).unwrap().0, -1);
+            if blocking {
+                control.send(Event::Close).unwrap();
+            } else {
+                control.try_send(Event::Close).unwrap();
+            }
+            assert!(wait_until(|| running.is_finished(), Duration::from_secs(2)));
+            assert!(running.join().unwrap().is_closed());
+        }
+    }
+
+    #[test]
+    fn pending_termination_signal_stops_cleanly() {
+        // Queue the signal on this test thread only, with delivery blocked.
+        let (fd, old_mask) = signalfd_create().unwrap();
+        close_raw(fd);
+        // SAFETY: SIGTERM is blocked on the calling thread.
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        let mut device = Device::new(None, None, Logger::new());
+        let result = device.run();
+        restore_signal_mask(&old_mask);
+        result.unwrap();
+        assert!(device.is_closed());
+    }
+
+    #[test]
+    fn fatal_udp_error_survives_cleanup_in_both_modes() {
+        for workers in [1, 2] {
+            let (bind, port) = UdpBind::open(0).unwrap();
+            bind.inject_recv_error_for_calls(libc::ENOTSOCK, 1);
+            let mut device = Device::new(None, Some(bind), Logger::new());
+            device.set_workers(workers);
+            device.up().unwrap();
+            std::net::UdpSocket::bind("127.0.0.1:0")
+                .unwrap()
+                .send_to(&[0], ("127.0.0.1", port))
+                .unwrap();
+            let error = device.run().unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::ENOTSOCK));
+            assert!(device.is_closed());
+            assert!(device.threads.is_none());
+        }
+    }
+
+    #[test]
+    fn udp_rearm_retries_only_the_paused_family_and_surfaces_permanent_errors() {
+        use std::sync::atomic::Ordering;
+
+        for workers in [1, 2] {
+            for errno in [libc::ENOMEM, libc::EBADF] {
+                let (bind, port) = UdpBind::open(0).unwrap();
+                bind.inject_recv_error_for_calls(libc::ENOBUFS, 1);
+                bind.fail_v4_rearm.store(errno, Ordering::Relaxed);
+                let mut device = Device::new(None, Some(bind), Logger::new());
+                device.set_workers(workers);
+                device.up().unwrap();
+                let bind = device.bind.clone().unwrap();
+                let events = device.event_sender();
+                let start = Instant::now();
+                std::net::UdpSocket::bind("127.0.0.1:0")
+                    .unwrap()
+                    .send_to(&[0], ("127.0.0.1", port))
+                    .unwrap();
+                let running = std::thread::spawn(move || {
+                    let result = device.run();
+                    assert!(device.is_closed());
+                    assert!(device.threads.is_none());
+                    result
+                });
+                if errno == libc::ENOMEM {
+                    assert!(
+                        wait_until(|| bind.recv_batch_call_count() > 1, Duration::from_secs(2)),
+                        "no receive after transient registration failure, workers={workers}"
+                    );
+                    // 10 ms after the receive error, then 20 ms after the
+                    // failed re-arm. The original datagram is still queued.
+                    assert!(start.elapsed() >= Duration::from_millis(30));
+                    assert_eq!(bind.rx_registrations[0].load(Ordering::Relaxed), 3);
+                    events.send(Event::Close).unwrap();
+                }
+                assert!(wait_until(|| running.is_finished(), Duration::from_secs(2)));
+                let result = running.join().unwrap();
+                if errno == libc::ENOMEM {
+                    result.unwrap();
+                } else {
+                    assert_eq!(result.unwrap_err().raw_os_error(), Some(errno));
+                    assert_eq!(bind.rx_registrations[0].load(Ordering::Relaxed), 2);
+                }
+                assert_eq!(
+                    bind.rx_registrations[1].load(Ordering::Relaxed),
+                    usize::from(bind.has_v6())
+                );
+            }
+        }
     }
 
     #[test]
@@ -1180,7 +1340,7 @@ mod tests {
 
     #[test]
     fn inline_run_recovers_from_transient_enobufs_without_spinning() {
-        use crate::conn::{Endpoint, UdpBind};
+        use crate::conn::UdpBind;
         use crate::crypto::PrivateKey;
         use crate::device::cookie::CookieGenerator;
         use crate::device::noise::{Handshake, MESSAGE_INITIATION_TYPE};
@@ -1249,10 +1409,8 @@ mod tests {
             "inline loop spun during ENOBUFS backoff: recv_batch called {calls} times"
         );
 
-        // Also ensure subsequent packet receives normally (backoff reset to min) and exit cleanly.
-        let _ = Endpoint::parse(&sender.local_addr().unwrap().to_string()).unwrap();
         events.send(Event::Close).unwrap();
-        let _ = sender.send(&[0u8; 4]);
+        assert!(wait_until(|| handle.is_finished(), Duration::from_secs(2)));
         let device = handle.join().unwrap();
         assert!(device.is_closed());
     }

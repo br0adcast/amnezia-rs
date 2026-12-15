@@ -613,6 +613,10 @@ pub struct UdpBind {
     injected_recv_remaining: AtomicUsize,
     #[cfg(test)]
     recv_batch_calls: AtomicUsize,
+    #[cfg(test)]
+    pub(crate) rx_registrations: [AtomicUsize; 2],
+    #[cfg(test)]
+    pub(crate) fail_v4_rearm: AtomicI32,
 }
 
 impl UdpBind {
@@ -665,6 +669,10 @@ impl UdpBind {
                 injected_recv_remaining: AtomicUsize::new(0),
                 #[cfg(test)]
                 recv_batch_calls: AtomicUsize::new(0),
+                #[cfg(test)]
+                rx_registrations: Default::default(),
+                #[cfg(test)]
+                fail_v4_rearm: AtomicI32::new(0),
             },
             actual,
         ))
@@ -1013,7 +1021,23 @@ impl UdpBind {
             injected_recv_remaining: AtomicUsize::new(0),
             #[cfg(test)]
             recv_batch_calls: AtomicUsize::new(0),
+            #[cfg(test)]
+            rx_registrations: Default::default(),
+            #[cfg(test)]
+            fail_v4_rearm: AtomicI32::new(0),
         }
+    }
+
+    /// Fail only the first IPv4 re-arm after initial registration, on this bind.
+    #[cfg(test)]
+    pub(crate) fn check_rx_registration(&self, family: IpFamily) -> io::Result<()> {
+        let index = usize::from(family == IpFamily::V6);
+        let prior = self.rx_registrations[index].fetch_add(1, Ordering::Relaxed);
+        let code = self.fail_v4_rearm.load(Ordering::Relaxed);
+        if index == 0 && prior == 1 && code != 0 {
+            return Err(io::Error::from_raw_os_error(code));
+        }
+        Ok(())
     }
 
     #[cfg(test)]

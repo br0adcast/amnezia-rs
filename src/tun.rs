@@ -1185,6 +1185,27 @@ mod tests {
     }
 
     #[test]
+    fn fatal_tun_read_error_survives_cleanup_in_both_modes() {
+        use crate::device::device::{Device, Logger};
+        use std::os::fd::IntoRawFd;
+
+        for workers in [1, 2] {
+            // With its reader gone, the write end reports EPOLLERR. Reading
+            // from it fails with EBADF without touching a real interface.
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            let mut tun = Tun::detached(1500);
+            tun.fd = writer.into_raw_fd();
+            let mut device = Device::new(Some(tun), None, Logger::new());
+            device.set_workers(workers);
+            device.up().unwrap();
+            let error = device.run().unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+            assert!(device.is_closed());
+        }
+    }
+
+    #[test]
     fn tun_pipe_read_and_write_roundtrip_raw_and_vnet() {
         let mut fds = [-1 as libc::c_int; 2];
         // SAFETY: `fds` is a valid 2-element array for `pipe2`.

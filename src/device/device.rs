@@ -883,15 +883,17 @@ pub struct Device {
     pub(super) cookie_byte_budget: CookieByteBudget,
     pub(super) params: AwgParams,
     under_load_until: Option<Instant>,
-    event_tx: EventSender,
+    pub(super) event_tx: EventSender,
     pub(super) queue: EventQueue,
     pub(super) logger: Logger,
     /// Per-peer timer deadlines (T1.11). Single-threaded; see `timers.rs`.
     pub(crate) timers: Timers,
     /// `epoll` fd owned by the run loop (T1.12); `-1` when not running.
     pub(super) poll_fd: RawFd,
+    #[cfg(test)]
+    pub(super) first_wait: Option<std::sync::mpsc::Sender<(libc::c_int, super::dataplane::Waker)>>,
     /// `eventfd` used to wake the loop when events are queued (T1.12); `-1`
-    /// when not running. T1.13 writes it after pushing an [`Event`].
+    /// when not running. Senders and workers use owned duplicates.
     pub(super) wake_fd: RawFd,
     /// Route socket the run loop watches for changes to the TUN's MTU
     /// (`link.rs`); `None` when not running, or when the watch did not start.
@@ -993,6 +995,8 @@ impl Device {
             logger,
             timers: Timers::new(),
             poll_fd: -1,
+            #[cfg(test)]
+            first_wait: None,
             wake_fd: -1,
             link_watch: None,
             route_watch: None,
@@ -1401,7 +1405,8 @@ impl Device {
                 self.mark_sources_for_clearing();
                 self.reopen_route_watch();
                 if !defer_register {
-                    self.register_device_fds();
+                    self.register_device_fds()
+                        .map_err(|error| ("listen_port", error))?;
                 }
                 self.logger
                     .verbosef(format_args!("UDP bind has been updated"));
@@ -1793,7 +1798,7 @@ impl Device {
                 .errorf(format_args!("Unable to update bind: {err}"));
             return Err(err);
         }
-        self.register_device_fds();
+        self.register_device_fds()?;
         if self.bind.is_some() {
             // `BindUpdate` (`device.go:581`): the sockets are in use.
             self.logger

@@ -28,11 +28,10 @@ use super::pool::Pool;
 use super::queue::{DataEvent, Event, EventSender, QUEUE_BATCH_SIZE};
 use super::receive::{recv_pipelined, RxIo, RxLine, RxReader, RxWriter, RX_PARK_LIMIT};
 use super::run::{
-    close_raw, drain_eventfd, epoll_add, epoll_add_ignore, epoll_create1, epoll_del_ignore,
-    eventfd_create,
+    close_raw, drain_eventfd, epoll_add, epoll_create1, epoll_del_ignore, eventfd_create,
 };
 use super::send::{read_tun_batch, send_staged, Pipeline, Transmit, TxIo, MAX_MESSAGE_SIZE};
-use super::sink::{RecvFailure, RxBackoffState, Sink};
+use super::sink::{classify_recv_error, RecvFailure, RxBackoffState, Sink};
 use super::snapshot::Snapshot;
 
 /// One outstanding request per peer. A confirmation also makes the peer's
@@ -67,6 +66,9 @@ pub(super) struct DataShared {
     /// Raised while the control thread stops the data threads, so that a
     /// batch in flight ends early.
     stopping: AtomicBool,
+    /// The first failure outlives the worker and any queued notification.
+    /// The control thread takes it after joining all workers.
+    fatal_error: Mutex<Option<io::Error>>,
     /// TUN reads that arrived pre-segmented, the segments they carried, and
     /// buffers dropped because their header could not be honoured. Whether the
     /// first two ever move depends on what feeds the interface.
@@ -112,6 +114,7 @@ impl DataShared {
             snapshot_locks: AtomicU64::new(0),
             state: AtomicU8::new(encode_state(DeviceState::Down)),
             stopping: AtomicBool::new(false),
+            fatal_error: Mutex::default(),
             split_reads: AtomicU64::new(0),
             split_segments: AtomicU64::new(0),
             split_errors: AtomicU64::new(0),
@@ -136,6 +139,27 @@ impl DataShared {
 
     pub(super) fn set_stopping(&self, stopping: bool) {
         self.stopping.store(stopping, Ordering::Release);
+    }
+
+    pub(super) fn record_fatal(&self, error: io::Error) {
+        self.fatal_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert(error);
+    }
+
+    pub(super) fn has_fatal(&self) -> bool {
+        self.fatal_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    pub(super) fn take_fatal(&self) -> Option<io::Error> {
+        self.fatal_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     /// Replaces the published view and advances [`Self::snapshot_gen`].
@@ -326,6 +350,7 @@ impl DataShared {
 /// Wakes the control thread's loop after events were queued. It owns a
 /// duplicate of the loop's eventfd, so the loop closing its own copy can never
 /// turn a wake into a write on an unrelated, reused descriptor.
+#[derive(Debug)]
 pub(super) struct Waker {
     fd: RawFd,
 }
@@ -351,20 +376,7 @@ impl Waker {
     }
 
     pub(super) fn wake(&self) {
-        if self.fd < 0 {
-            return;
-        }
-        let one: u64 = 1;
-        // SAFETY: `fd` is an eventfd owned by this waker and `one` is a valid
-        // 8-byte buffer. A saturated counter (EAGAIN) still leaves the loop
-        // woken, so the result needs no handling.
-        unsafe {
-            libc::write(
-                self.fd,
-                &one as *const u64 as *const libc::c_void,
-                std::mem::size_of::<u64>(),
-            );
-        }
+        write_eventfd(self.fd);
     }
 }
 
@@ -492,7 +504,7 @@ pub(super) struct WorkerSink {
     /// was actually published.
     cached_snapshot: Arc<Snapshot>,
     cached_snapshot_gen: u64,
-    events: EventSender,
+    events: std::sync::mpsc::SyncSender<Event>,
     waker: Waker,
     logger: Logger,
     /// Events that go out as they are, in the order they happened.
@@ -528,7 +540,7 @@ impl WorkerSink {
             shared,
             cached_snapshot,
             cached_snapshot_gen,
-            events,
+            events: events.into_batch_sender(),
             waker,
             logger,
             pending: Vec::new(),
@@ -616,26 +628,9 @@ impl WorkerSink {
                     DataEvent::HandshakeMessage { .. } => {
                         self.shared.handshake_taken();
                     }
-                    DataEvent::Fatal => {
-                        // Wake the control loop and retry delivering Fatal
-                        // until space opens or the device begins stopping/closing
-                        // (so `stop_data_threads().join()` can never deadlock).
-                        self.waker.wake();
-                        let mut fatal_event = Event::Data(DataEvent::Fatal);
-                        while !self.closing() {
-                            match self.events.try_send(fatal_event) {
-                                Ok(()) => {
-                                    queued = true;
-                                    break;
-                                }
-                                Err(TrySendError::Full(ev)) => {
-                                    fatal_event = ev;
-                                    std::thread::sleep(Duration::from_millis(1));
-                                }
-                                Err(TrySendError::Disconnected(_)) => break,
-                            }
-                        }
-                    }
+                    // The cause is already in DataShared. A full event
+                    // queue must never keep the failing worker alive.
+                    DataEvent::Fatal => self.waker.wake(),
                     _ => unreachable!("only handshake messages and fatal errors are batched"),
                 },
                 Err(TrySendError::Disconnected(Event::Data(event))) => {
@@ -715,12 +710,6 @@ impl WorkerSink {
         std::mem::take(&mut self.ok_families)
     }
 
-    /// Reports a failure that ends the device.
-    pub(super) fn report_fatal(&mut self) {
-        self.pending.push(DataEvent::Fatal);
-        self.fatal = true;
-    }
-
     /// Whether this worker reported a failure that ends the device; it has
     /// nothing left to do and stops.
     pub(super) fn failed_for_good(&self) -> bool {
@@ -792,19 +781,15 @@ impl Sink for WorkerSink {
         self.held_since.get_or_insert(now);
     }
 
-    fn receive_failed(&mut self, family: IpFamily, failure: RecvFailure) {
-        // Same split as the device's own loop: a dead descriptor (or a device
-        // already closing) ends the device; transient ENOBUFS/ENOMEM triggers
-        // backoff; any other error stops polling that family.
-        if failure == RecvFailure::FatalFd || self.shared.state() == DeviceState::Closed {
-            self.report_fatal();
+    fn receive_failed(&mut self, family: IpFamily, error: io::Error) {
+        if self.closing() {
             return;
         }
         let idx = match family {
             IpFamily::V4 => 0,
             IpFamily::V6 => 1,
         };
-        match failure {
+        match classify_recv_error(&error) {
             RecvFailure::Transient => {
                 self.ok_families[idx] = false;
                 if !self.failed.contains(&family) && !self.transient.contains(&family) {
@@ -818,7 +803,7 @@ impl Sink for WorkerSink {
                     self.failed.push(family);
                 }
             }
-            RecvFailure::FatalFd => unreachable!(),
+            RecvFailure::FatalFd => self.report_fatal(error),
         }
     }
 
@@ -867,8 +852,10 @@ impl Sink for WorkerSink {
         self.shared.note_split_failed();
     }
 
-    fn tun_read_failed(&mut self) {
-        self.report_fatal();
+    fn report_fatal(&mut self, error: io::Error) {
+        self.shared.record_fatal(error);
+        self.pending.push(DataEvent::Fatal);
+        self.fatal = true;
     }
 
     #[cfg(test)]
@@ -963,7 +950,7 @@ impl Device {
                 sent,
             } => self.after_transport_sent(&peer, last, first_data, sent, true),
             DataEvent::HandshakeNeeded { peer } => self.send_handshake_initiation(&peer, false),
-            DataEvent::Fatal => self.close(),
+            DataEvent::Fatal => self.report_fatal(io::Error::other("fatal data path error")),
         }
     }
 
@@ -1027,10 +1014,6 @@ impl Poller {
         }
     }
 
-    fn add(&self, fd: RawFd) {
-        epoll_add_ignore(self.fd, fd);
-    }
-
     fn remove(&self, fd: RawFd) {
         epoll_del_ignore(self.fd, fd);
     }
@@ -1065,14 +1048,19 @@ fn write_eventfd(fd: RawFd) {
         return;
     }
     let one: u64 = 1;
-    // SAFETY: `fd` is an open eventfd owned by the caller and `one` is a valid
-    // 8-byte buffer.
-    unsafe {
-        libc::write(
-            fd,
-            &one as *const u64 as *const libc::c_void,
-            std::mem::size_of::<u64>(),
-        );
+    loop {
+        // SAFETY: the caller owns this nonblocking eventfd and `one` is a
+        // valid 8-byte buffer. A full counter is already readable.
+        let result = unsafe {
+            libc::write(
+                fd,
+                &one as *const u64 as *const libc::c_void,
+                std::mem::size_of::<u64>(),
+            )
+        };
+        if result >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            break;
+        }
     }
 }
 
@@ -1128,7 +1116,7 @@ fn run_tx(
             Err(err) => {
                 sink.logger
                     .errorf(format_args!("TUN thread cannot wait for packets: {err}"));
-                sink.report_fatal();
+                sink.report_fatal(err);
                 sink.flush();
                 return;
             }
@@ -1202,6 +1190,16 @@ fn run_rx(
         },
     ];
     let mut rx_retry = RxBackoffState::new();
+    if let Err(error) = rx_retry.register_rx(
+        poller.fd,
+        &bind,
+        [IpFamily::V4, IpFamily::V6],
+        Instant::now(),
+    ) {
+        sink.report_fatal(error);
+        sink.flush();
+        return;
+    }
     let mut ready = [libc::epoll_event { events: 0, u64: 0 }; 3];
     loop {
         let now = Instant::now();
@@ -1211,7 +1209,7 @@ fn run_rx(
             Err(err) => {
                 sink.logger
                     .errorf(format_args!("Socket thread cannot wait for packets: {err}"));
-                sink.report_fatal();
+                sink.report_fatal(err);
                 sink.flush();
                 return;
             }
@@ -1221,14 +1219,11 @@ fn run_rx(
             return;
         }
         let now = Instant::now();
-        for family in rx_retry.take_due(now) {
-            let (idx, fd) = match family {
-                IpFamily::V4 => (0, bind.fd4()),
-                IpFamily::V6 => (1, bind.fd6()),
-            };
-            if incoming[idx].is_some() && fd >= 0 {
-                poller.add(fd);
-            }
+        let due = rx_retry.take_due(now);
+        if let Err(error) = rx_retry.register_rx(poller.fd, &bind, due, now) {
+            sink.report_fatal(error);
+            sink.flush();
+            return;
         }
         for slot in &ready[..count] {
             if sink.closing() {
@@ -1494,15 +1489,7 @@ impl Device {
             threads.handles.push(handle);
         }
         if let Some(bind) = self.bind.clone() {
-            let mut fds = Vec::with_capacity(3);
-            if bind.has_v4() {
-                fds.push(bind.fd4());
-            }
-            if bind.has_v6() {
-                fds.push(bind.fd6());
-            }
-            fds.push(stop_fd);
-            let poller = Poller::new(&fds)?;
+            let poller = Poller::new(&[stop_fd])?;
             let reader_sink = self.worker_sink()?;
             let writer_sink = self.worker_sink()?;
             // The TUN writer first: the socket thread wakes it from its very
@@ -1670,7 +1657,7 @@ mod tests {
             Endpoint::parse("127.0.0.1:1").unwrap(),
             now,
         );
-        sink.tun_read_failed();
+        sink.report_fatal(io::Error::from_raw_os_error(libc::EIO));
         assert!(sink.flush());
 
         let events = drained(&mut queue);
@@ -1729,17 +1716,23 @@ mod tests {
     fn a_socket_error_stops_polling_that_family_and_a_dead_descriptor_closes() {
         let (mut sink, mut queue) = sink_with_queue();
 
-        sink.receive_failed(IpFamily::V6, RecvFailure::PermanentFamily);
-        sink.receive_failed(IpFamily::V6, RecvFailure::PermanentFamily);
+        sink.receive_failed(
+            IpFamily::V6,
+            io::Error::from_raw_os_error(libc::ECONNREFUSED),
+        );
+        sink.receive_failed(
+            IpFamily::V6,
+            io::Error::from_raw_os_error(libc::ECONNREFUSED),
+        );
         assert_eq!(sink.take_failed(), vec![IpFamily::V6]);
         assert!(!sink.flush(), "a permanent error is handled on the worker");
 
-        sink.receive_failed(IpFamily::V4, RecvFailure::Transient);
-        sink.receive_failed(IpFamily::V4, RecvFailure::Transient);
+        sink.receive_failed(IpFamily::V4, io::Error::from_raw_os_error(libc::ENOBUFS));
+        sink.receive_failed(IpFamily::V4, io::Error::from_raw_os_error(libc::ENOBUFS));
         assert_eq!(sink.take_transient(), vec![IpFamily::V4]);
         assert!(!sink.flush(), "a transient error is handled on the worker");
 
-        sink.receive_failed(IpFamily::V4, RecvFailure::FatalFd);
+        sink.receive_failed(IpFamily::V4, io::Error::from_raw_os_error(libc::ENOTSOCK));
         assert!(sink.flush());
         assert!(matches!(drained(&mut queue).as_slice(), [DataEvent::Fatal]));
         assert!(sink.take_failed().is_empty());
@@ -2080,16 +2073,8 @@ mod tests {
             "B's socket thread did not take the data"
         );
 
-        // The close waits in the queue; the report of the next packet wakes the
-        // control thread, which finds it there.
         control.send(Event::Close).unwrap();
-        assert!(
-            wait_until(|| {
-                a.handle_tun_packet(&packet);
-                running.is_finished()
-            }),
-            "B did not shut down"
-        );
+        assert!(wait_until(|| running.is_finished()), "B did not shut down");
         let (b, result) = running.join().unwrap();
         result.unwrap();
         assert!(b.is_closed());
@@ -3388,6 +3373,34 @@ mod tests {
     }
 
     #[test]
+    fn first_worker_error_wakes_idle_device_despite_full_channel() {
+        let mut device = Device::new(None, None, Logger::new());
+        let mut sink = capacity_one_sink(&mut device, false);
+        let (waiting, ready) = std::sync::mpsc::channel();
+        device.first_wait = Some(waiting);
+        let running = std::thread::spawn(move || device.run());
+        let (timeout, waker) = ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(timeout, -1);
+        sink.waker = waker;
+
+        // Fill the only slot without waking the loop, as a worker would
+        // partway through a batch. The fatal notification cannot enqueue,
+        // and a second failure must not overwrite the original cause.
+        sink.events
+            .try_send(Event::Write { packet: vec![] })
+            .unwrap();
+        sink.report_fatal(io::Error::from_raw_os_error(libc::EIO));
+        sink.shared
+            .record_fatal(io::Error::from_raw_os_error(libc::EBADF));
+        assert!(!sink.flush());
+        assert!(wait_until(|| running.is_finished()));
+        assert_eq!(
+            running.join().unwrap().unwrap_err().raw_os_error(),
+            Some(libc::EIO)
+        );
+    }
+
+    #[test]
     fn single_packet_starts_handshake_despite_full_channel_and_rebind() {
         let (mut a, mut b, _, b_key) = unestablished_pair();
         let mut sink = capacity_one_sink(&mut a, true);
@@ -4075,18 +4088,8 @@ mod tests {
             bind_ref.recv_batch_call_count()
         );
 
-        // With `workers = 2`, the socket fd belongs to `run_rx` (which drops
-        // short garbage datagrams without waking the control loop). Send an
-        // authenticated keepalive so `run_rx` reports to the control thread
-        // via its wake eventfd and `b.run()` observes `Event::Close`.
         control.send(Event::Close).unwrap();
-        assert!(
-            wait_until(|| {
-                a.send_keepalive(&b_pub);
-                handle.is_finished()
-            }),
-            "B did not shut down after Event::Close"
-        );
+        assert!(wait_until(|| handle.is_finished()), "B did not shut down");
         let b = handle.join().unwrap();
         assert!(b.is_closed());
     }

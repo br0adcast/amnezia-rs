@@ -250,8 +250,8 @@ pub(super) fn read_tun_batch<S: Sink, T: Transmit>(
                 if !sink.closing() {
                     io.logger
                         .errorf(format_args!("Failed to read packet from TUN device: {err}"));
+                    sink.report_fatal(err);
                 }
-                sink.tun_read_failed();
                 return false;
             }
         }
@@ -2874,34 +2874,24 @@ mod tests {
 
         // Thread 2: drives live UAPI updates across I1-I5 while the device loop
         // is running, then clears I1-I5 and closes the device.
-        let uapi_events = events.clone();
         let uapi_thread = std::thread::spawn(move || {
             struct CloseOnDrop {
                 stop: Arc<AtomicBool>,
                 events: crate::device::queue::EventSender,
-                conn: Option<UnixStream>,
             }
             impl Drop for CloseOnDrop {
                 fn drop(&mut self) {
                     self.stop.store(true, AtomicOrdering::Release);
-                    let _ = self.events.try_send(Event::Close);
-                    if let Some(mut conn) = self.conn.take() {
-                        // Wake `epoll_wait` after `Event::Close` is queued so
-                        // `device.run()` exits promptly even on test panic.
-                        let _ = conn.write_all(b"get=1\n\n");
-                    }
+                    let _ = self.events.send(Event::Close);
                 }
             }
 
-            let conn = UnixStream::connect(&sock_path).unwrap();
-            conn.set_read_timeout(Some(std::time::Duration::from_secs(30)))
+            let _close_guard = CloseOnDrop { stop, events };
+            let mut stream = UnixStream::connect(&sock_path).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(30)))
                 .unwrap();
-            let mut close_guard = CloseOnDrop {
-                stop: Arc::clone(&stop),
-                events: uapi_events.clone(),
-                conn: Some(conn),
-            };
-            let conn = close_guard.conn.as_mut().unwrap();
+            let conn = &mut stream;
 
             for (round, spec) in ["<r 16>", "<b 0xabcd>", "<r 32>", "<rc 12>", ""]
                 .iter()
@@ -2917,12 +2907,10 @@ mod tests {
             }
 
             // Ensure at least one initiation actually left before tearing down.
-            let deadline = Instant::now() + std::time::Duration::from_secs(10);
-            while peer_check.tx_bytes() == 0 && Instant::now() < deadline {
-                let _ = conn.write_all(b"get=1\n\n");
-                let _ = read_reply(conn);
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
+            assert!(crate::test_util::wait_until(
+                || peer_check.tx_bytes() > 0,
+                std::time::Duration::from_secs(10)
+            ));
 
             // Clear all I1-I5 explicitly and verify `get=1` has no `i1=`..`i5=`.
             conn.write_all(b"set=1\ni1=\ni2=\ni3=\ni4=\ni5=\n\n")
@@ -2935,12 +2923,6 @@ mod tests {
             for k in ["i1=", "i2=", "i3=", "i4=", "i5="] {
                 assert!(!cfg.contains(k), "{k} was not cleared:\n{cfg}");
             }
-
-            stop.store(true, AtomicOrdering::Release);
-            let _ = uapi_events.send(Event::Close);
-            let _ = conn.write_all(b"get=1\n\n");
-            let _ = read_reply(conn);
-            close_guard.conn.take();
         });
 
         device.run().unwrap();
