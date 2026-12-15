@@ -51,7 +51,8 @@ BANNED_CRATES = frozenset(
 )
 
 # Audited pure-Rust build scripts across our Linux musl dependency graph
-# (rustc version / cfg probes only; no C/C++ compilation or native linking).
+# (rustc version and cfg probes, generated Rust modules, no native linking
+# or C/C++ compilation).
 # Any new crate with a `custom-build` target fails CI until audited.
 ALLOWED_BUILD_SCRIPTS = frozenset(
     {
@@ -60,8 +61,8 @@ ALLOWED_BUILD_SCRIPTS = frozenset(
         ("libc", "0.2.189"),
         ("proc-macro2", "1.0.107"),
         ("quote", "1.0.47"),
-        ("serde_core", "1.0.229"),
-        ("serde_json", "1.0.151"),
+        ("serde_core", "1.0.230"),
+        ("serde_json", "1.0.157"),
         ("zmij", "1.0.23"),
     }
 )
