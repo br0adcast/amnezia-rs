@@ -1384,6 +1384,24 @@ allowed_ip=::/0\n"
     }
 
     #[test]
+    fn convert_json_depth_counts_empty_and_populated_containers() {
+        for (open, close) in [("[", "]"), (r#"{"a":"#, "}")] {
+            for leaf in ["[]", "[0]", "{}", r#"{"a":0}"#] {
+                let at_limit = format!(
+                    "{}{leaf}{}",
+                    open.repeat(MAX_JSON_DEPTH - 1),
+                    close.repeat(MAX_JSON_DEPTH - 1)
+                );
+                json::parse(&at_limit).unwrap();
+                let over_limit = format!("{open}{at_limit}{close}");
+                let error = json::parse(&over_limit).unwrap_err();
+                assert_eq!(error.message, "maximum JSON nesting depth exceeded");
+                assert_eq!(error.offset, open.len() * MAX_JSON_DEPTH);
+            }
+        }
+    }
+
+    #[test]
     fn convert_json_rejects_excessive_nesting() {
         let deep = format!(
             "{}{}",
